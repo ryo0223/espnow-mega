@@ -1,8 +1,8 @@
 # `fast_espnow` Verified Test & Benchmark Results
 
-All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no Wi-Fi binary blobs or kernel patches) using:
-- **Seeed XIAO ESP32-C6** (`BASE MAC 10:bd:a3:a0:c4:48`, `GPIO3=0` RF switch enable, `GPIO14=1` external u.FL antenna unless noted)
-- **Seeed XIAO ESP32-S3 Sense** (`MAC 90:70:69:10:c9:d4`, OV3660 camera, 8 MB Octal PSRAM, external u.FL antenna)
+All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified Wi-Fi binary blobs or kernel patches) using:
+- **Seeed XIAO ESP32-C6** (`BASE MAC 10:bd:a3:xx:xx:xx`, `GPIO3=0` RF switch enable, `GPIO14=1` external u.FL antenna unless noted)
+- **Seeed XIAO ESP32-S3 Sense** (`MAC 90:70:69:xx:xx:xx`, OV3660 camera, 8 MB Octal PSRAM, external u.FL antenna)
 - **Host:** ThinkPad X390 (Debian Linux, `ffmpeg 7.1.5`)
 
 ---
@@ -16,11 +16,11 @@ All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no Wi-Fi bin
 | Default ESP-NOW v1.0 (`1M`, `250 B`, `q=1`) | `0.47 Mbps` | 236 | 0% | — | `0.7×` |
 | Default ESP-NOW v2.0 (`1M`, `1,470 B`, `q=1`) | `0.65 Mbps` | 55 | 0% | — | `1.0×` *(baseline)* |
 | SoftAP + UDP (lwIP, `HT40`, `1,440 B`) | `14.43 – 16.77 Mbps` | 1,253–1,456 | 0% | — | `22× – 26×` |
-| **`fast_espnow` Unicast** (`HT40 MCS7 SGI`, Watermark `q=6..16`) | **`30.21 – 31.65 Mbps`** | **2,581+** | **0%** | **`4.49 – 4.68 ms`** | **`46.5× – 48.7×`** |
-| **`fast_espnow` Broadcast** (`HT40 MCS7 SGI`, Watermark `q=8..24`) | **`39.06 – 42.64 Mbps`** *(41.85 Mbps S3 RX)* | **3,321–3,559** | ~5.7% unpaced | — | **`60.1× – 65.6×`** |
+| **`fast_espnow` Unicast** (Desk, `HT40 MCS7 SGI`, Watermark `q=6..16`) | **`30.21 – 31.65 Mbps`** | **2,581+** | **0%** | **`4.49 – 4.68 ms`** | **`46.5× – 48.7×`** |
+| **`fast_espnow` Broadcast** (Desk, `HT40 MCS7 SGI`, Watermark `q=8..24`) | **`39.06 – 42.64 Mbps`** *(41.85 Mbps S3 RX)* | **3,321–3,559** | ~5.7% unpaced | — | **`60.1× – 65.6×`** |
 
 ### Close-Distance Retest with Full Self-Negotiation (`GPIO14=1` u.FL, `12` nearby APs)
-- **Handshake:** `RX_RSSI = -5 dBm` → `Ch 11 (HT40)` | `HT40 MCS7S` | 802.11k TPC lowered `TX_PWR = 10.0 dBm`
+- **Handshake:** `RX_RSSI = -5 dBm` → `Ch 11 (HT40)` | `HT40 MCS7S` | RSSI-feedback damped TPC (802.11k-inspired) lowered `TX_PWR = 10.0 dBm`
 - **Peak:** **`32.19 Mbps`** (`ok=1379, fail=0`, `rtt=4.365 ms`, `effSNR=76 dB`)
 - **Average (19 windows):** **~25.5 Mbps** (`16.60 – 32.19 Mbps`), locked 100% on `HT40 MCS7S` (`fail=0` on 16 of 19 windows)
 
@@ -28,7 +28,7 @@ All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no Wi-Fi bin
 
 ## 2. 5-Meter Distance Test (Noisy 2.4 GHz Room, `10` Nearby APs)
 
-`esp32-p2p-bench` — C6 TX → S3 RX at ~5 m (`Ch 11`, `RX_RSSI = -58 dBm`, 802.11k TPC at `19.5 dBm`):
+`esp32-p2p-bench` — C6 TX → S3 RX at ~5 m (`Ch 11`, `RX_RSSI = -58 dBm`, RSSI-feedback damped TPC at `19.5 dBm`):
 
 | Antenna Config | Peak | Average / Range | Rate Behavior |
 | :--- | :--- | :--- | :--- |
@@ -47,7 +47,7 @@ S3 Sense Camera TX (`GPIO14=1` u.FL) → C6 USB-Serial/JTAG RX Bridge → ThinkP
 | :--- | :--- | :--- | :--- | :--- |
 | **VGA (`640×480` MJPEG, desk)** | `28–30 FPS` on S3 TX | `234 frames` in `10.01s` (**`23.4 FPS`** avg, **`27.6 FPS / 3.95 Mbps`** peak) | Desk | [`espnow-live-video/live_test.mp4`](espnow-live-video/live_test.mp4) (`801 KB`) |
 | **1080p (`1920×1080` MJPEG, desk)** | **`23 FPS / 12.47 Mbps`** (`ok=1087, fail=0`) | `72 frames` in `10.08s` (**`7.1 FPS`** avg, **`7.7 FPS / 5.76 Mbps`** peak)* | Desk | [`espnow-live-video/live_1080p.mp4`](espnow-live-video/live_1080p.mp4) |
-| **1080p (`1920×1080` MJPEG, 5 m)** | — | `36 frames` in `10.46s` (**`3.4 FPS / 2.53 Mbps`** avg, **`8.2 FPS / 4.84 Mbps`** peak)* | **`-41` to `-62 dBm`** (Ch 11) | [`espnow-live-video/live_5m.mp4`](espnow-live-video/live_5m.mp4) & [`live_5m.jpg`](espnow-live-video/live_5m.jpg) |
+| **1080p (`1920×1080` MJPEG, 5 m)** | — | `36 frames` in `10.46s` (**`3.4 FPS / 2.53 Mbps`** avg, **`8.2 FPS / 4.84 Mbps`** peak)† | **`-41` to `-62 dBm`** (Ch 11) | [`espnow-live-video/live_5m.mp4`](espnow-live-video/live_5m.mp4) & [`live_5m.jpg`](espnow-live-video/live_5m.jpg) |
 
-*\*Note: Host recording FPS at 1080p is bounded by the ESP32-C6's ~5.7 Mbps USB-Serial/JTAG CDC ceiling; over-the-air `fast_espnow` carried 23 FPS / 12.47 Mbps with 0 drops.*
-
+*\*Desk 1080p host recording FPS is bounded by the ESP32-C6's ~5.7 Mbps USB-Serial/JTAG CDC ceiling; over-the-air `fast_espnow` carried 23 FPS / 12.47 Mbps with 0 drops.*
+*†At 5 m (`2.53 Mbps` avg), host FPS is primarily bounded by wireless link rate variation and 2.4 GHz interference (`RSSI -41` to `-62 dBm`), rather than the ~5.7 Mbps USB-Serial/JTAG ceiling.*

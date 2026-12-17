@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """
 ESP-NOW v2.0 Zero-AP Live Video Viewer
 Reads binary JPEG frames from ESP32-C6 USB-Serial/JTAG (/dev/ttyACM0)

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdatomic.h>
@@ -24,8 +26,20 @@
 #if CONFIG_VIDEO_ROLE_TX
 static const char *TAG = "espnow_vid";
 
-/* Target MACs */
-static const uint8_t C6_RX_MAC[6] = { 0x10, 0xbd, 0xa3, 0xa0, 0xc4, 0x48 };
+/* Target RX MAC parsed from CONFIG_PEER_MAC (menuconfig) */
+static uint8_t C6_RX_MAC[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+
+static bool parse_mac_str(const char *str, uint8_t out[6]) {
+    unsigned int b[6];
+    if (sscanf(str, "%2x:%2x:%2x:%2x:%2x:%2x",
+               &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) {
+        out[i] = (uint8_t)b[i];
+    }
+    return true;
+}
 
 typedef struct {
     const char      *name;
@@ -58,7 +72,7 @@ static const ch_cand_t s_ch_cands[4] = {
 };
 
 static void wifi_init_common(void) {
-#if CONFIG_IDF_TARGET_ESP32C6
+#if CONFIG_IDF_TARGET_ESP32C6 && CONFIG_XIAO_C6_RF_SWITCH
     /* Seeed XIAO ESP32C6 RF switch: GPIO3=LOW enable, GPIO14=HIGH external u.FL antenna */
     gpio_config_t rf_io = {
         .pin_bit_mask = (1ULL << GPIO_NUM_3) | (1ULL << GPIO_NUM_14),
@@ -244,6 +258,11 @@ static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
 
 static void camera_tx_task(void *arg) {
     s_tx_task = xTaskGetCurrentTaskHandle();
+    if (!parse_mac_str(CONFIG_PEER_MAC, C6_RX_MAC)) {
+        ESP_LOGE(TAG, "Invalid CONFIG_PEER_MAC '%s' (expected AA:BB:CC:DD:EE:FF)", CONFIG_PEER_MAC);
+        vTaskDelete(NULL);
+        return;
+    }
     ESP_ERROR_CHECK(init_xiao_s3_camera());
 
     uint8_t *pkt = malloc(ESP_NOW_MAX_DATA_LEN_V2);

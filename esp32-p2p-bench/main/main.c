@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <stdio.h>
 #include <string.h>
 #include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
@@ -68,7 +70,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 #endif
 
 static void wifi_init_common(void) {
-#if CONFIG_IDF_TARGET_ESP32C6
+#if CONFIG_IDF_TARGET_ESP32C6 && CONFIG_XIAO_C6_RF_SWITCH
     /* Seeed XIAO ESP32C6 RF switch: GPIO3=LOW enables switch, GPIO14=HIGH selects u.FL external antenna */
     gpio_config_t rf_io = {
         .pin_bit_mask = (1ULL << GPIO_NUM_3) | (1ULL << GPIO_NUM_14),
@@ -265,7 +267,17 @@ static void raw_tx_task(void *arg) {
 
 #else /* Self-Negotiating ESP-NOW v2.0 (fast_espnow.c) */
 #if !CONFIG_BENCH_ROLE_AP
-static const uint8_t S3_PEER_MAC[6] = { 0x90, 0x70, 0x69, 0x10, 0xc9, 0xd4 };
+static bool parse_mac_str(const char *str, uint8_t out[6]) {
+    unsigned int b[6];
+    if (sscanf(str, "%2x:%2x:%2x:%2x:%2x:%2x",
+               &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) {
+        out[i] = (uint8_t)b[i];
+    }
+    return true;
+}
 #endif
 #endif
 
@@ -320,8 +332,13 @@ void app_main(void) {
     ESP_LOGI(TAG, "Role: STA TX | Mode: Raw L2");
     xTaskCreate(raw_tx_task, "raw_tx", 4096, NULL, 6, NULL);
 #else
-    ESP_LOGI(TAG, "Role: Self-Negotiating ESP-NOW v2.0 TX");
-    fast_espnow_start_tx(S3_PEER_MAC);
+    ESP_LOGI(TAG, "Role: Self-Negotiating ESP-NOW v2.0 TX (peer=%s)", CONFIG_PEER_MAC);
+    uint8_t peer_mac[6];
+    if (!parse_mac_str(CONFIG_PEER_MAC, peer_mac)) {
+        ESP_LOGE(TAG, "Invalid CONFIG_PEER_MAC '%s' (expected AA:BB:CC:DD:EE:FF)", CONFIG_PEER_MAC);
+        return;
+    }
+    fast_espnow_start_tx(peer_mac);
 #endif
 #endif
 }

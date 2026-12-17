@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "fast_espnow.h"
 
 #include <string.h>
@@ -474,7 +475,7 @@ static void tx_main_task(void *arg) {
     s_tx.tx_task = xTaskGetCurrentTaskHandle();
     fast_espnow_caps_t local = get_local_caps();
 
-#if CONFIG_IDF_TARGET_ESP32C6
+#if CONFIG_IDF_TARGET_ESP32C6 && CONFIG_XIAO_C6_RF_SWITCH
     gpio_set_level(GPIO_NUM_14, 1); /* XIAO ESP32C6 external u.FL antenna */
     vTaskDelay(pdMS_TO_TICKS(10));
 #endif
