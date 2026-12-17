@@ -1,3 +1,0 @@
-/home/ryo/.t3/projects/project-like-rpinow/espnow-live-video/main/main.c:139:15: warning: 'compute_damped_tpc' defined but not used [-Wunused-function]
-  139 | static int8_t compute_damped_tpc(int8_t cur_pwr_qdbm, int8_t rx_rssi_dbm) {
-      |               ^~~~~~~~~~~~~~~~~~

@@ -218,7 +218,7 @@ if __name__ == "__main__":
     ap.add_argument("--http-port", type=int, default=8080)
     ap.add_argument("--snapshot", default=None)
     ap.add_argument("--record-seconds", type=float, default=0.0)
-    ap.add_argument("--output", default="/home/ryo/.t3/projects/project-like-rpinow/espnow-live-video/live_test.mp4")
+    ap.add_argument("--output", default="espnow-live-video/live_test.mp4")
     args = ap.parse_args()
 
     if args.record_seconds > 0:

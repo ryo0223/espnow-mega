@@ -7,7 +7,7 @@ LIB_OBJ  = $(LIB_SRC:.c=.o)
 LIB_OUT  = libespnow.a
 
 CLI_SRC  = examples/cli.c
-CLI_OUT  = rpinow-cli
+CLI_OUT  = espnow-cli
 
 .PHONY: all clean
 

@@ -69,7 +69,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 
 static void wifi_init_common(void) {
 #if CONFIG_IDF_TARGET_ESP32C6
-    /* Seeed XIAO ESP32C6 RF switch: GPIO3=LOW enables switch, GPIO14=LOW selects ceramic antenna */
+    /* Seeed XIAO ESP32C6 RF switch: GPIO3=LOW enables switch, GPIO14=HIGH selects u.FL external antenna */
     gpio_config_t rf_io = {
         .pin_bit_mask = (1ULL << GPIO_NUM_3) | (1ULL << GPIO_NUM_14),
         .mode = GPIO_MODE_OUTPUT,
@@ -77,8 +77,8 @@ static void wifi_init_common(void) {
     gpio_config(&rf_io);
     gpio_set_level(GPIO_NUM_3, 0);
     vTaskDelay(pdMS_TO_TICKS(10));
-    gpio_set_level(GPIO_NUM_14, 0);
-    ESP_LOGI(TAG, "XIAO ESP32C6 RF switch enabled (GPIO3=0, GPIO14=0 ceramic)");
+    gpio_set_level(GPIO_NUM_14, 1);
+    ESP_LOGI(TAG, "XIAO ESP32C6 RF switch enabled (GPIO3=0, GPIO14=1 u.FL)");
 #endif
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());

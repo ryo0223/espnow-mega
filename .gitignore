@@ -1,0 +1,23 @@
+# C / Linux build artifacts
+*.o
+*.a
+espnow-cli
+rpinow-cli
+
+# ESP-IDF build & generated config artifacts
+**/build/
+**/build_*/
+**/managed_components/
+**/dependencies.lock
+**/sdkconfig
+**/sdkconfig.old
+**/sdkconfig.s3
+**/sdkconfig.defaults.s3
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS / Editor
+.DS_Store
