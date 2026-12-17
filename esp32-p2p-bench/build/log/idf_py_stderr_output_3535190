@@ -1,0 +1,7 @@
+/home/ryo/.t3/projects/project-like-rpinow/esp32-p2p-bench/main/main.c:44:17: warning: 's_expected_seq' defined but not used [-Wunused-variable]
+   44 | static uint32_t s_expected_seq = 0;
+      |                 ^~~~~~~~~~~~~~
+/home/ryo/.t3/projects/project-like-rpinow/esp32-p2p-bench/main/fast_espnow.c: In function 'rx_espnow_cb':
+/home/ryo/.t3/projects/project-like-rpinow/esp32-p2p-bench/main/fast_espnow.c:255:57: warning: taking address of packed member of 'struct <anonymous>' may result in an unaligned pointer value [-Waddress-of-packed-member]
+  255 |             size_t best_idx = pick_joint_best_channel(cp->ch_scores, s_rx.local_ch_scores);
+      |                                                       ~~^~~~~~~~~~~

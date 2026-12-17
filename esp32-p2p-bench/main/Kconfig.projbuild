@@ -1,0 +1,25 @@
+menu "P2P Benchmark Configuration"
+
+    choice BENCH_ROLE
+        prompt "Node Role"
+        default BENCH_ROLE_AP
+
+        config BENCH_ROLE_AP
+            bool "SoftAP (Receiver)"
+        config BENCH_ROLE_STA
+            bool "STA (Transmitter)"
+    endchoice
+
+    choice BENCH_MODE
+        prompt "Transport Mode"
+        default BENCH_MODE_UDP
+
+        config BENCH_MODE_UDP
+            bool "UDP (lwIP)"
+        config BENCH_MODE_RAW_L2
+            bool "Raw L2 (802.11 Data Frames)"
+        config BENCH_MODE_ESPNOW
+            bool "High-Rate ESP-NOW (No SoftAP)"
+    endchoice
+
+endmenu

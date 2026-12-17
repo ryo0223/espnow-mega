@@ -1,0 +1,11 @@
+file(REMOVE_RECURSE
+  "config/sdkconfig.h"
+  "config/sdkconfig.cmake"
+  "bootloader/bootloader.elf"
+  "bootloader/bootloader.bin"
+  "bootloader/bootloader.map"
+  "esp32-p2p-bench.bin"
+  "flash_project_args"
+  "esp32-p2p-bench.map"
+  "project_elf_src_esp32c6.c"
+)

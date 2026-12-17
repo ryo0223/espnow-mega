@@ -1,0 +1,24 @@
+esp-idf/perfmon/CMakeFiles/__idf_perfmon.dir/xtensa_perfmon_masks.c.obj: \
+ /home/ryo/esp/esp-idf-v5.4/components/perfmon/xtensa_perfmon_masks.c \
+ /home/ryo/esp/esp-idf-v5.4/components/perfmon/include/xtensa_perfmon_masks.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/inttypes.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/newlib.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/_newlib_version.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/sys/config.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/machine/ieeefp.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/sys/features.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/sys/_intsup.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/_ansi.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/lib/gcc/xtensa-esp-elf/14.2.0/include/stdint.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/stdint.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/machine/_default_types.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/sys/_stdint.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/lib/gcc/xtensa-esp-elf/14.2.0/include/stddef.h \
+ /home/ryo/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/xtensa-esp-elf/include/sys/_locale.h \
+ /home/ryo/esp/esp-idf-v5.4/components/xtensa/include/xtensa/xt_perf_consts.h \
+ /home/ryo/esp/esp-idf-v5.4/components/xtensa/esp32s3/include/xtensa/config/core.h \
+ /home/ryo/esp/esp-idf-v5.4/components/xtensa/include/xtensa/hal.h \
+ /home/ryo/esp/esp-idf-v5.4/components/xtensa/include/xtensa/xtensa-versions.h \
+ /home/ryo/esp/esp-idf-v5.4/components/xtensa/esp32s3/include/xtensa/config/core-isa.h \
+ /home/ryo/esp/esp-idf-v5.4/components/xtensa/esp32s3/include/xtensa/config/core-matmap.h \
+ /home/ryo/esp/esp-idf-v5.4/components/xtensa/esp32s3/include/xtensa/config/tie.h

@@ -1,0 +1,35 @@
+esp-idf/hal/CMakeFiles/__idf_hal.dir/hal_utils.c.obj: \
+ /home/ryo/esp/esp-idf-v5.4/components/hal/hal_utils.c \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/string.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/_ansi.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/newlib.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/_newlib_version.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/sys/config.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/machine/ieeefp.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/sys/features.h \
+ /home/ryo/esp/esp-idf-v5.4/components/newlib/platform_include/sys/reent.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/sys/reent.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/_ansi.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/lib/gcc/riscv32-esp-elf/14.2.0/include/stddef.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/sys/_types.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/machine/_types.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/machine/_default_types.h \
+ /home/ryo/esp/esp-idf-v5.4/components/newlib/platform_include/sys/lock.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/sys/lock.h \
+ /home/ryo/.t3/projects/project-like-rpinow/esp32-p2p-bench/build/config/sdkconfig.h \
+ /home/ryo/esp/esp-idf-v5.4/components/newlib/platform_include/assert.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/stdlib.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/sys/cdefs.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/machine/stdlib.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/alloca.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/sys/_locale.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/lib/gcc/riscv32-esp-elf/14.2.0/include/stdint.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/stdint.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/sys/_intsup.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/sys/_stdint.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/assert.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/strings.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/riscv32-esp-elf/include/sys/string.h \
+ /home/ryo/esp/esp-idf-v5.4/components/hal/include/hal/hal_utils.h \
+ /home/ryo/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/lib/gcc/riscv32-esp-elf/14.2.0/include/stdbool.h \
+ /home/ryo/esp/esp-idf-v5.4/components/hal/platform_port/include/hal/assert.h

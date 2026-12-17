@@ -1,0 +1,10 @@
+menu "ESP-NOW Live Video Config"
+    choice VIDEO_ROLE
+        prompt "Device Role"
+        default VIDEO_ROLE_RX
+        config VIDEO_ROLE_TX
+            bool "Camera TX (Seeed XIAO ESP32S3 Sense)"
+        config VIDEO_ROLE_RX
+            bool "USB Video RX Bridge (Seeed XIAO ESP32C6)"
+    endchoice
+endmenu

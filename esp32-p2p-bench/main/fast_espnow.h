@@ -1,0 +1,80 @@
+#pragma once
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "esp_err.h"
+#include "esp_wifi_types.h"
+#include "esp_now.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define FAST_ESPNOW_RENDEZVOUS_CH   11
+#define FAST_ESPNOW_CTRL_MAGIC      0x464E4F57U /* "FNOW" */
+#define FAST_ESPNOW_DATA_MAGIC      0x46444154U /* "FDAT" */
+#define FAST_ESPNOW_MAX_PAYLOAD     (ESP_NOW_MAX_DATA_LEN_V2 - 8) /* 1462 bytes */
+
+/* Chip model identifiers exchanged during HELLO / HELLO_ACK */
+typedef enum {
+    FAST_CHIP_UNKNOWN = 0,
+    FAST_CHIP_ESP32   = 1,
+    FAST_CHIP_ESP32S2 = 2,
+    FAST_CHIP_ESP32S3 = 3,
+    FAST_CHIP_ESP32C3 = 4,
+    FAST_CHIP_ESP32C6 = 5,
+    FAST_CHIP_ESP32C5 = 6,
+} fast_chip_model_t;
+
+/* Capability bitmask */
+#define FAST_CAP_HT40       (1U << 0)
+#define FAST_CAP_11AX_HE    (1U << 1)
+#define FAST_CAP_5GHZ       (1U << 2)
+#define FAST_CAP_LR         (1U << 3)
+
+typedef enum {
+    FAST_MSG_HELLO     = 1,
+    FAST_MSG_HELLO_ACK = 2,
+    FAST_MSG_FEEDBACK  = 3,
+} fast_msg_type_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t  chip_model;
+    uint8_t  espnow_ver;     /* 2 = v2.0 (1470B), 1 = v1.0 (250B) */
+    uint16_t max_mtu;        /* 1470 or 250 */
+    uint32_t cap_flags;      /* FAST_CAP_* bitmask */
+} fast_espnow_caps_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t           magic;            /* FAST_ESPNOW_CTRL_MAGIC */
+    uint8_t            msg_type;         /* fast_msg_type_t */
+    uint8_t            primary_ch;       /* Agreed channel (HELLO_ACK) */
+    uint8_t            second_ch;        /* wifi_second_chan_t */
+    uint8_t            agreed_rung;      /* Initial rate ladder index (0..5) */
+    int8_t             tx_pwr_qdbm;      /* Current TX power (HELLO) or target TX power (ACK/FB) in 0.25 dBm */
+    int8_t             measured_rssi;    /* RX measured RSSI (dBm) */
+    int8_t             noise_floor;      /* RX noise floor (dBm) */
+    uint8_t            agreed_bw;        /* WIFI_BW_HT20 or WIFI_BW_HT40 */
+    uint16_t           rx_mbps_x100;     /* Live RX goodput * 100 (FEEDBACK) */
+    uint16_t           rx_drops;         /* Drops in last 500ms window (FEEDBACK) */
+    uint16_t           ch_scores[4];     /* NAN-style per-candidate interference: [Ch1+, Ch6+, Ch6-, Ch11-] */
+    fast_espnow_caps_t caps;
+    uint8_t            max_burst_drop;   /* Gilbert-Elliott max consecutive drop burst (FEEDBACK) */
+    uint8_t            rec_fec_k;        /* LDMP-FEC recommended K data packets per block */
+} fast_ctrl_pkt_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;                      /* FAST_ESPNOW_DATA_MAGIC */
+    uint32_t seq;
+} fast_data_hdr_t;
+
+/* Start the self-negotiating RX node (listens on rendezvous ch, negotiates, receives & sends feedback) */
+void fast_espnow_start_rx(void);
+
+/* Start the self-negotiating TX node (auto-scans quietest ch, handshakes with peer_mac, streams with Watermark+Adaptive Rate+TPC) */
+void fast_espnow_start_tx(const uint8_t peer_mac[6]);
+
+#ifdef __cplusplus
+}
+#endif
