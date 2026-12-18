@@ -261,8 +261,9 @@ static esp_err_t init_xiao_s3_camera(uint8_t jpeg_quality) {
     sensor_t *s = esp_camera_sensor_get();
     if (s) {
         s->set_vflip(s, 0);
-        s->set_hmirror(s, 0);
-        /* Tune OV3660 ISP to counter pale/washed-out defaults */
+        s->set_hmirror(s, 1); /* Fix horizontal mirror on XIAO S3 Sense OV3660 */
+        s->set_special_effect(s, 0);
+        /* Tune OV3660 ISP (ov3660.c supports sat -4..4, contrast -3..3, ae_level -5..5) */
         s->set_whitebal(s, 1);
         s->set_awb_gain(s, 1);
         s->set_wb_mode(s, CONFIG_STILL_WB_MODE);
@@ -270,14 +271,34 @@ static esp_err_t init_xiao_s3_camera(uint8_t jpeg_quality) {
         s->set_aec2(s, 1);
         s->set_ae_level(s, CONFIG_STILL_AE_LEVEL);
         s->set_gain_ctrl(s, 1);
+        s->set_gainceiling(s, GAINCEILING_4X);
         s->set_brightness(s, 0);
         s->set_contrast(s, CONFIG_STILL_CONTRAST);
         s->set_saturation(s, CONFIG_STILL_SATURATION);
         s->set_sharpness(s, 1);
+        s->set_denoise(s, 3); /* Suppress indoor shadow chroma noise */
         s->set_bpc(s, 1);
         s->set_wpc(s, 1);
         s->set_raw_gma(s, 1);
         s->set_lenc(s, 1);
+
+        /* Direct OV3660 SDE saturation boost (must run AFTER set_contrast/set_saturation):
+         * esp32-camera's ov3660_settings.h initializes SATU=0x40 (1.0x) and SATV=0x2c (0.69x),
+         * leaving V-channel (red/green) chroma attenuated by 31% even at max CMX saturation. */
+        if (s->id.PID == OV3660_PID && s->get_reg && s->set_reg) {
+            int r5001 = s->get_reg(s, 0x5001, 0xFF);
+            int r5580 = s->get_reg(s, 0x5580, 0xFF);
+            int r5588 = s->get_reg(s, 0x5588, 0xFF);
+            if (r5001 >= 0) s->set_reg(s, 0x5001, 0xFF, r5001 | 0x80);   /* Enable SDE */
+            if (r5580 >= 0) s->set_reg(s, 0x5580, 0xFF, r5580 | 0x06);   /* Enable SDE sat + contrast */
+            if (r5588 >= 0) s->set_reg(s, 0x5588, 0xFF, r5588 & ~0x40);  /* Manual UV saturation */
+            s->set_reg(s, 0x5583, 0xFF, 0x58);                           /* SATU: 0x40 (1.0x) -> 0x58 (1.38x) */
+            s->set_reg(s, 0x5584, 0xFF, 0x48);                           /* SATV: 0x2c (0.69x) -> 0x48 (1.13x; avoids magenta boost) */
+            ESP_LOGI(TAG, "OV3660 SDE regs: 0x5001=0x%02x 0x5580=0x%02x 0x5588=0x%02x SATU=0x%02x SATV=0x%02x",
+                     s->get_reg(s, 0x5001, 0xFF), s->get_reg(s, 0x5580, 0xFF),
+                     s->get_reg(s, 0x5588, 0xFF), s->get_reg(s, 0x5583, 0xFF),
+                     s->get_reg(s, 0x5584, 0xFF));
+        }
     }
     /* Discard 3 warmup frames so AWB/AEC settle before the first shot */
     for (int i = 0; i < 3; i++) {

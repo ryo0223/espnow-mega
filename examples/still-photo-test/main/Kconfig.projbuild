@@ -83,23 +83,23 @@ menu "ESP-NOW Still Photo Transfer Test"
             OV3660 white balance preset when AWB is enabled.
 
     config STILL_SATURATION
-        int "OV3660 Saturation (-2..2)"
-        range -2 2
-        default 2
+        int "OV3660 CMX Saturation (-4..4)"
+        range -4 4
+        default 4
         help
-            OV3660 color saturation boost. +2 counters OV3660's pale default output.
+            OV3660 ov3660.c supports -4..4 (CMX color matrix). +4 maximizes vividness.
 
     config STILL_CONTRAST
-        int "OV3660 Contrast (-2..2)"
-        range -2 2
-        default 1
+        int "OV3660 Contrast (-3..3)"
+        range -3 3
+        default 3
         help
-            OV3660 contrast adjustment (-2..2).
+            OV3660 contrast adjustment (-3..3).
 
     config STILL_AE_LEVEL
-        int "OV3660 Auto-Exposure Level (-2..2)"
-        range -2 2
-        default -1
+        int "OV3660 Auto-Exposure Level (-5..5)"
+        range -5 5
+        default 0
         help
-            OV3660 AE target offset (-2..2). -1 prevents highlight washout.
+            OV3660 AE target offset (-5..5). 0 keeps indoor exposure balanced without dark noise.
 endmenu
