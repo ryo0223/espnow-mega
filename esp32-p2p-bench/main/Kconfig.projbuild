@@ -36,4 +36,13 @@ menu "P2P Benchmark Configuration"
             Enable only on Seeed XIAO ESP32-C6 boards when using an approved
             external u.FL antenna. Leave disabled on generic ESP32-C6 DevKits.
 
+    config BENCH_HW_STATS_DEBUG
+        bool "Enable ESP32-C6 Wi-Fi HW TX/RX debug statistics (debug only)"
+        depends on IDF_TARGET_ESP32C6
+        default n
+        help
+            Logs per-interval hardware TX/RX/error counters (collisions, retries,
+            ACK timeouts, FCS/CRC errors, PHY aborts) via esp_wifi_he_private.h.
+            ESP32-C6 only (unavailable on ESP32-S3). Disabled by default.
+
 endmenu

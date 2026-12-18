@@ -1,5 +1,7 @@
 # `fast_espnow` Verified Test & Benchmark Results
 
+> **Baseline Scope:** All measurements in this document were captured on pre-v2 (v0.0.1, FEC-off) firmware prior to v2 re-measurement. When v2 intra-frame `RS(K, 2)` FEC is enabled in `espnow-live-video`, parity frames add ~20% (`K=10`) to ~25% (`K=8`) airtime overhead to recover 1–2 lost chunks per block.
+
 All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified Wi-Fi binary blobs or kernel patches) using:
 - **Seeed XIAO ESP32-C6** (`BASE MAC 10:bd:a3:xx:xx:xx`, `GPIO3=0` RF switch enable, `GPIO14=1` external u.FL antenna unless noted)
 - **Seeed XIAO ESP32-S3 Sense** (`MAC 90:70:69:xx:xx:xx`, OV3660 camera, 8 MB Octal PSRAM, external u.FL antenna)

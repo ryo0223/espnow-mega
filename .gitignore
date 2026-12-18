@@ -3,6 +3,7 @@
 *.a
 espnow-cli
 rpinow-cli
+test_core
 
 # ESP-IDF build & generated config artifacts
 **/build/

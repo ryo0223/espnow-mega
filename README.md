@@ -17,6 +17,8 @@ Connectionless, **100% stock-firmware** Wi-Fi P2P transport & zero-router live v
 
 Full details, logs, and recorded artifacts are compiled in [`BENCHMARKS.md`](BENCHMARKS.md).
 
+> **Note (pre-v2 baseline):** The throughput and video numbers below were measured on the pre-v2 (v0.0.1, FEC-off) firmware before re-benchmarking v2. Enabling v2 intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead in exchange for single/double-packet loss recovery.
+
 | Test | Throughput | Speedup vs Default v2.0 |
 | :--- | :--- | :--- |
 | Default ESP-NOW v1.0 (`1M`, `250 B`, `q=1`) | `0.47 Mbps` | `0.7×` |
@@ -89,6 +91,10 @@ python3 espnow-live-video/viewer.py --port /dev/ttyACM0 --record-seconds 10 --ou
 make clean && make
 ```
 *(Note: raw `AF_PACKET` injection/capture on Linux requires root or `CAP_NET_RAW` and a Wi-Fi interface/driver supporting monitor mode.)*
+
+### Hardware Debug Statistics (ESP32-C6 Only)
+
+For diagnosing 5m drop causes (collisions, EDCA retries, ACK timeouts, FCS/CRC errors, PHY aborts, RX buffer overflows), enable `CONFIG_BENCH_HW_STATS_DEBUG` or `CONFIG_VIDEO_HW_STATS_DEBUG` in `idf.py menuconfig` (**disabled by default**, debug only). Uses `esp_wifi_he_private.h` (`esp_wifi_get_tx_statistics`, `esp_wifi_get_rx_statistics`, `esp_test_get_rx_error_occurs`, `esp_test_get_hw_rx_statistics`) and is supported on **ESP32-C6 only** (unavailable on ESP32-S3). See [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire protocol, FEC, and adaptive pacing details.
 
 ## Regulatory Notice
 This project uses only unmodified stock Espressif ESP-IDF Wi-Fi / ESP-NOW APIs and does not patch radio firmware. However, external u.FL antennas (`CONFIG_XIAO_C6_RF_SWITCH`), TX power (`esp_wifi_set_max_tx_power`), channel selection, and HT40 bandwidth must comply with your local RF regulations. In Japan (TELEC / 技適), use only certified module + antenna combinations and configure the appropriate country code via `esp_wifi_set_country()`.

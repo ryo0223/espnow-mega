@@ -23,4 +23,48 @@ menu "ESP-NOW Live Video Config"
             Enable only on Seeed XIAO ESP32-C6 boards when using an approved
             external u.FL antenna. Leave disabled on generic ESP32-C6 DevKits.
 
+    config VIDEO_FEC_K
+        int "Intra-frame FEC data chunks per block (K)"
+        range 4 12
+        default 8
+        help
+            Number of data chunks protected by each RS(K, M) FEC block (4..12; 8 or 10 recommended).
+
+    config VIDEO_FEC_M
+        int "Intra-frame FEC parity chunks per block (M, 0=off, 1=XOR, 2=RS2)"
+        range 0 2
+        default 2
+        help
+            Number of parity chunks per FEC block. 2 enables recovery of up to 2 lost chunks per block.
+
+    config VIDEO_TX_PACING_ADAPTIVE
+        bool "Enable adaptive TX packet pacing (0us when clean, paced on loss)"
+        default y
+        help
+            When enabled, clean high-rung links (rung >= 6, PER < 2%) run with 0us
+            pacing so watermark pipelining keeps full throughput; pacing scales up
+            automatically under loss or lower MCS rungs to prevent queue bloat.
+
+    config VIDEO_DYNAMIC_QUALITY
+        bool "Enable dynamic resolution and JPEG quality adaptation"
+        default y
+        help
+            Dynamically adjusts JPEG quality and framesize (1080p/720p/480p) based on link PER and RX FPS.
+
+    config VIDEO_FRAME_DEADLINE_MS
+        int "TX stale-frame abort deadline (ms)"
+        range 40 500
+        default 120
+        help
+            Abort transmitting an in-progress frame if it exceeds this deadline so the next latest frame is sent.
+
+    config VIDEO_HW_STATS_DEBUG
+        bool "Enable ESP32-C6 Wi-Fi HW TX/RX debug statistics (debug only)"
+        depends on IDF_TARGET_ESP32C6
+        default n
+        help
+            Logs per-interval hardware TX/RX/error counters (collisions, retries,
+            ACK timeouts, FCS/CRC errors, PHY aborts) via esp_wifi_he_private.h.
+            ESP32-C6 only (unavailable on ESP32-S3). Disabled by default.
+
 endmenu

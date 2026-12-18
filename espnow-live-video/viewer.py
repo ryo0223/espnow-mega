@@ -2,22 +2,114 @@
 # SPDX-License-Identifier: Apache-2.0
 """
 ESP-NOW v2.0 Zero-AP Live Video Viewer
-Reads binary JPEG frames from ESP32-C6 USB-Serial/JTAG (/dev/ttyACM0)
+Reads binary JPEG frames from ESP32-C6 USB-Serial/JTAG (/dev/ttyACM0),
+tracks p50/p95/p99 RX reassembly & relative end-to-end transport latency + FEC recovery stats,
 and serves a live low-latency MJPEG web stream on http://127.0.0.1:8080
 """
 import argparse
+import collections
+import csv
 import http.server
+import json
 import socketserver
 import struct
 import subprocess
 import sys
 import threading
 import time
-import serial
+try:
+    import serial
+except ImportError:  # Allow offline unit tests without pyserial installed
+    serial = None
 
-SYNC = b"\xaa\x55\xfe\xed"
-HDR_FMT = "<IIbBH"  # frame_id, frame_len, rssi, ch, fps_x10
-HDR_SIZE = struct.calcsize(HDR_FMT)
+SYNC_V2 = b"\xab\x55\xfe\xed"
+SYNC_V1 = b"\xaa\x55\xfe\xed"
+# v2 vid_usb_hdr_t after 4-byte sync (20 bytes):
+# frame_id(I), frame_len(I), rssi(b), ch(B), fps_x10(H), tx_ts_ms(I), fec_recovered(H), rx_reasm_ms(H)
+HDR_V2_FMT = "<IIbBHIHH"
+HDR_V2_SIZE = struct.calcsize(HDR_V2_FMT)
+# legacy v1 header after 4-byte sync (12 bytes):
+# frame_id(I), frame_len(I), rssi(b), ch(B), fps_x10(H)
+HDR_V1_FMT = "<IIbBH"
+HDR_V1_SIZE = struct.calcsize(HDR_V1_FMT)
+
+
+class RelativeLatencyTracker:
+    """Tracks relative end-to-end transport latency above minimum-transit baseline.
+
+    TX (`tx_ts_ms`) and host (`host_ms`) clocks are unsynchronized, so
+    `raw_delta = host_ms - tx_ts_ms = clock_offset + transport_ms` (which already
+    includes air time, RX reassembly, and USB transfer). Subtracting the running
+    minimum `min_raw_delta_ms` yields `transport_rel_ms` without double-counting
+    `rx_reasm_ms`.
+    """
+
+    def __init__(self) -> None:
+        self.min_raw_delta_ms: float | None = None
+
+    def update(self, host_ms: float, tx_ts_ms: float) -> float:
+        raw_delta = host_ms - tx_ts_ms
+        if self.min_raw_delta_ms is None or raw_delta < self.min_raw_delta_ms:
+            self.min_raw_delta_ms = raw_delta
+        return raw_delta - self.min_raw_delta_ms
+
+
+def parse_frames_from_buffer(buf: bytearray) -> list[dict]:
+    """Parse complete V2 (24B) and legacy V1 (16B) framed JPEGs from a byte buffer."""
+    frames: list[dict] = []
+    while True:
+        idx2 = buf.find(SYNC_V2)
+        idx1 = buf.find(SYNC_V1)
+        if idx2 < 0 and idx1 < 0:
+            if len(buf) > 4:
+                del buf[:-3]
+            break
+        if idx2 >= 0 and (idx1 < 0 or idx2 <= idx1):
+            idx, is_v2, hdr_size = idx2, True, HDR_V2_SIZE
+        else:
+            idx, is_v2, hdr_size = idx1, False, HDR_V1_SIZE
+        if idx > 0:
+            del buf[:idx]
+        if len(buf) < 4 + hdr_size:
+            break
+        if is_v2:
+            (
+                frame_id,
+                frame_len,
+                rssi,
+                ch,
+                fps_x10,
+                tx_ts_ms,
+                fec_rec,
+                rx_reasm_ms,
+            ) = struct.unpack_from(HDR_V2_FMT, buf, 4)
+        else:
+            frame_id, frame_len, rssi, ch, fps_x10 = struct.unpack_from(HDR_V1_FMT, buf, 4)
+            tx_ts_ms, fec_rec, rx_reasm_ms = 0, 0, 0
+        if frame_len == 0 or frame_len > 131072:
+            del buf[:4]
+            continue
+        total = 4 + hdr_size + frame_len
+        if len(buf) < total:
+            break
+        jpeg = bytes(buf[4 + hdr_size : total])
+        del buf[:total]
+        frames.append(
+            {
+                "is_v2": is_v2,
+                "frame_id": frame_id,
+                "frame_len": frame_len,
+                "rssi": rssi,
+                "ch": ch,
+                "fps_x10": fps_x10,
+                "tx_ts_ms": tx_ts_ms,
+                "fec_rec": fec_rec,
+                "rx_reasm_ms": rx_reasm_ms,
+                "jpeg": jpeg,
+            }
+        )
+    return frames
+
 
 state = {
     "jpeg": None,
@@ -28,16 +120,40 @@ state = {
     "rx_fps": 0.0,
     "host_fps": 0.0,
     "mbps": 0.0,
+    "fec_recovered": 0,
+    "reasm_p50_ms": 0.0,
+    "reasm_p95_ms": 0.0,
+    "reasm_p99_ms": 0.0,
+    "transport_rel_p50_ms": 0.0,
+    "transport_rel_p95_ms": 0.0,
+    "transport_rel_p99_ms": 0.0,
     "cond": threading.Condition(),
 }
 
-def serial_reader(port: str, save_snapshot: str | None, record_seconds: float, output_mp4: str | None):
+
+def percentile(values: collections.deque, pct: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    idx = int(round((pct / 100.0) * (len(s) - 1)))
+    idx = max(0, min(len(s) - 1, idx))
+    return float(s[idx])
+
+
+def serial_reader(
+    port: str,
+    save_snapshot: str | None,
+    record_seconds: float,
+    output_mp4: str | None,
+    csv_path: str | None,
+):
     ser = serial.Serial(port, 115200, timeout=0.05)
     ser.dtr = False
     ser.rts = False
     buf = bytearray()
     frames = 0
     bytes_in = 0
+    fec_window = 0
     t0 = time.time()
     saved = False
 
@@ -45,88 +161,140 @@ def serial_reader(port: str, save_snapshot: str | None, record_seconds: float, o
     rec_start: float | None = None
     rec_bytes = 0
 
+    reasm_hist: collections.deque[float] = collections.deque(maxlen=128)
+    transport_rel_hist: collections.deque[float] = collections.deque(maxlen=128)
+    rel_tracker = RelativeLatencyTracker()
+
+    csv_file = None
+    csv_writer = None
+    if csv_path:
+        csv_file = open(csv_path, "w", newline="", encoding="utf-8")
+        csv_writer = csv.writer(csv_file)
+        csv_writer.writerow([
+            "host_ts_s", "frame_id", "frame_len", "rssi_dbm", "ch",
+            "rx_fps", "tx_ts_ms", "fec_recovered", "rx_reasm_ms", "transport_rel_ms",
+        ])
+
     print(f"[viewer] Listening on {port} for ESP-NOW v2.0 live JPEG frames...", flush=True)
-    while True:
-        chunk = ser.read(max(1, ser.in_waiting))
-        if not chunk:
-            continue
-        buf.extend(chunk)
+    try:
         while True:
-            idx = buf.find(SYNC)
-            if idx < 0:
-                if len(buf) > 4:
-                    del buf[:-3]
-                break
-            if idx > 0:
-                del buf[:idx]
-            if len(buf) < 4 + HDR_SIZE:
-                break
-            frame_id, frame_len, rssi, ch, fps_x10 = struct.unpack_from(HDR_FMT, buf, 4)
-            if frame_len == 0 or frame_len > 131072:
-                del buf[:4]
+            chunk = ser.read(max(1, ser.in_waiting))
+            if not chunk:
                 continue
-            total = 4 + HDR_SIZE + frame_len
-            if len(buf) < total:
-                break
-            jpeg = bytes(buf[4 + HDR_SIZE : total])
-            del buf[:total]
+            buf.extend(chunk)
+            for fr in parse_frames_from_buffer(buf):
+                frame_id = fr["frame_id"]
+                frame_len = fr["frame_len"]
+                rssi = fr["rssi"]
+                ch = fr["ch"]
+                fps_x10 = fr["fps_x10"]
+                tx_ts_ms = fr["tx_ts_ms"]
+                fec_rec = fr["fec_rec"]
+                rx_reasm_ms = fr["rx_reasm_ms"]
+                jpeg = fr["jpeg"]
 
-            if len(jpeg) >= 4 and jpeg[0] == 0xFF and jpeg[1] == 0xD8:
-                frames += 1
-                bytes_in += len(jpeg)
-                now = time.time()
-                if now - t0 >= 1.0:
-                    host_fps = frames / (now - t0)
-                    mbps = (bytes_in * 8.0) / ((now - t0) * 1e6)
-                    print(f"[LIVE] {host_fps:.1f} FPS | {mbps:.2f} Mbps | frame #{frame_id} ({len(jpeg)} B) | Ch {ch} | RSSI {rssi} dBm", flush=True)
-                    state["host_fps"] = host_fps
-                    state["mbps"] = mbps
-                    frames = 0
-                    bytes_in = 0
-                    t0 = now
+                if len(jpeg) >= 4 and jpeg[0] == 0xFF and jpeg[1] == 0xD8:
+                    now = time.time()
+                    host_ms = time.monotonic() * 1000.0
+                    transport_rel_ms = (
+                        rel_tracker.update(host_ms, float(tx_ts_ms))
+                        if fr["is_v2"]
+                        else 0.0
+                    )
 
-                if save_snapshot and not saved:
-                    with open(save_snapshot, "wb") as f:
-                        f.write(jpeg)
-                    print(f"[viewer] Saved live snapshot to {save_snapshot}", flush=True)
-                    saved = True
+                    reasm_hist.append(float(rx_reasm_ms))
+                    transport_rel_hist.append(transport_rel_ms)
+                    frames += 1
+                    bytes_in += len(jpeg)
+                    fec_window += fec_rec
 
-                if record_seconds > 0 and output_mp4:
-                    if rec_start is None:
-                        rec_start = now
-                        print(f"[record] Started recording {record_seconds:.1f}s to {output_mp4}...", flush=True)
-                    rec_frames.append(jpeg)
-                    rec_bytes += len(jpeg)
-                    elapsed = now - rec_start
-                    if elapsed >= record_seconds:
-                        avg_fps = len(rec_frames) / elapsed
-                        avg_mbps = (rec_bytes * 8.0) / (elapsed * 1e6)
-                        print(f"[record] Captured {len(rec_frames)} frames in {elapsed:.2f}s ({avg_fps:.1f} FPS, {avg_mbps:.2f} Mbps) -> encoding MP4...", flush=True)
-                        cmd = [
-                            "ffmpeg", "-y", "-loglevel", "error",
-                            "-f", "image2pipe", "-vcodec", "mjpeg",
-                            "-r", f"{max(avg_fps, 1.0):.2f}", "-i", "-",
-                            "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                            "-movflags", "+faststart", output_mp4,
-                        ]
-                        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-                        assert proc.stdin is not None
-                        for fr in rec_frames:
-                            proc.stdin.write(fr)
-                        proc.stdin.close()
-                        proc.wait()
-                        print(f"[record] DONE! Saved {output_mp4} (rc={proc.returncode})", flush=True)
-                        ser.close()
-                        sys.exit(proc.returncode)
+                    if csv_writer:
+                        csv_writer.writerow([
+                            f"{now:.3f}", frame_id, len(jpeg), rssi, ch,
+                            f"{fps_x10 / 10.0:.1f}", tx_ts_ms, fec_rec,
+                            rx_reasm_ms, f"{transport_rel_ms:.1f}",
+                        ])
+                        csv_file.flush()
 
-                with state["cond"]:
-                    state["jpeg"] = jpeg
-                    state["frame_id"] = frame_id
-                    state["frame_len"] = len(jpeg)
-                    state["rssi"] = rssi
-                    state["ch"] = ch
-                    state["rx_fps"] = fps_x10 / 10.0
-                    state["cond"].notify_all()
+                    if now - t0 >= 1.0:
+                        host_fps = frames / (now - t0)
+                        mbps = (bytes_in * 8.0) / ((now - t0) * 1e6)
+                        r_p50 = percentile(reasm_hist, 50)
+                        r_p95 = percentile(reasm_hist, 95)
+                        r_p99 = percentile(reasm_hist, 99)
+                        t_p50 = percentile(transport_rel_hist, 50)
+                        t_p95 = percentile(transport_rel_hist, 95)
+                        t_p99 = percentile(transport_rel_hist, 99)
+                        print(
+                            f"[LIVE] {host_fps:.1f} FPS | {mbps:.2f} Mbps | frame #{frame_id} ({len(jpeg)} B) | "
+                            f"Ch {ch} | RSSI {rssi} dBm | FEC +{fec_window} | "
+                            f"reasm p50/95/99={r_p50:.0f}/{r_p95:.0f}/{r_p99:.0f}ms | "
+                            f"rel_lat p50/95/99={t_p50:.0f}/{t_p95:.0f}/{t_p99:.0f}ms",
+                            flush=True,
+                        )
+                        state["host_fps"] = host_fps
+                        state["mbps"] = mbps
+                        state["fec_recovered"] = fec_window
+                        state["reasm_p50_ms"] = r_p50
+                        state["reasm_p95_ms"] = r_p95
+                        state["reasm_p99_ms"] = r_p99
+                        state["transport_rel_p50_ms"] = t_p50
+                        state["transport_rel_p95_ms"] = t_p95
+                        state["transport_rel_p99_ms"] = t_p99
+                        frames = 0
+                        bytes_in = 0
+                        fec_window = 0
+                        t0 = now
+
+                    if save_snapshot and not saved:
+                        with open(save_snapshot, "wb") as f:
+                            f.write(jpeg)
+                        print(f"[viewer] Saved live snapshot to {save_snapshot}", flush=True)
+                        saved = True
+
+                    if record_seconds > 0 and output_mp4:
+                        if rec_start is None:
+                            rec_start = now
+                            print(f"[record] Started recording {record_seconds:.1f}s to {output_mp4}...", flush=True)
+                        rec_frames.append(jpeg)
+                        rec_bytes += len(jpeg)
+                        elapsed = now - rec_start
+                        if elapsed >= record_seconds:
+                            avg_fps = len(rec_frames) / elapsed
+                            avg_mbps = (rec_bytes * 8.0) / (elapsed * 1e6)
+                            print(
+                                f"[record] Captured {len(rec_frames)} frames in {elapsed:.2f}s "
+                                f"({avg_fps:.1f} FPS, {avg_mbps:.2f} Mbps) -> encoding MP4...",
+                                flush=True,
+                            )
+                            cmd = [
+                                "ffmpeg", "-y", "-loglevel", "error",
+                                "-f", "image2pipe", "-vcodec", "mjpeg",
+                                "-r", f"{max(avg_fps, 1.0):.2f}", "-i", "-",
+                                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                                "-movflags", "+faststart", output_mp4,
+                            ]
+                            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+                            assert proc.stdin is not None
+                            for rec_fr in rec_frames:
+                                proc.stdin.write(rec_fr)
+                            proc.stdin.close()
+                            proc.wait()
+                            print(f"[record] DONE! Saved {output_mp4} (rc={proc.returncode})", flush=True)
+                            ser.close()
+                            sys.exit(proc.returncode)
+
+                    with state["cond"]:
+                        state["jpeg"] = jpeg
+                        state["frame_id"] = frame_id
+                        state["frame_len"] = len(jpeg)
+                        state["rssi"] = rssi
+                        state["ch"] = ch
+                        state["rx_fps"] = fps_x10 / 10.0
+                        state["cond"].notify_all()
+    finally:
+        if csv_file:
+            csv_file.close()
 
 
 HTML_PAGE = b"""<!doctype html>
@@ -154,13 +322,14 @@ HTML_PAGE = b"""<!doctype html>
         const r = await fetch('/stats');
         const s = await r.json();
         document.getElementById('hud').textContent =
-          `${s.host_fps.toFixed(1)} FPS | ${s.mbps.toFixed(2)} Mbps | Ch ${s.ch} | RSSI ${s.rssi} dBm | ${(s.frame_len/1024).toFixed(1)} KB`;
+          `${s.host_fps.toFixed(1)} FPS | ${s.mbps.toFixed(2)} Mbps | Ch ${s.ch} | RSSI ${s.rssi} dBm | FEC +${s.fec_recovered} | reasm p95 ${s.reasm_p95_ms.toFixed(0)}ms | rel_lat p50/95/99 ${s.transport_rel_p50_ms.toFixed(0)}/${s.transport_rel_p95_ms.toFixed(0)}/${s.transport_rel_p99_ms.toFixed(0)}ms`;
       } catch(e) {}
     }, 500);
   </script>
 </body>
 </html>
 """
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -173,7 +342,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(HTML_PAGE)
         elif self.path == "/stats":
-            import json
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -184,6 +352,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "ch": state["ch"],
                 "frame_len": state["frame_len"],
                 "frame_id": state["frame_id"],
+                "fec_recovered": state["fec_recovered"],
+                "reasm_p50_ms": state["reasm_p50_ms"],
+                "reasm_p95_ms": state["reasm_p95_ms"],
+                "reasm_p99_ms": state["reasm_p99_ms"],
+                "transport_rel_p50_ms": state["transport_rel_p50_ms"],
+                "transport_rel_p95_ms": state["transport_rel_p95_ms"],
+                "transport_rel_p99_ms": state["transport_rel_p99_ms"],
             }).encode())
         elif self.path == "/stream.mjpg":
             self.send_response(200)
@@ -210,8 +385,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
@@ -220,12 +397,17 @@ if __name__ == "__main__":
     ap.add_argument("--snapshot", default=None)
     ap.add_argument("--record-seconds", type=float, default=0.0)
     ap.add_argument("--output", default="espnow-live-video/live_test.mp4")
+    ap.add_argument("--csv", default=None, help="Optional CSV path for per-frame latency and FEC log")
     args = ap.parse_args()
 
     if args.record_seconds > 0:
-        serial_reader(args.port, args.snapshot, args.record_seconds, args.output)
+        serial_reader(args.port, args.snapshot, args.record_seconds, args.output, args.csv)
     else:
-        t = threading.Thread(target=serial_reader, args=(args.port, args.snapshot, 0.0, None), daemon=True)
+        t = threading.Thread(
+            target=serial_reader,
+            args=(args.port, args.snapshot, 0.0, None, args.csv),
+            daemon=True,
+        )
         t.start()
         print(f"[viewer] Open http://127.0.0.1:{args.http_port} to watch live video!")
         ThreadedHTTPServer(("127.0.0.1", args.http_port), Handler).serve_forever()

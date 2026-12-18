@@ -15,7 +15,7 @@ extern "C" {
 #define FAST_ESPNOW_RENDEZVOUS_CH   11
 #define FAST_ESPNOW_CTRL_MAGIC      0x464E4F57U /* "FNOW" */
 #define FAST_ESPNOW_DATA_MAGIC      0x46444154U /* "FDAT" */
-#define FAST_ESPNOW_MAX_PAYLOAD     (ESP_NOW_MAX_DATA_LEN_V2 - 8) /* 1462 bytes */
+#define FAST_ESPNOW_MAX_PAYLOAD     (ESP_NOW_MAX_DATA_LEN_V2 - 12) /* 1458 bytes */
 
 /* Chip model identifiers exchanged during HELLO / HELLO_ACK */
 typedef enum {
@@ -33,11 +33,14 @@ typedef enum {
 #define FAST_CAP_11AX_HE    (1U << 1)
 #define FAST_CAP_5GHZ       (1U << 2)
 #define FAST_CAP_LR         (1U << 3)
+#define FAST_CAP_RTT_PROBE  (1U << 4) /* Supports FAST_MSG_RTT_PING / PONG echo */
 
 typedef enum {
     FAST_MSG_HELLO     = 1,
     FAST_MSG_HELLO_ACK = 2,
     FAST_MSG_FEEDBACK  = 3,
+    FAST_MSG_RTT_PING  = 4,
+    FAST_MSG_RTT_PONG  = 5,
 } fast_msg_type_t;
 
 typedef struct __attribute__((packed)) {
@@ -49,10 +52,10 @@ typedef struct __attribute__((packed)) {
 
 typedef struct __attribute__((packed)) {
     uint32_t           magic;            /* FAST_ESPNOW_CTRL_MAGIC */
-    uint8_t            msg_type;         /* fast_msg_type_t */
+    uint8_t            msg_type;         /* fast_msg_type_t (1..3) */
     uint8_t            primary_ch;       /* Agreed channel (HELLO_ACK) */
     uint8_t            second_ch;        /* wifi_second_chan_t */
-    uint8_t            agreed_rung;      /* Initial rate ladder index (0..5) */
+    uint8_t            agreed_rung;      /* Initial rate ladder index (0..7) */
     int8_t             tx_pwr_qdbm;      /* Current TX power (HELLO) or target TX power (ACK/FB) in 0.25 dBm */
     int8_t             measured_rssi;    /* RX measured RSSI (dBm) */
     int8_t             noise_floor;      /* RX noise floor (dBm) */
@@ -61,13 +64,23 @@ typedef struct __attribute__((packed)) {
     uint16_t           rx_drops;         /* Drops in last 500ms window (FEEDBACK) */
     uint16_t           ch_scores[4];     /* NAN-style per-candidate interference: [Ch1+, Ch6+, Ch6-, Ch11-] */
     fast_espnow_caps_t caps;
-    uint8_t            max_burst_drop;   /* Gilbert-Elliott max consecutive drop burst (FEEDBACK) */
-    uint8_t            rec_fec_k;        /* LDMP-FEC recommended K data packets per block */
+    uint8_t            max_burst_drop;   /* Max consecutive drop burst in window (FEEDBACK) */
+    uint8_t            rec_fec_k;        /* Recommended FEC block data count K (4..12) */
 } fast_ctrl_pkt_t;
+
+/* Out-of-band nonce-correlated RTT probe (16 bytes; ignored by legacy v1 RX) */
+typedef struct __attribute__((packed)) {
+    uint32_t magic;                      /* FAST_ESPNOW_CTRL_MAGIC ("FNOW") */
+    uint8_t  msg_type;                   /* FAST_MSG_RTT_PING (4) or FAST_MSG_RTT_PONG (5) */
+    uint8_t  reserved[3];                /* 0 */
+    uint32_t nonce;                      /* Monotonic probe nonce echoed verbatim */
+    uint32_t tx_ts_us;                   /* Low 32 bits of TX esp_timer_get_time() */
+} fast_rtt_pkt_t;
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;                      /* FAST_ESPNOW_DATA_MAGIC */
     uint32_t seq;
+    uint32_t tx_ts_us;                   /* Low 32 bits of TX timestamp in us */
 } fast_data_hdr_t;
 
 /* Start the self-negotiating RX node (listens on rendezvous ch, negotiates, receives & sends feedback) */

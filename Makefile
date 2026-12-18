@@ -1,6 +1,7 @@
 CC      ?= gcc
 AR      ?= ar
 CFLAGS  ?= -Wall -Wextra -O2 -Iinclude
+SAN_FLAGS ?= -Wall -Wextra -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Iinclude
 
 LIB_SRC  = src/espnow.c
 LIB_OBJ  = $(LIB_SRC:.c=.o)
@@ -9,7 +10,17 @@ LIB_OUT  = libespnow.a
 CLI_SRC  = examples/cli.c
 CLI_OUT  = espnow-cli
 
-.PHONY: all clean
+TEST_OUT     = test_core
+TEST_SAN_OUT = test_core_san
+TEST_SRCS    = tests/test_core.c \
+               espnow-live-video/main/fec_rs2.c \
+               espnow-live-video/main/vid_adapt.c \
+               espnow-live-video/main/vid_pacing.c \
+               esp32-p2p-bench/main/rate_ctrl.c \
+               esp32-p2p-bench/main/latency_stats.c \
+               esp32-p2p-bench/main/tx_probe_acct.c
+
+.PHONY: all test test-san clean
 
 all: $(LIB_OUT) $(CLI_OUT)
 
@@ -22,5 +33,13 @@ $(CLI_OUT): $(CLI_SRC) $(LIB_OUT)
 %.o: %.c include/espnow.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
+test: $(TEST_SRCS)
+	$(CC) $(CFLAGS) -Iespnow-live-video/main -Iesp32-p2p-bench/main $(TEST_SRCS) -o $(TEST_OUT)
+	./$(TEST_OUT)
+
+test-san: $(TEST_SRCS)
+	$(CC) $(SAN_FLAGS) -Iespnow-live-video/main -Iesp32-p2p-bench/main $(TEST_SRCS) -o $(TEST_SAN_OUT)
+	./$(TEST_SAN_OUT)
+
 clean:
-	rm -f $(LIB_OBJ) $(LIB_OUT) $(CLI_OUT)
+	rm -f $(LIB_OBJ) $(LIB_OUT) $(CLI_OUT) $(TEST_OUT) $(TEST_SAN_OUT)

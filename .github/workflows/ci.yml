@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Linux library and CLI
+        run: make all
+
+      - name: Run portable C core unit tests (FEC, adaptive MCS, video adapt, pacing, latency, probe acct)
+        run: make test
+
+      - name: Run portable C core unit tests under ASan/UBSan
+        run: make test-san
+
+      - name: Python syntax check and viewer V1/V2 + relative latency tests
+        run: |
+          python3 -m py_compile espnow-live-video/viewer.py tools/distance_sweep.py tests/test_viewer.py
+          python3 tests/test_viewer.py
+
+      - name: Smoke test distance_sweep.py offline parser
+        run: |
+          printf 'CSV,1000,11,HT40,HT40 MCS7S,28.500,1200,5,0.41,380,620,910,-42,53,16.00,HOLD\n' > /tmp/sample_sweep.log
+          python3 tools/distance_sweep.py --input /tmp/sample_sweep.log --distance-m 5 --env indoor-10ap --mode adaptive --output /tmp/sample_sweep.csv
+          test -s /tmp/sample_sweep.csv
+
+  esp-idf-build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.4.5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: esp32-p2p-bench
+            target: esp32s3
+            overlay: ""
+            expect_grep: "CONFIG_BENCH_MODE_UDP=y"
+            forbid_grep: "HW_STATS_DEBUG=y"
+          - project: esp32-p2p-bench
+            target: esp32s3
+            overlay: sdkconfig.defaults.bench_espnow_sta
+            expect_grep: "CONFIG_BENCH_MODE_ESPNOW=y"
+            expect_grep2: "CONFIG_BENCH_ROLE_STA=y"
+            forbid_grep: "HW_STATS_DEBUG=y"
+          - project: esp32-p2p-bench
+            target: esp32c6
+            overlay: sdkconfig.defaults.bench_espnow_rx
+            expect_grep: "CONFIG_BENCH_MODE_ESPNOW=y"
+            expect_grep2: "CONFIG_BENCH_ROLE_AP=y"
+            forbid_grep: "HW_STATS_DEBUG=y"
+          - project: esp32-p2p-bench
+            target: esp32c6
+            overlay: sdkconfig.defaults.c6_stats
+            expect_grep: "CONFIG_BENCH_HW_STATS_DEBUG=y"
+            forbid_grep: ""
+          - project: espnow-live-video
+            target: esp32s3
+            overlay: sdkconfig.defaults.video_tx
+            expect_grep: "CONFIG_VIDEO_ROLE_TX=y"
+            forbid_grep: "HW_STATS_DEBUG=y"
+          - project: espnow-live-video
+            target: esp32c6
+            overlay: ""
+            expect_grep: "CONFIG_VIDEO_ROLE_RX=y"
+            forbid_grep: "HW_STATS_DEBUG=y"
+          - project: espnow-live-video
+            target: esp32c6
+            overlay: sdkconfig.defaults.c6_stats
+            expect_grep: "CONFIG_VIDEO_HW_STATS_DEBUG=y"
+            forbid_grep: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build ${{ matrix.project }} (${{ matrix.target }} ${{ matrix.overlay }})
+        run: |
+          cd ${{ matrix.project }}
+          if [ -n "${{ matrix.overlay }}" ]; then
+            idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;${{ matrix.overlay }}" set-target ${{ matrix.target }}
+            idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;${{ matrix.overlay }}" build
+          else
+            idf.py set-target ${{ matrix.target }}
+            idf.py build
+          fi
+          if [ -n "${{ matrix.expect_grep }}" ]; then
+            grep -q "${{ matrix.expect_grep }}" sdkconfig
+          fi
+          if [ -n "${{ matrix.expect_grep2 }}" ]; then
+            grep -q "${{ matrix.expect_grep2 }}" sdkconfig
+          fi
+          if [ -n "${{ matrix.forbid_grep }}" ]; then
+            ! grep -q "${{ matrix.forbid_grep }}" sdkconfig
+          fi
