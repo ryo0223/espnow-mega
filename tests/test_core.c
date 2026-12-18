@@ -3,9 +3,11 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "chan_select.h"
+#include "still_session.h"
 #include "fec_rs2.h"
 #include "latency_stats.h"
 #include "rate_ctrl.h"
@@ -709,6 +711,132 @@ static void test_chan_airtime(void) {
     assert(sh.bss_load_pm == 600 && sh.combined_load_pm == 600 && sh.score >= 6000);
 }
 
+
+static void test_still_session(void) {
+    assert(sizeof(still_usb_hdr_t) == 32);
+    assert(sizeof(still_chunk_hdr_t) == 24);
+    assert(STILL_CHUNK_PAYLOAD_MAX == 1446U);
+    assert(STILL_MAX_CHUNKS == 136U);
+
+    /* 1. 30s capture schedule & 5-min (300s) stop timer */
+    const int64_t t0 = 10000000LL; /* 10s */
+    assert(still_session_next_capture_us(t0, 0, 30) == t0);
+    assert(still_session_next_capture_us(t0, 1, 30) == t0 + 30000000LL);
+    assert(still_session_next_capture_us(t0, 9, 30) == t0 + 270000000LL);
+    assert(!still_session_should_stop(t0, t0 + 299999999LL, 300));
+    assert(still_session_should_stop(t0, t0 + 300000000LL, 300));
+    assert(still_session_should_stop(t0, t0 + 305000000LL, 300));
+
+    /* 2. QXGA-sized (~140 KB) streaming RS(10,2) photo reassembly */
+    const uint32_t frame_len = 140000U;
+    const uint8_t fec_k = 10;
+    const uint8_t fec_m = 2;
+    const uint16_t total_chunks = (uint16_t)((frame_len + STILL_CHUNK_PAYLOAD_MAX - 1U) / STILL_CHUNK_PAYLOAD_MAX);
+    assert(total_chunks == 97U);
+
+    uint8_t *src = (uint8_t *)malloc(frame_len);
+    uint8_t *rx_buf = (uint8_t *)malloc(STILL_MAX_PHOTO_BYTES);
+    assert(src && rx_buf);
+    for (uint32_t i = 0; i < frame_len; i++) {
+        src[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
+    }
+    src[0] = 0xFF; src[1] = 0xD8;
+    src[frame_len - 2] = 0xFF; src[frame_len - 1] = 0xD9;
+
+    still_reasm_t r;
+    still_reasm_init(&r, rx_buf, STILL_MAX_PHOTO_BYTES);
+    assert(still_reasm_begin(&r, 7, frame_len, total_chunks, fec_k, fec_m, 1000LL));
+
+    uint8_t p0[STILL_CHUNK_PAYLOAD_MAX];
+    uint8_t p1[STILL_CHUNK_PAYLOAD_MAX];
+    uint8_t padded[STILL_CHUNK_PAYLOAD_MAX];
+
+    for (uint16_t blk_start = 0, blk_id = 0; blk_start < total_chunks; blk_start += fec_k, blk_id++) {
+        uint8_t cnt = (uint8_t)((total_chunks - blk_start) > fec_k ? fec_k : (total_chunks - blk_start));
+        const uint8_t *ptrs[FEC_RS2_MAX_K];
+        for (uint8_t j = 0; j < cnt; j++) {
+            uint16_t cidx = (uint16_t)(blk_start + j);
+            size_t off = (size_t)cidx * STILL_CHUNK_PAYLOAD_MAX;
+            size_t rem = frame_len - off;
+            size_t clen = rem > STILL_CHUNK_PAYLOAD_MAX ? STILL_CHUNK_PAYLOAD_MAX : rem;
+            if (clen == STILL_CHUNK_PAYLOAD_MAX) {
+                ptrs[j] = src + off;
+            } else {
+                memcpy(padded, src + off, clen);
+                memset(padded + clen, 0, STILL_CHUNK_PAYLOAD_MAX - clen);
+                ptrs[j] = padded;
+            }
+
+            bool drop = (cidx == 3) || (cidx == 20) || (cidx == 27) ||
+                        (cidx == total_chunks - 2) || (cidx == total_chunks - 1);
+            if (!drop) {
+                still_chunk_hdr_t h = {
+                    .magic = STILL_CHUNK_MAGIC,
+                    .photo_id = 7,
+                    .frame_len = frame_len,
+                    .tx_ts_ms = 500,
+                    .chunk_idx = cidx,
+                    .total_chunks = total_chunks,
+                    .fec_k = fec_k,
+                    .fec_m = fec_m,
+                    .flags = 0,
+                    .reserved = 0,
+                };
+                still_reasm_on_chunk(&r, &h, src + off, clen, 2000LL + cidx * 100LL);
+            }
+        }
+        fec_rs2_encode(ptrs, cnt, STILL_CHUNK_PAYLOAD_MAX, p0, p1);
+        for (uint8_t pidx = 0; pidx < fec_m; pidx++) {
+            still_chunk_hdr_t ph = {
+                .magic = STILL_CHUNK_MAGIC,
+                .photo_id = 7,
+                .frame_len = frame_len,
+                .tx_ts_ms = 500,
+                .chunk_idx = (uint16_t)((blk_id << 2) | pidx),
+                .total_chunks = total_chunks,
+                .fec_k = fec_k,
+                .fec_m = fec_m,
+                .flags = (uint8_t)(STILL_FLAG_PARITY | (pidx ? STILL_FLAG_PARITY_P1 : 0)),
+                .reserved = 0,
+            };
+            still_reasm_on_chunk(&r, &ph, pidx == 0 ? p0 : p1, STILL_CHUNK_PAYLOAD_MAX, 5000LL + blk_id * 100LL);
+        }
+    }
+
+    assert(still_reasm_finalize(&r));
+    assert(r.completed);
+    assert(r.received_chunks == total_chunks);
+    assert(r.fec_recovered == 5);
+    assert(memcmp(rx_buf, src, frame_len) == 0);
+
+    /* 3. Unrecoverable 3-chunk loss in a single block must fail finalize */
+    assert(still_reasm_begin(&r, 8, 10U * STILL_CHUNK_PAYLOAD_MAX, 10, 10, 2, 10000LL));
+    for (uint16_t cidx = 3; cidx < 10; cidx++) {
+        still_chunk_hdr_t h = {
+            .magic = STILL_CHUNK_MAGIC,
+            .photo_id = 8,
+            .frame_len = 10U * STILL_CHUNK_PAYLOAD_MAX,
+            .tx_ts_ms = 600,
+            .chunk_idx = cidx,
+            .total_chunks = 10,
+            .fec_k = 10,
+            .fec_m = 2,
+            .flags = 0,
+            .reserved = 0,
+        };
+        still_reasm_on_chunk(&r, &h, src + cidx * STILL_CHUNK_PAYLOAD_MAX, STILL_CHUNK_PAYLOAD_MAX, 11000LL);
+    }
+    assert(!still_reasm_finalize(&r));
+    assert(!r.completed);
+    assert(r.received_chunks == 7);
+
+    /* 4. Oversized photo (> STILL_MAX_PHOTO_BYTES) rejected cleanly */
+    assert(!still_reasm_begin(&r, 9, STILL_MAX_PHOTO_BYTES + 1U, 137, 10, 2, 12000LL));
+
+    free(src);
+    free(rx_buf);
+}
+
 int main(void) {
     test_fec_rs2_block(8, 256);
     test_fec_rs2_block(10, 197);
@@ -721,6 +849,7 @@ int main(void) {
     test_latency_stats();
     test_chan_select();
     test_chan_airtime();
+    test_still_session();
     printf("ALL CORE UNIT TESTS PASSED (FEC, pacing, PER-driven MCS/BW, near-range immunity, non-draining probe isolation, legacy RX, fixed channel)\n");
     return 0;
 }

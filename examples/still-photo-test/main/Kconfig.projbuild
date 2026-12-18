@@ -1,0 +1,105 @@
+menu "ESP-NOW Still Photo Transfer Test"
+
+    choice STILL_ROLE
+        prompt "Device Role"
+        default STILL_ROLE_RX
+        help
+            Select whether this board is the XIAO ESP32S3 Sense Camera TX
+            or the ESP32-C6 USB Receiver (session controller).
+        config STILL_ROLE_TX
+            bool "Camera TX (ESP32-S3 Sense OV3660, 2048x1536 JPEG every 30s)"
+        config STILL_ROLE_RX
+            bool "USB RX Controller (ESP32-C6, sends START / STOP after 5 min)"
+    endchoice
+
+    config PEER_MAC
+        string "Peer MAC address (AA:BB:CC:DD:EE:FF)"
+        default "02:00:00:00:00:01"
+        help
+            Set to the peer board's Wi-Fi MAC address (printed on boot).
+            On TX (S3): set to the C6 RX MAC.
+            On RX (C6): optional when waiting for TX READY, or set to S3 TX MAC.
+
+    config FIXED_CHANNEL
+        int "Fixed operating channel (0 = auto airtime scan, 1..13 = fixed)"
+        range 0 13
+        default 0
+        help
+            0 = dual-end promiscuous airtime + BSS Load IE automatic channel selection.
+            1..13 = pin operating channel for reproducible A/B testing (JP TELEC).
+
+    config XIAO_C6_RF_SWITCH
+        bool "Enable Seeed XIAO ESP32-C6 external u.FL RF switch (GPIO3=0, GPIO14=1)"
+        default n
+        help
+            Enable only on Seeed XIAO ESP32-C6 when using an approved external u.FL antenna.
+
+    config STILL_INTERVAL_SEC
+        int "Photo capture interval in seconds"
+        range 5 300
+        default 30
+        help
+            Interval between 2048x1536 JPEG captures (default 30s).
+
+    config STILL_DURATION_SEC
+        int "Total test session duration in seconds (RX sends STOP after this)"
+        range 30 3600
+        default 300
+        help
+            Total test duration controlled by C6 RX (default 300s = 5 minutes).
+
+    config STILL_JPEG_QUALITY
+        int "OV3660 QXGA JPEG quality (lower = higher quality / larger file)"
+        range 8 30
+        default 14
+        help
+            Default 14 keeps 2048x1536 JPEG typically around 80-160 KB (fits C6 RX 192 KB buffer).
+
+    config STILL_FEC_K
+        int "Intra-photo FEC block size K (data chunks per RS(K,M) block)"
+        range 4 12
+        default 10
+
+    config STILL_FEC_M
+        int "Intra-photo FEC parity chunks M (0=off, 1=XOR, 2=RS(K,2))"
+        range 0 2
+        default 2
+
+    config STILL_TX_PACING_ADAPTIVE
+        bool "Adaptive TX pacing (reuses espnow-live-video vid_pacing)"
+        default y
+
+    config STILL_PHOTO_DEADLINE_MS
+        int "Per-photo TX transfer timeout in milliseconds"
+        range 2000 25000
+        default 10000
+
+
+    config STILL_WB_MODE
+        int "OV3660 White Balance Mode (0=Auto, 1=Sunny, 2=Cloudy, 3=Office, 4=Home)"
+        range 0 4
+        default 0
+        help
+            OV3660 white balance preset when AWB is enabled.
+
+    config STILL_SATURATION
+        int "OV3660 Saturation (-2..2)"
+        range -2 2
+        default 2
+        help
+            OV3660 color saturation boost. +2 counters OV3660's pale default output.
+
+    config STILL_CONTRAST
+        int "OV3660 Contrast (-2..2)"
+        range -2 2
+        default 1
+        help
+            OV3660 contrast adjustment (-2..2).
+
+    config STILL_AE_LEVEL
+        int "OV3660 Auto-Exposure Level (-2..2)"
+        range -2 2
+        default -1
+        help
+            OV3660 AE target offset (-2..2). -1 prevents highlight washout.
+endmenu

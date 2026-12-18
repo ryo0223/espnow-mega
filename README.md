@@ -38,6 +38,7 @@ Full details, logs, and recorded artifacts are compiled in [`BENCHMARKS.md`](BEN
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Complete compiled benchmark tables, 5 m tests, video recordings, and verification results.
 - [`esp32-p2p-bench/`](esp32-p2p-bench/) — Benchmark firmware & [`fast_espnow.h`](esp32-p2p-bench/main/fast_espnow.h) / [`fast_espnow.c`](esp32-p2p-bench/main/fast_espnow.c) transport module.
 - [`espnow-live-video/`](espnow-live-video/) — Zero-AP live camera TX (XIAO ESP32S3 Sense) + USB RX Bridge (XIAO ESP32C6) + [`viewer.py`](espnow-live-video/viewer.py) (web viewer & MP4 recorder).
+- [`examples/still-photo-test/`](examples/still-photo-test/) — Periodic `2048×1536` (QXGA) still-photo transfer test (C6 RX sends start/stop over 5 min; S3 OV3660 TX captures every 30 s with `RS(K,2)` FEC, adaptive pacing, and rate control; [`receiver.py`](examples/still-photo-test/receiver.py) saves JPEGs & logs transfer metrics over USB-Serial/JTAG).
 - [`include/espnow.h`](include/espnow.h) & [`src/espnow.c`](src/espnow.c) — Linux raw `AF_PACKET` C library supporting ESP-NOW v1.0 (`250 B`) and v2.0 (`1,470 B` multi-IE) frames (built via `make` into `libespnow.a`).
 
 ## Quick Start
@@ -88,7 +89,29 @@ python3 espnow-live-video/viewer.py --port /dev/ttyACM0
 python3 espnow-live-video/viewer.py --port /dev/ttyACM0 --record-seconds 10 --output out.mp4
 ```
 
-### 3. Linux Raw `AF_PACKET` Library
+
+### 3. Periodic Still-Photo Transfer Test (`examples/still-photo-test`)
+C6 RX sends a start signal (`STILL_MSG_START`), S3 TX (OV3660) captures and sends a `2048×1536` (QXGA) JPEG every 30 seconds using `RS(K,2)` FEC, adaptive pacing, and 9-rung rate control, and C6 RX forwards each photo over USB-Serial/JTAG and sends a stop signal (`STILL_MSG_STOP`) after 5 minutes.
+
+Flash **RX Bridge** onto ESP32-C6 first and note its MAC address from serial monitor:
+```bash
+cd examples/still-photo-test
+idf.py set-target esp32c6
+idf.py menuconfig   # Still Photo Test Config -> Device Role: RX (enable CONFIG_XIAO_C6_RF_SWITCH only on XIAO C6 + u.FL)
+idf.py -p /dev/ttyACM0 flash monitor
+```
+Flash **Camera TX** onto XIAO ESP32-S3 Sense:
+```bash
+idf.py set-target esp32s3
+idf.py menuconfig   # Still Photo Test Config -> Device Role: TX, set CONFIG_PEER_MAC to C6 RX MAC
+idf.py -p /dev/ttyACM1 flash monitor
+```
+Run the host receiver on Linux (saves `photo_000.jpg`.. and logs transfer time, size, and OK/FAIL):
+```bash
+python3 examples/still-photo-test/receiver.py --port /dev/ttyACM0 --out-dir ./still_out --csv ./still_log.csv
+```
+
+### 4. Linux Raw `AF_PACKET` Library
 ```bash
 make clean && make
 ```

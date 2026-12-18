@@ -19,7 +19,8 @@ TEST_SRCS    = tests/test_core.c \
                esp32-p2p-bench/main/rate_ctrl.c \
                esp32-p2p-bench/main/latency_stats.c \
                esp32-p2p-bench/main/tx_probe_acct.c \
-               esp32-p2p-bench/main/chan_select.c
+               esp32-p2p-bench/main/chan_select.c \
+               examples/still-photo-test/main/still_session.c
 
 .PHONY: all test test-san clean
 
@@ -35,11 +36,11 @@ $(CLI_OUT): $(CLI_SRC) $(LIB_OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test: $(TEST_SRCS)
-	$(CC) $(CFLAGS) -Iespnow-live-video/main -Iesp32-p2p-bench/main $(TEST_SRCS) -o $(TEST_OUT)
+	$(CC) $(CFLAGS) -Iespnow-live-video/main -Iesp32-p2p-bench/main -Iexamples/still-photo-test/main $(TEST_SRCS) -o $(TEST_OUT)
 	./$(TEST_OUT)
 
 test-san: $(TEST_SRCS)
-	$(CC) $(SAN_FLAGS) -Iespnow-live-video/main -Iesp32-p2p-bench/main $(TEST_SRCS) -o $(TEST_SAN_OUT)
+	$(CC) $(SAN_FLAGS) -Iespnow-live-video/main -Iesp32-p2p-bench/main -Iexamples/still-photo-test/main $(TEST_SRCS) -o $(TEST_SAN_OUT)
 	./$(TEST_SAN_OUT)
 
 clean:
