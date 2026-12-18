@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 #define FEC_RS2_MAX_K 16
+#define FEC_RS2_MAX_M 2
 
 /*
  * Systematic GF(2^8) Reed-Solomon (K, 2) block FEC.

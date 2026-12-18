@@ -23,6 +23,7 @@
 #include "vid_adapt.h"
 #include "vid_pacing.h"
 #include "hw_debug_stats.h"
+#include "chan_select.h"
 
 #if CONFIG_VIDEO_ROLE_TX
 #include "esp_camera.h"
@@ -44,14 +45,16 @@ typedef struct {
 static const vid_rate_rung_t s_ladder[] = {
     { "HT20 MCS0 ", WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS0_LGI, false, 2300,  0 },
     { "HT20 MCS1 ", WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS1_LGI, false, 1350,  8 },
-    { "HT20 MCS3 ", WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS3_LGI, false,  850, 14 },
-    { "11G  36M  ", WIFI_PHY_MODE_11G,  WIFI_PHY_RATE_36M,      false,  750, 17 },
-    { "HT20 MCS5 ", WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS5_LGI, false,  650, 20 },
-    { "HT20 MCS7S", WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS7_SGI, false,  550, 24 },
-    { "HT40 MCS5 ", WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS5_LGI, true,   480, 27 },
-    { "HT40 MCS7S", WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS7_SGI, true,   420, 30 },
+    { "HT20 MCS2 ", WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS2_LGI, false, 1050, 12 },
+    { "HT20 MCS3 ", WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS3_LGI, false,  850, 16 },
+    { "HT20 MCS4 ", WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS4_LGI, false,  700, 21 },
+    { "HT20 MCS5 ", WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS5_LGI, false,  600, 26 },
+    { "HT20 MCS7S", WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS7_SGI, false,  520, 31 },
+    { "HT40 MCS5 ", WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS5_LGI, true,   460, 35 },
+    { "HT40 MCS7S", WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS7_SGI, true,   420, 38 },
 };
-#define LADDER_LEN ((int)(sizeof(s_ladder) / sizeof(s_ladder[0])))
+#define LADDER_LEN    ((int)(sizeof(s_ladder) / sizeof(s_ladder[0])))
+#define MAX_HT20_RUNG 6
 
 #if CONFIG_VIDEO_ROLE_TX
 /* Target RX MAC parsed from CONFIG_PEER_MAC (menuconfig) */
@@ -70,18 +73,12 @@ static bool parse_mac_str(const char *str, uint8_t out[6]) {
 }
 #endif
 
-typedef struct {
-    uint8_t            ch;
-    wifi_second_chan_t sec;
-    int                sec_ch_num;
-} ch_cand_t;
+_Static_assert((int)CHAN_SEC_NONE == (int)WIFI_SECOND_CHAN_NONE &&
+               (int)CHAN_SEC_ABOVE == (int)WIFI_SECOND_CHAN_ABOVE &&
+               (int)CHAN_SEC_BELOW == (int)WIFI_SECOND_CHAN_BELOW,
+               "chan_sec_t must match wifi_second_chan_t");
 
-static const ch_cand_t s_ch_cands[4] = {
-    {  1, WIFI_SECOND_CHAN_ABOVE,  5 },
-    {  6, WIFI_SECOND_CHAN_ABOVE, 10 },
-    {  6, WIFI_SECOND_CHAN_BELOW,  2 },
-    { 11, WIFI_SECOND_CHAN_BELOW,  7 },
-};
+
 
 static void wifi_init_common(void) {
 #if CONFIG_IDF_TARGET_ESP32C6 && CONFIG_XIAO_C6_RF_SWITCH
@@ -105,10 +102,38 @@ static void wifi_init_common(void) {
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N));
     ESP_ERROR_CHECK(esp_wifi_start());
+    wifi_country_t jp_country = {
+        .cc = "JP",
+        .schan = 1,
+        .nchan = 13,
+        .max_tx_power = 20, /* dBm (omitting leaves 0 -> clamps PHY TX/ACK power to 2 dBm!) */
+        .policy = WIFI_COUNTRY_POLICY_MANUAL,
+    };
+    ESP_ERROR_CHECK(esp_wifi_set_country(&jp_country));
+    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(78)); /* 19.5 dBm TELEC-compliant ceiling for TX & RX ACKs */
+    int8_t actual_pwr = 0;
+    if (esp_wifi_get_max_tx_power(&actual_pwr) == ESP_OK) {
+        ESP_LOGI(TAG, "Country JP (ch 1..13, max=%d dBm) | Wi-Fi TX power=%.2f dBm (raw=%d)",
+                 (int)jp_country.max_tx_power, actual_pwr / 4.0f, (int)actual_pwr);
+    }
     hw_debug_stats_init();
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40));
     ESP_ERROR_CHECK(esp_wifi_set_channel(VID_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW));
+}
+
+static void set_peer_rate_only(const uint8_t mac[6], wifi_phy_mode_t mode, wifi_phy_rate_t rate) {
+    esp_now_rate_config_t rc = {
+        .phymode = mode,
+        .rate = rate,
+        .ersu = false,
+        .dcm = false,
+    };
+    esp_err_t err = esp_now_set_peer_rate_config(mac, &rc);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_now_set_peer_rate_config(mode=%d, rate=%d) failed: %s",
+                 (int)mode, (int)rate, esp_err_to_name(err));
+    }
 }
 
 static void add_or_update_peer(const uint8_t mac[6], uint8_t ch, wifi_phy_mode_t mode, wifi_phy_rate_t rate) {
@@ -123,50 +148,113 @@ static void add_or_update_peer(const uint8_t mac[6], uint8_t ch, wifi_phy_mode_t
     } else {
         esp_now_add_peer(&p);
     }
-    esp_now_rate_config_t rc = {
-        .phymode = mode,
-        .rate = rate,
-        .ersu = false,
-        .dcm = false,
-    };
-    esp_now_set_peer_rate_config(mac, &rc);
+    set_peer_rate_only(mac, mode, rate);
+}
+
+#if CONFIG_FIXED_CHANNEL == 0
+typedef struct {
+    uint8_t            ch;
+    wifi_second_chan_t sec;
+} ch_cand_t;
+
+static const ch_cand_t s_ch_cands[4] = {
+    {  1, WIFI_SECOND_CHAN_ABOVE },
+    {  6, WIFI_SECOND_CHAN_ABOVE },
+    {  6, WIFI_SECOND_CHAN_BELOW },
+    { 11, WIFI_SECOND_CHAN_BELOW },
+};
+
+static portMUX_TYPE       s_airtime_mux    = portMUX_INITIALIZER_UNLOCKED;
+static chan_airtime_acc_t s_airtime_acc;
+static volatile bool      s_airtime_active = false;
+
+static void airtime_promisc_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
+    if (!s_airtime_active || !buf || type == WIFI_PKT_MISC) {
+        return;
+    }
+    const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t *)buf;
+    if (pkt->rx_ctrl.rx_state != 0) {
+        return;
+    }
+    int64_t now_us = esp_timer_get_time();
+    uint16_t sig_len = (uint16_t)pkt->rx_ctrl.sig_len;
+    bool is_11b = false;
+#if !SOC_WIFI_HE_SUPPORT
+    bool is_ht = (pkt->rx_ctrl.sig_mode == 1);
+    uint32_t rate_kbps = chan_airtime_rate_kbps(
+        (uint8_t)pkt->rx_ctrl.rate, is_ht, (uint8_t)pkt->rx_ctrl.mcs,
+        pkt->rx_ctrl.cwb != 0, &is_11b);
+#else
+    uint32_t rate_kbps = chan_airtime_rate_kbps(
+        (uint8_t)pkt->rx_ctrl.rate, false, 0, false, &is_11b);
+#endif
+    uint32_t frame_us = chan_airtime_frame_us(sig_len, rate_kbps, is_11b);
+    size_t plen = (sig_len > 4U) ? (size_t)(sig_len - 4U) : (size_t)sig_len;
+    uint32_t nav_us = chan_airtime_parse_nav_us(pkt->payload, plen);
+    portENTER_CRITICAL(&s_airtime_mux);
+    if (s_airtime_active) {
+        chan_airtime_on_frame(&s_airtime_acc, now_us, frame_us, nav_us,
+                              (int8_t)pkt->rx_ctrl.rssi,
+                              (type == WIFI_PKT_MGMT) ? pkt->payload : NULL,
+                              (type == WIFI_PKT_MGMT) ? plen : 0U);
+    }
+    portEXIT_CRITICAL(&s_airtime_mux);
 }
 
 static void scan_channel_scores(uint16_t out_scores[4]) {
     memset(out_scores, 0, sizeof(uint16_t) * 4);
-    wifi_scan_config_t scan_cfg = {
-        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
-        .scan_time.active = { .min = 10, .max = 25 },
-    };
-    if (esp_wifi_scan_start(&scan_cfg, true) != ESP_OK) return;
+    chan_airtime_summary_t sums[4];
+    memset(sums, 0, sizeof(sums));
 
-    uint16_t ap_cnt = 0;
-    esp_wifi_scan_get_ap_num(&ap_cnt);
-    if (ap_cnt > 32) ap_cnt = 32;
-    wifi_ap_record_t *aps = calloc(ap_cnt > 0 ? ap_cnt : 1, sizeof(wifi_ap_record_t));
-    if (!aps) {
-        ESP_LOGW(TAG, "scan_channel_scores: calloc failed");
+    wifi_promiscuous_filter_t filt = {
+        .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT |
+                       WIFI_PROMIS_FILTER_MASK_CTRL |
+                       WIFI_PROMIS_FILTER_MASK_DATA,
+    };
+    esp_wifi_set_promiscuous_filter(&filt);
+    esp_wifi_set_promiscuous_rx_cb(airtime_promisc_cb);
+    if (esp_wifi_set_promiscuous(true) != ESP_OK) {
+        esp_wifi_set_promiscuous_rx_cb(NULL);
+        ESP_LOGW(TAG, "scan_channel_scores: promiscuous enable failed, using default scores");
         return;
     }
-    if (ap_cnt > 0) esp_wifi_scan_get_ap_records(&ap_cnt, aps);
 
-    for (uint16_t i = 0; i < ap_cnt; i++) {
-        int ap_ch = aps[i].primary;
-        int weight = aps[i].rssi + 100;
-        if (weight < 1) weight = 1;
-        for (size_t c = 0; c < 4; c++) {
-            int d1 = abs(ap_ch - (int)s_ch_cands[c].ch);
-            int d2 = abs(ap_ch - s_ch_cands[c].sec_ch_num);
-            uint32_t add = 0;
-            if (d1 <= 2) add += (uint32_t)weight * (3 - d1);
-            if (d2 <= 2) add += (uint32_t)weight * (3 - d2);
-            uint32_t sum = out_scores[c] + add;
-            out_scores[c] = sum > 65535U ? 65535U : (uint16_t)sum;
-        }
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    for (size_t c = 0; c < 4; c++) {
+        esp_wifi_set_channel(s_ch_cands[c].ch, s_ch_cands[c].sec);
+        int64_t t0 = esp_timer_get_time();
+        portENTER_CRITICAL(&s_airtime_mux);
+        chan_airtime_init(&s_airtime_acc, t0);
+        s_airtime_active = true;
+        portEXIT_CRITICAL(&s_airtime_mux);
+
+        vTaskDelay(pdMS_TO_TICKS(CHAN_AIRTIME_DWELL_MS));
+
+        chan_airtime_acc_t snap;
+        int64_t t1 = esp_timer_get_time();
+        portENTER_CRITICAL(&s_airtime_mux);
+        s_airtime_active = false;
+        snap = s_airtime_acc;
+        portEXIT_CRITICAL(&s_airtime_mux);
+
+        uint64_t dwell_us = (t1 > t0) ? (uint64_t)(t1 - t0) : ((uint64_t)CHAN_AIRTIME_DWELL_MS * 1000ULL);
+        sums[c] = chan_airtime_finalize(&snap, dwell_us);
+        out_scores[c] = sums[c].score;
     }
-    free(aps);
-}
 
+    esp_wifi_set_promiscuous(false);
+    esp_wifi_set_promiscuous_rx_cb(NULL);
+
+    ESP_LOGI(TAG, "Airtime scan (%ums/ch): Ch1+=%u(%.1f%%/bss%.1f%%,%luf) Ch6+=%u(%.1f%%/bss%.1f%%,%luf) Ch6-=%u(%.1f%%/bss%.1f%%,%luf) Ch11-=%u(%.1f%%/bss%.1f%%,%luf)",
+             (unsigned)CHAN_AIRTIME_DWELL_MS,
+             sums[0].score, sums[0].promisc_busy_pm / 10.0f, sums[0].bss_load_pm / 10.0f, (unsigned long)sums[0].frame_count,
+             sums[1].score, sums[1].promisc_busy_pm / 10.0f, sums[1].bss_load_pm / 10.0f, (unsigned long)sums[1].frame_count,
+             sums[2].score, sums[2].promisc_busy_pm / 10.0f, sums[2].bss_load_pm / 10.0f, (unsigned long)sums[2].frame_count,
+             sums[3].score, sums[3].promisc_busy_pm / 10.0f, sums[3].bss_load_pm / 10.0f, (unsigned long)sums[3].frame_count);
+}
+#endif /* CONFIG_FIXED_CHANNEL == 0 */
+
+#if !CONFIG_VIDEO_ROLE_TX
 static int8_t compute_damped_tpc(int8_t cur_pwr_qdbm, int8_t rx_rssi_dbm) {
     /* RSSI-feedback damped TPC (802.11k-inspired) targeting -35 dBm RX RSSI */
     int delta_db = -35 - (int)rx_rssi_dbm;
@@ -177,14 +265,19 @@ static int8_t compute_damped_tpc(int8_t cur_pwr_qdbm, int8_t rx_rssi_dbm) {
 }
 
 static uint8_t choose_rung_from_snr(int snr_db, bool allow_ht40) {
-    int max_r = allow_ht40 ? (LADDER_LEN - 1) : 5;
-    for (int r = max_r; r >= 0; r--) {
-        if (snr_db >= s_ladder[r].min_snr_db) {
-            return (uint8_t)r;
+    /* Match bench: near-range (>=44 dB) starts immediately at HT40 MCS7S/MCS5;
+     * mid-range (<44 dB, e.g. 5m) caps startup at HT20 MCS2 to avoid startup collapse. */
+    if (snr_db >= 44) {
+        if (!allow_ht40) {
+            return (uint8_t)MAX_HT20_RUNG;
         }
+        return (uint8_t)((snr_db >= 50) ? (LADDER_LEN - 1) : (MAX_HT20_RUNG + 1));
     }
-    return 0;
+    if (snr_db >= 18) return 2; /* HT20 MCS2 */
+    if (snr_db >= 12) return 1; /* HT20 MCS1 */
+    return 0;                   /* HT20 MCS0 */
 }
+#endif
 
 /* ============================================================================
  * ROLE 1: CAMERA TX (Seeed XIAO ESP32S3 Sense)
@@ -280,12 +373,21 @@ static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
     } else {
         s_cb_fail++;
         int off = atomic_load_explicit(&s_olla_cdb, memory_order_relaxed);
-        if (off > -2000) atomic_fetch_sub_explicit(&s_olla_cdb, 99, memory_order_relaxed);
+        int next_off = off - 99; if (next_off < -1000) next_off = -1000; atomic_store_explicit(&s_olla_cdb, next_off, memory_order_relaxed);
     }
     int cur = atomic_fetch_sub_explicit(&s_inflight, 1, memory_order_acq_rel) - 1;
     if (cur <= s_low_wm && atomic_exchange_explicit(&s_waiting, false, memory_order_acq_rel)) {
         xTaskNotifyGive(s_tx_task);
     }
+}
+
+static void vid_watermarks(int rung, int *high_wm, int *low_wm) {
+    int hi, lo;
+    if (rung >= 3)      { hi = 16; lo = 6; }
+    else if (rung >= 1) { hi =  8; lo = 3; }
+    else                { hi =  4; lo = 2; }
+    if (high_wm) *high_wm = hi;
+    if (low_wm)  *low_wm  = lo;
 }
 
 static uint32_t compute_adaptive_pace_us(int rung, float per_pct) {
@@ -394,9 +496,13 @@ static void camera_tx_task(void *arg) {
     vid_adapt_init(&vid_st, VID_TIER_FHD, 16);
 
     while (1) {
-        /* 1. NAN-style channel scan */
+        /* 1. NAN-style channel scan (skipped when CONFIG_FIXED_CHANNEL > 0) */
         uint16_t tx_scores[4] = {0};
+#if CONFIG_FIXED_CHANNEL > 0
+        ESP_LOGI(TAG, "Camera TX fixed channel mode: requesting Ch %d (skipping active scan)", CONFIG_FIXED_CHANNEL);
+#else
         scan_channel_scores(tx_scores);
+#endif
 
         /* 2. Rendezvous handshake on Ch 11 */
         esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
@@ -408,6 +514,7 @@ static void camera_tx_task(void *arg) {
         vid_ctrl_pkt_t hello = {
             .magic       = VID_CTRL_MAGIC,
             .msg_type    = VID_MSG_HELLO,
+            .primary_ch  = (uint8_t)CONFIG_FIXED_CHANNEL,
             .tx_pwr_qdbm = hello_pwr,
         };
         memcpy(hello.ch_scores, tx_scores, sizeof(tx_scores));
@@ -422,15 +529,21 @@ static void camera_tx_task(void *arg) {
         /* 3. Apply negotiated link config */
         vid_ctrl_pkt_t ack = s_tx_ack;
         bool allow_ht40 = (ack.agreed_bw == WIFI_BW_HT40);
-        int max_rung = allow_ht40 ? (LADDER_LEN - 1) : 5;
+        int max_rung = allow_ht40 ? (LADDER_LEN - 1) : MAX_HT20_RUNG;
         int rung = ack.agreed_rung <= max_rung ? ack.agreed_rung : max_rung;
         int8_t tx_pwr = ack.tx_pwr_qdbm;
         int base_snr = (int)ack.measured_rssi - (int)(ack.noise_floor ? ack.noise_floor : -95);
         atomic_store(&s_olla_cdb, 0);
 
-        ESP_LOGI(TAG, "LINK UP! Ch %u (%s) | Rate=%s | TX=%.1fdBm | RX_RSSI=%ddBm",
+#if CONFIG_FIXED_CHANNEL > 0
+        if (ack.primary_ch != (uint8_t)CONFIG_FIXED_CHANNEL) {
+            ESP_LOGW(TAG, "Camera TX requested fixed Ch %d, RX selected Ch %u -> following RX Ch %u",
+                     CONFIG_FIXED_CHANNEL, ack.primary_ch, ack.primary_ch);
+        }
+#endif
+        ESP_LOGI(TAG, "LINK UP! Ch %u (%s, sec=%u) | Rate=%s | TX=%.1fdBm | RX_RSSI=%ddBm",
                  ack.primary_ch, s_ladder[rung].is_ht40 ? "HT40" : "HT20",
-                 s_ladder[rung].name, tx_pwr / 4.0f, ack.measured_rssi);
+                 (unsigned)ack.second_ch, s_ladder[rung].name, tx_pwr / 4.0f, ack.measured_rssi);
 
         vTaskDelay(pdMS_TO_TICKS(45));
         wifi_bandwidth_t cur_bw = s_ladder[rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
@@ -444,11 +557,16 @@ static void camera_tx_task(void *arg) {
         atomic_store(&s_inflight, 0);
         atomic_store(&s_waiting, false);
         ulTaskNotifyTake(pdTRUE, 0);
-        int high_wm = (rung >= 5) ? 16 : 10;
-        s_low_wm = (rung >= 5) ? 6 : 4;
+        int high_wm = 16, low_wm = 6;
+        vid_watermarks(rung, &high_wm, &low_wm);
+        s_low_wm = low_wm;
         int consec_fail_sec = 0;
         int clean_rate_epochs = 0;
         int holdoff_rate_epochs = 0;
+        bool just_stepped_up = false;
+        int pre_probe_olla_cdb = 0;
+        uint8_t probe_fail_cnt[LADDER_LEN] = {0};
+        uint8_t probe_cooldown[LADDER_LEN] = {0};
         uint32_t cur_pace_us = compute_adaptive_pace_us(rung, 0.0f);
         uint32_t epoch_cnt = 0;
         uint32_t frames_sent = 0;
@@ -570,8 +688,8 @@ static void camera_tx_task(void *arg) {
 
                 if (ok == 0 && fail > 0) {
                     consec_fail_sec++;
-                    if (consec_fail_sec >= 4) { /* 4 * 500ms = 2.0s */
-                        ESP_LOGW(TAG, "Lost C6 RX (>2s) -> re-negotiating on Ch %d", VID_RENDEZVOUS_CH);
+                    if (consec_fail_sec >= 8) { /* 8 * 500ms = 4.0s */
+                        ESP_LOGW(TAG, "Lost C6 RX (>4s) -> re-negotiating on Ch %d", VID_RENDEZVOUS_CH);
                         break;
                     }
                 } else {
@@ -584,32 +702,59 @@ static void camera_tx_task(void *arg) {
                 int eff_snr = base_snr + (olla_cdb / 100);
                 uint16_t rx_p95_ms = s_tx_fb.rx_reasm_p95_ms;
                 uint16_t p95_hi_ms = (uint16_t)((CONFIG_VIDEO_FRAME_DEADLINE_MS * 3) / 4);
-                uint16_t p95_ok_ms = (uint16_t)(CONFIG_VIDEO_FRAME_DEADLINE_MS / 2);
 
-                /* Fast-down / slow-up adaptive MCS + HT20/HT40 hysteresis (500ms epoch) */
+                /* Fast-down / slow-up adaptive MCS + HT20/HT40 with probe-revert & backoff (500ms epoch).
+                 * Slow-up is driven strictly by PER (<2%) + SNR margin so slow MCS
+                 * air time (long rx_reasm_p95_ms) never deadlocks upward recovery. */
                 int prev_rung = rung;
-                if (per_pct >= 35.0f && rung > 0) {
-                    rung = (rung >= 2) ? (rung - 2) : 0;
-                    clean_rate_epochs = 0;
-                    holdoff_rate_epochs = 2;
-                } else if ((per_pct >= 15.0f || eff_snr < s_ladder[rung].min_snr_db ||
-                            (rx_p95_ms > 0 && rx_p95_ms > p95_hi_ms)) && rung > 0) {
-                    rung--;
-                    clean_rate_epochs = 0;
-                    holdoff_rate_epochs = 2;
-                } else if (holdoff_rate_epochs > 0) {
-                    holdoff_rate_epochs--;
-                    clean_rate_epochs = 0;
-                } else if (rung < max_rung && per_pct < 2.0f &&
-                           eff_snr >= (s_ladder[rung + 1].min_snr_db + 3) &&
-                           (rx_p95_ms == 0 || rx_p95_ms <= p95_ok_ms)) {
-                    clean_rate_epochs++;
-                    if (clean_rate_epochs >= 4) {
-                        rung++;
+                bool was_probe = just_stepped_up;
+                just_stepped_up = false;
+                bool probe_reverted = false;
+                for (int r = 0; r < LADDER_LEN; r++) {
+                    if (probe_cooldown[r] > 0) probe_cooldown[r]--;
+                }
+                bool any_down = (per_pct >= 15.0f) || (eff_snr < s_ladder[rung].min_snr_db) ||
+                                (per_pct >= 10.0f && rx_p95_ms > p95_hi_ms);
+                if (was_probe) {
+                    if (any_down && rung > 0) {
+                        if (probe_fail_cnt[rung] < 3) probe_fail_cnt[rung]++;
+                        probe_cooldown[rung] = (uint8_t)(8U << (probe_fail_cnt[rung] - 1U));
+                        rung--;
+                        clean_rate_epochs = 0;
+                        holdoff_rate_epochs = 1;
+                        probe_reverted = true;
+                    } else {
+                        probe_fail_cnt[rung] = 0;
+                        probe_cooldown[rung] = 0;
+                    }
+                }
+                if (!probe_reverted) {
+                    if (per_pct >= 35.0f && rung >= 5) {
+                        rung -= 2;
+                        clean_rate_epochs = 0;
+                        holdoff_rate_epochs = 2;
+                    } else if (any_down && rung > 0) {
+                        rung--;
+                        clean_rate_epochs = 0;
+                        holdoff_rate_epochs = 2;
+                    } else if (holdoff_rate_epochs > 0) {
+                        holdoff_rate_epochs--;
+                        clean_rate_epochs = 0;
+                    } else if (rung < max_rung && probe_cooldown[rung + 1] == 0 &&
+                               per_pct < 2.0f && eff_snr >= (s_ladder[rung + 1].min_snr_db + 3)) {
+                        clean_rate_epochs++;
+                        if (clean_rate_epochs >= 4) {
+                            pre_probe_olla_cdb = olla_cdb;
+                            rung++;
+                            clean_rate_epochs = 0;
+                            just_stepped_up = true;
+                        }
+                    } else {
                         clean_rate_epochs = 0;
                     }
-                } else {
-                    clean_rate_epochs = 0;
+                }
+                if (probe_reverted) {
+                    atomic_store_explicit(&s_olla_cdb, pre_probe_olla_cdb, memory_order_relaxed);
                 }
                 cur_pace_us = compute_adaptive_pace_us(rung, per_pct);
                 if ((epoch_cnt & 3U) == 0) {
@@ -617,15 +762,11 @@ static void camera_tx_task(void *arg) {
                 }
 
                 if (rung != prev_rung) {
-                    high_wm = (rung >= 5) ? 16 : 10;
-                    s_low_wm = (rung >= 5) ? 6 : 4;
-                    if (s_ladder[rung].is_ht40 != s_ladder[prev_rung].is_ht40) {
-                        cur_bw = s_ladder[rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
-                        cur_sec = (cur_bw == WIFI_BW_HT40) ? (wifi_second_chan_t)ack.second_ch : WIFI_SECOND_CHAN_NONE;
-                        esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
-                        esp_wifi_set_channel(ack.primary_ch, cur_sec);
-                    }
-                    add_or_update_peer(C6_RX_MAC, ack.primary_ch, s_ladder[rung].mode, s_ladder[rung].rate);
+                    int new_low_wm = 6;
+                    vid_watermarks(rung, &high_wm, &new_low_wm);
+                    s_low_wm = new_low_wm;
+                    /* Update only TX rate config (avoid esp_now_mod_peer while frames are in-flight) */
+                    set_peer_rate_only(C6_RX_MAC, s_ladder[rung].mode, s_ladder[rung].rate);
                 }
 
 #if CONFIG_VIDEO_DYNAMIC_QUALITY
@@ -645,7 +786,7 @@ static void camera_tx_task(void *arg) {
 
                 double mbps = ((double)bytes_sent * 8.0) / 1e6;
                 ESP_LOGI(TAG, "CAM TX [%s Ch%u %s Q%d]: %lu FPS (stale=%lu) | %.2f Mbps | PER=%.1f%% | pwr=%.1fdBm | rx_fps=%.1f fec=%u reasm_p95=%ums",
-                         s_ladder[rung].name, ack.primary_ch,
+                         s_ladder[prev_rung].name, ack.primary_ch,
                          vid_adapt_tier_name(vid_st.tier), vid_st.jpeg_quality,
                          (unsigned long)frames_sent, (unsigned long)stale_drops,
                          mbps, per_pct, tx_pwr / 4.0f,
@@ -908,20 +1049,16 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
 
             uint16_t tx_sc[4];
             memcpy(tx_sc, cp->ch_scores, sizeof(tx_sc));
-            size_t best = 0;
-            uint32_t best_sum = (uint32_t)tx_sc[0] + s_local_scores[0];
-            for (size_t c = 1; c < 4; c++) {
-                uint32_t s = (uint32_t)tx_sc[c] + s_local_scores[c];
-                if (s < best_sum) { best_sum = s; best = c; }
-            }
-
             uint8_t init_rung = choose_rung_from_snr(snr, true);
             bool use_ht40 = s_ladder[init_rung].is_ht40;
+            chan_select_result_t ch_res = chan_select_resolve(
+                (uint8_t)CONFIG_FIXED_CHANNEL, cp->primary_ch,
+                tx_sc, s_local_scores, use_ht40);
 
             memcpy(s_peer_mac, info->src_addr, 6);
-            s_agreed_ch      = s_ch_cands[best].ch;
+            s_agreed_ch      = ch_res.primary_ch;
             s_agreed_rung    = init_rung;
-            s_agreed_sec     = use_ht40 ? s_ch_cands[best].sec : WIFI_SECOND_CHAN_NONE;
+            s_agreed_sec     = (wifi_second_chan_t)ch_res.second_ch;
             s_agreed_bw      = use_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
             s_target_pwr     = compute_damped_tpc(cp->tx_pwr_qdbm, rssi);
             s_last_rssi      = rssi;
@@ -979,7 +1116,11 @@ static void usb_video_tx_task(void *arg) {
 
 static void rx_ctrl_task(void *arg) {
     (void)arg;
+#if CONFIG_FIXED_CHANNEL > 0
+    memset(s_local_scores, 0, sizeof(s_local_scores));
+#else
     scan_channel_scores(s_local_scores);
+#endif
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
     esp_wifi_set_channel(VID_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
 
@@ -1015,7 +1156,7 @@ static void rx_ctrl_task(void *arg) {
         }
 
         int64_t now = esp_timer_get_time();
-        if (s_rx_linked && (now - s_last_rx_us > 2000000)) {
+        if (s_rx_linked && (now - s_last_rx_us > 4000000)) {
             s_rx_linked = false;
             esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
             esp_wifi_set_channel(VID_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);

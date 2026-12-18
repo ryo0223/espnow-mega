@@ -8,25 +8,9 @@ void tx_probe_acct_init(tx_probe_acct_t *st) {
     memset(st, 0, sizeof(*st));
 }
 
-bool tx_probe_acct_can_send_data(const tx_probe_acct_t *st) {
-    return !st->probe_in_flight;
-}
-
-void tx_probe_acct_on_probe_timeout(tx_probe_acct_t *st) {
-    if (st->probe_in_flight && !st->probe_timed_out) {
-        st->probe_timed_out = true;
-        st->probe_fail++;
-        st->probe_timeouts++;
-    }
-}
-
-bool tx_probe_acct_on_cb(tx_probe_acct_t *st, bool success) {
-    if (st->probe_in_flight) {
-        st->probe_in_flight = false;
-        if (st->probe_timed_out) {
-            /* Already accounted in probe_fail/probe_timeouts at timeout */
-            st->probe_timed_out = false;
-        } else if (success) {
+bool tx_probe_acct_on_cb(tx_probe_acct_t *st, bool is_probe, bool success) {
+    if (is_probe) {
+        if (success) {
             st->probe_ok++;
         } else {
             st->probe_fail++;
@@ -41,8 +25,11 @@ bool tx_probe_acct_on_cb(tx_probe_acct_t *st, bool success) {
         }
     } else {
         st->data_fail++;
-        if (st->olla_cdb > -2000) {
+        if (st->olla_cdb > -1000) {
             st->olla_cdb -= 99;
+            if (st->olla_cdb < -1000) {
+                st->olla_cdb = -1000;
+            }
         }
     }
     return false;
@@ -57,12 +44,10 @@ tx_epoch_summary_t tx_probe_acct_finish_epoch(tx_probe_acct_t *st,
     out.data_fail = st->data_fail;
     out.probe_ok = st->probe_ok;
     out.probe_fail = st->probe_fail;
-    out.probe_timeouts = st->probe_timeouts;
     st->data_ok = 0;
     st->data_fail = 0;
     st->probe_ok = 0;
     st->probe_fail = 0;
-    st->probe_timeouts = 0;
 
     uint32_t total = out.data_ok + out.data_fail;
     out.per_pct = (total > 0) ? (100.0f * (float)out.data_fail / (float)total) : 0.0f;

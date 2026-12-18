@@ -2,7 +2,7 @@
 #include "vid_pacing.h"
 
 uint32_t vid_pacing_compute_us(int rung, float per_pct, bool adaptive, uint32_t base_pkt_us) {
-    if (adaptive && rung >= 6) {
+    if (adaptive && rung >= 7) {
         if (per_pct < 2.0f) {
             return 0;
         }

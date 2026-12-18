@@ -16,6 +16,18 @@ menu "ESP-NOW Live Video Config"
             Target ESP32-C6 RX bridge Wi-Fi MAC address used by Camera TX.
             Replace the placeholder with your receiver's MAC before flashing.
 
+    config FIXED_CHANNEL
+        int "Fixed operating Wi-Fi channel (0=auto scan, 1..13=JP fixed)"
+        range 0 13
+        default 0
+        help
+            Set to 0 (default) to use NAN-style dual-end scan automatic channel
+            selection. Set to 1..13 (Japan TELEC 2.4 GHz range) to override auto
+            selection for reproducible A/B testing. For HT40, secondary channel
+            is deterministic: Ch 1..7 use ABOVE (+4), Ch 8..13 use BELOW (-4).
+            In mixed fixed/auto pairs, the fixed side takes precedence; if both
+            sides are fixed to different channels, RX (negotiator) wins.
+
     config XIAO_C6_RF_SWITCH
         bool "Enable Seeed XIAO ESP32-C6 external u.FL RF switch (GPIO3=0, GPIO14=1)"
         default n

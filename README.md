@@ -1,14 +1,14 @@
-# Zero-AP High-Throughput ESP-NOW v2.0 & Live Video (`fast_espnow`)
+# Zero-AP High-Throughput ESP-NOW v2.0 & Live Video (`fast_espnow` v0.0.2)
 
 Connectionless, **100% stock-firmware** Wi-Fi P2P transport & zero-router live video streaming on **ESP32-C6 / ESP32-S3** (ESP-IDF v5.4.5).
 
 ## Key Highlights
 - **No router, no SoftAP, no Wi-Fi firmware patches:** Runs on unmodified stock Espressif `esp_wifi` / `esp_now` v2.0 libraries.
-- **Up to `32.19 Mbps` unicast / `42.64 Mbps` broadcast peak at desk range** (`~25.5 Mbps` unicast avg at desk; **`15.39–17.35 Mbps` peak / `~9.5–10.6 Mbps` avg at 5 m** in a congested 10-AP room — **15–26× faster** at 5 m, **46–65× peak** at desk vs default ESP-NOW v2.0's `0.65 Mbps`).
+- **`30.91–31.05 Mbps` unicast avg at desk range** (`v0.0.2` auto / fixed Ch 6; up to `42.64 Mbps` broadcast peak) and **`11.22–17.13 Mbps` avg / `22.58 Mbps` peak at 5 m** with external u.FL + placement (`8.27 Mbps` avg vs `1.98 Mbps` `v0.0.1` baseline in same-time ceramic A/B — **4.2× faster** at 5 m, **47×+ avg** at desk vs default ESP-NOW v2.0's `0.65 Mbps`).
 - **Self-negotiating PHY & MAC layer:**
-  - **NAN-style Dual-End Channel Scan** (`HELLO` / `HELLO_ACK` joint channel scoring & chip-capability exchange)
-  - **Watermark Batch-Refill Pipelining** (`q=6..16` unicast, `q=8..24` broadcast)
-  - **OLLA + ContRA** adaptive rate control (`HT40 MCS7 SGI` ↔ `HT20 MCS7S` ↔ `11G` fallback)
+  - **Promiscuous Airtime & 802.11e/k BSS Load Channel Selection** (`4 × 150 ms = 600 ms/node` virtual-carrier-sense busy-ratio + BSS Load IE fusion exchanged via `HELLO.ch_scores[4]`)
+  - **Rung-Scaled Watermark Batch-Refill Pipelining** (`q=6..16` at `rung >= 3` for 14–35+ Mbps, `q=3..8` at `MCS1..2`, `q=2..4` at `MCS0`)
+  - **OLLA + ContRA + Minstrel-HT Goodput Guard** 9-rung adaptive rate control (`HT40 MCS7S/MCS5` ↔ `HT20 MCS7S/5/4/3/2/1/0`) with hidden-retry goodput regression revert, exponential probe backoff, and OLLA restore
   - **RSSI-feedback damped TPC (802.11k-inspired)** (scales TX power from `19.5 dBm` down to `10.0 dBm` at close range)
   - **Gilbert-Elliott** burst-loss telemetry
 - **Zero-AP Live HD Video:** Demonstrated `1080p` MJPEG at **`23 FPS / 12.47 Mbps` over the air (`0` drops)** at desk range, and 5 m live streaming (`3.4 FPS` avg / `8.2 FPS` peak).
@@ -17,15 +17,16 @@ Connectionless, **100% stock-firmware** Wi-Fi P2P transport & zero-router live v
 
 Full details, logs, and recorded artifacts are compiled in [`BENCHMARKS.md`](BENCHMARKS.md).
 
-> **Note (pre-v2 baseline):** The throughput and video numbers below were measured on the pre-v2 (v0.0.1, FEC-off) firmware before re-benchmarking v2. Enabling v2 intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead in exchange for single/double-packet loss recovery.
+> **Release `v0.0.2` Benchmarks (2026-12-18):** Unicast desk and 5 m A/B throughput rows below reflect verified `v0.0.2` measurements (`CONFIG_BENCH_HW_STATS_DEBUG=n`; keep HW debug stats OFF during benchmarking as enabling them drops 5 m throughput to `1.4–1.8 Mbps`). Live video recordings are from `v0.0.1` (FEC-off); enabling `v0.0.2` intra-frame `RS(K, 2)` FEC adds ~20% (`K=10`) to ~25% (`K=8`) parity overhead.
 
 | Test | Throughput | Speedup vs Default v2.0 |
 | :--- | :--- | :--- |
 | Default ESP-NOW v1.0 (`1M`, `250 B`, `q=1`) | `0.47 Mbps` | `0.7×` |
 | Default ESP-NOW v2.0 (`1M`, `1,470 B`, `q=1`) | `0.65 Mbps` | `1.0×` *(baseline)* |
 | SoftAP + UDP (lwIP, `HT40`) | `14.43 – 16.77 Mbps` | `22× – 26×` |
-| **`fast_espnow` Unicast (Desk, `u.FL`, `-5 dBm`)** | **`30.21 – 32.19 Mbps` peak** (`~25.5 Mbps` avg, `4.36 ms` RTT) | **`46.5× – 49.5×` peak** |
-| **`fast_espnow` Unicast (5 m, `10` APs, `-58 dBm`)** | **`15.39 – 17.35 Mbps` peak** (`~9.5–10.6 Mbps` avg) | **`~15× – 26×`** |
+| **`fast_espnow` `v0.0.2` Unicast (Desk, Ch 6 fixed / auto)** | **`31.05 Mbps` avg** (fixed) / **`30.91 Mbps` avg** (auto) | **`~47.6× – 47.8×` avg** |
+| **`fast_espnow` `v0.0.2` Unicast (5 m Ceramic, `-66 dBm` A/B)** | **`8.27 Mbps` avg / `9.70 Mbps` peak** *(vs `v0.0.1` `1.98 / 3.03 Mbps` same-time)* | **`12.7×` avg (`4.2×` vs `v0.0.1`)** |
+| **`fast_espnow` `v0.0.2` Unicast (5 m u.FL + placement)** | **`11.22 – 17.13 Mbps` avg / `22.58 Mbps` peak** | **`17.3× – 34.7×`** |
 | **`fast_espnow` Broadcast (Desk, `HT40 MCS7 SGI`, `~5.7%` unpaced loss)** | **`39.06 – 42.64 Mbps`** *(41.85 Mbps S3 RX)* | **`60.1× – 65.6×` peak** |
 
 ### Live Video Tests (`espnow-live-video`)
@@ -52,6 +53,7 @@ In `P2P Benchmark Configuration`:
 - **Node Role:** `SoftAP (Receiver)` for RX, `STA (Transmitter)` for TX
 - **Transport Mode:** `High-Rate ESP-NOW (No SoftAP)`
 - **Peer RX MAC address (`CONFIG_PEER_MAC`):** Replace the placeholder (`02:00:00:00:00:01`) with your receiver board's Wi-Fi MAC address (printed on RX boot).
+- **Fixed operating channel (`CONFIG_FIXED_CHANNEL`, `0..13`, default `0`):** Leave at `0` for dual-end promiscuous airtime + BSS Load IE automatic channel selection (`600 ms/node` budget), or set `1..13` (Japan TELEC 2.4 GHz, country code `JP` (`schan=1, nchan=13, max_tx_power=20 dBm`) and `19.5 dBm` TX/ACK ceiling are configured on boot) to pin the channel for reproducible A/B testing. For HT40, the secondary channel is deterministic (`Ch 1..7` -> `ABOVE (+4)`, `Ch 8..13` -> `BELOW (-4)`). Both sides still rendezvous on Ch 11 first, so mixed fixed/auto pairs negotiate cleanly (the fixed side wins; if both sides are fixed to different channels, RX wins with a warning).
 - **Seeed XIAO ESP32-C6 RF switch (`CONFIG_XIAO_C6_RF_SWITCH`):** Default is **disabled (`n`)** so non-XIAO ESP32-C6 boards do not drive `GPIO3`/`GPIO14`. Enable only on Seeed XIAO ESP32-C6 when using an approved external u.FL antenna.
 
 Then flash & monitor:
@@ -70,7 +72,7 @@ Flash **RX Bridge** onto ESP32-C6 first and note its MAC address from serial mon
 ```bash
 cd espnow-live-video
 idf.py set-target esp32c6
-idf.py menuconfig   # ESP-NOW Live Video Config -> Device Role: RX (enable CONFIG_XIAO_C6_RF_SWITCH only on XIAO C6 + u.FL)
+idf.py menuconfig   # ESP-NOW Live Video Config -> Device Role: RX (optional: CONFIG_FIXED_CHANNEL 1..13; enable CONFIG_XIAO_C6_RF_SWITCH only on XIAO C6 + u.FL)
 idf.py -p /dev/ttyACM0 flash monitor
 ```
 Flash **Camera TX** onto XIAO ESP32-S3 Sense:
@@ -94,7 +96,7 @@ make clean && make
 
 ### Hardware Debug Statistics (ESP32-C6 Only)
 
-For diagnosing 5m drop causes (collisions, EDCA retries, ACK timeouts, FCS/CRC errors, PHY aborts, RX buffer overflows), enable `CONFIG_BENCH_HW_STATS_DEBUG` or `CONFIG_VIDEO_HW_STATS_DEBUG` in `idf.py menuconfig` (**disabled by default**, debug only). Uses `esp_wifi_he_private.h` (`esp_wifi_get_tx_statistics`, `esp_wifi_get_rx_statistics`, `esp_test_get_rx_error_occurs`, `esp_test_get_hw_rx_statistics`) and is supported on **ESP32-C6 only** (unavailable on ESP32-S3). See [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire protocol, FEC, and adaptive pacing details.
+To A/B test whether 16-QAM/64-QAM PA EVM compression on small ceramic antennas limits `MCS3+` at mid-range, adjust `CONFIG_BENCH_MAX_TX_POWER_QDBM` (default `78` = `19.5 dBm`, e.g. `64` = `16.0 dBm`). For A/B isolation of the 10 Hz broadcast Control RTT probe, set `CONFIG_BENCH_RTT_PROBE=n` in `esp32-p2p-bench` (default `y`). For diagnosing 5m drop causes (collisions, EDCA retries, ACK timeouts, FCS/CRC errors, PHY aborts, RX buffer overflows), enable `CONFIG_BENCH_HW_STATS_DEBUG` or `CONFIG_VIDEO_HW_STATS_DEBUG` in `idf.py menuconfig` (**disabled by default**, debug only — disable during throughput benchmarking because per-frame Wi-Fi MAC ISR statistics hooks + 2 s blocking dumps degrade 5 m throughput to `1.4 – 1.8 Mbps` on ESP32-C6). Uses `esp_wifi_he_private.h` (`esp_wifi_get_tx_statistics`, `esp_wifi_get_rx_statistics`, `esp_test_get_rx_error_occurs`, `esp_test_get_hw_rx_statistics`) and is supported on **ESP32-C6 only** (unavailable on ESP32-S3). See [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire protocol, FEC, and adaptive pacing details.
 
 ## Regulatory Notice
 This project uses only unmodified stock Espressif ESP-IDF Wi-Fi / ESP-NOW APIs and does not patch radio firmware. However, external u.FL antennas (`CONFIG_XIAO_C6_RF_SWITCH`), TX power (`esp_wifi_set_max_tx_power`), channel selection, and HT40 bandwidth must comply with your local RF regulations. In Japan (TELEC / 技適), use only certified module + antenna combinations and configure the appropriate country code via `esp_wifi_set_country()`.

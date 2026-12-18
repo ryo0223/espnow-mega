@@ -1,6 +1,6 @@
 # `fast_espnow` Verified Test & Benchmark Results
 
-> **Baseline Scope:** All measurements in this document were captured on pre-v2 (v0.0.1, FEC-off) firmware prior to v2 re-measurement. When v2 intra-frame `RS(K, 2)` FEC is enabled in `espnow-live-video`, parity frames add ~20% (`K=10`) to ~25% (`K=8`) airtime overhead to recover 1–2 lost chunks per block.
+> **Release Scope (`v0.0.2`):** Section 1 & Section 2 include verified **`v0.0.2` (2026-12-18)** same-time A/B benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling `v0.0.2` intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_BENCH_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`.
 
 All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified Wi-Fi binary blobs or kernel patches) using:
 - **Seeed XIAO ESP32-C6** (`BASE MAC 10:bd:a3:xx:xx:xx`, `GPIO3=0` RF switch enable, `GPIO14=1` external u.FL antenna unless noted)
@@ -38,6 +38,22 @@ All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified 
 | External u.FL (`GPIO14=1`) | **`15.39 Mbps`** (`ok=663, fail=0`, `rtt=10.5 ms`) | **~9.5 Mbps** (`5.03 – 15.39 Mbps`) | Stayed on `HT40 MCS7S` ↔ `HT20 MCS7S` |
 
 **Takeaway:** Even at 5 m in a congested 10-AP 2.4 GHz room, `fast_espnow` stays **15–26× faster** than default ESP-NOW v2.0 (`0.65 Mbps`) and retains comfortable headroom for `4–6 Mbps` `1080p30` / `720p60` H.264.
+
+---
+
+
+### `v0.0.2` Verified A/B Benchmarks (2026-12-18, HW Debug Stats OFF)
+
+`esp32-p2p-bench` — C6 TX → S3 RX, 2.4 GHz (`1,470 B` ESP-NOW v2.0, `CONFIG_BENCH_HW_STATS_DEBUG=n`):
+
+| Scenario | Firmware | Channel / Rate | Average | Peak | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Desk / Near-Range (Fixed Ch 6)** | **`v0.0.2`** | `Ch 6 HT40 MCS7S` (`CONFIG_FIXED_CHANNEL=6`) | **`31.05 Mbps`** | `35.79 Mbps` | Reproducible fixed-channel A/B |
+| **Desk / Near-Range (Auto Select)** | **`v0.0.2`** | Promiscuous airtime + BSS Load auto | **`30.91 Mbps`** | — | Matches fixed Ch 6 within `< 0.5%` |
+| **5 m Ceramic (Fixed Placement, Same-Time A/B)** | **`v0.0.2`** | `Ch 6 HT20 MCS2` (`RSSI -66 dBm`) | **`8.27 Mbps`** | **`9.70 Mbps`** | **4.2× faster** than `v0.0.1` in identical RF conditions |
+| **5 m Ceramic (Fixed Placement, Same-Time A/B)** | `v0.0.1` (`c867d1c`) | Same placement & time | `1.98 Mbps` | `3.03 Mbps` | Baseline comparator |
+| **5 m External u.FL + Improved Placement** | **`v0.0.2`** | `HT20` adaptive (`MCS2..MCS5`) | **`11.22 – 17.13 Mbps`** | **`22.58 Mbps`** | Exceeds `v0.0.1` nighttime peak (`17.35 Mbps`) |
+| *5 m Ceramic (Debug Only: `HW_STATS=y`)* | *`v0.0.2` (debug)* | *`CONFIG_BENCH_HW_STATS_DEBUG=y`* | *`1.4 – 1.8 Mbps`* | — | *Do NOT enable HW debug stats during throughput tests* |
 
 ---
 

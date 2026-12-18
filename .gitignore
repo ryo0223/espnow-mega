@@ -4,6 +4,7 @@
 espnow-cli
 rpinow-cli
 test_core
+test_core_san
 
 # ESP-IDF build & generated config artifacts
 **/build/
@@ -14,6 +15,7 @@ test_core
 **/sdkconfig.old
 **/sdkconfig.s3
 **/sdkconfig.defaults.s3
+**/sdkconfig.defaults.ab_*
 
 # Python
 __pycache__/

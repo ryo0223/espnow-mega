@@ -4,6 +4,7 @@
 #include "latency_stats.h"
 #include "tx_probe_acct.h"
 #include "hw_debug_stats.h"
+#include "chan_select.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -20,6 +21,12 @@
 #include "driver/gpio.h"
 
 static const char *TAG = "fast_espnow";
+static const uint8_t s_bcast_mac[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+
+_Static_assert((int)CHAN_SEC_NONE == (int)WIFI_SECOND_CHAN_NONE &&
+               (int)CHAN_SEC_ABOVE == (int)WIFI_SECOND_CHAN_ABOVE &&
+               (int)CHAN_SEC_BELOW == (int)WIFI_SECOND_CHAN_BELOW,
+               "chan_sec_t must match wifi_second_chan_t");
 
 typedef struct {
     wifi_phy_mode_t mode;
@@ -29,12 +36,13 @@ typedef struct {
 static const phy_rung_t s_phy_ladder[RATE_CTRL_LADDER_LEN] = {
     { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS0_LGI }, /* 0: HT20 MCS0 */
     { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS1_LGI }, /* 1: HT20 MCS1 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS3_LGI }, /* 2: HT20 MCS3 */
-    { WIFI_PHY_MODE_11G,  WIFI_PHY_RATE_36M      }, /* 3: 11G  36M  */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS5_LGI }, /* 4: HT20 MCS5 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS7_SGI }, /* 5: HT20 MCS7S */
-    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS5_LGI }, /* 6: HT40 MCS5 */
-    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS7_SGI }, /* 7: HT40 MCS7S */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS2_LGI }, /* 2: HT20 MCS2 */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS3_LGI }, /* 3: HT20 MCS3 */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS4_LGI }, /* 4: HT20 MCS4 */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS5_LGI }, /* 5: HT20 MCS5 */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS7_SGI }, /* 6: HT20 MCS7S */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS5_LGI }, /* 7: HT40 MCS5 */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS7_SGI }, /* 8: HT40 MCS7S */
 };
 
 static const char *chip_model_name(uint8_t m) {
@@ -76,7 +84,10 @@ static fast_espnow_caps_t get_local_caps(void) {
         c.max_mtu = ESP_NOW_MAX_DATA_LEN;
     }
 
-    c.cap_flags = FAST_CAP_HT40 | FAST_CAP_LR | FAST_CAP_RTT_PROBE;
+    c.cap_flags = FAST_CAP_HT40 | FAST_CAP_LR;
+#if CONFIG_BENCH_RTT_PROBE
+    c.cap_flags |= FAST_CAP_RTT_PROBE;
+#endif
 #if SOC_WIFI_HE_SUPPORT
     c.cap_flags |= FAST_CAP_11AX_HE;
 #endif
@@ -91,8 +102,22 @@ static int8_t compute_target_tx_pwr(int8_t cur_tx_pwr_qdbm, int8_t rx_rssi_dbm) 
     int delta_db = -35 - (int)rx_rssi_dbm;
     int target = (int)cur_tx_pwr_qdbm + (delta_db * 2);
     if (target < 40) target = 40; /* min 10 dBm */
-    if (target > 78) target = 78; /* max 19.5 dBm */
+    if (target > CONFIG_BENCH_MAX_TX_POWER_QDBM) target = CONFIG_BENCH_MAX_TX_POWER_QDBM;
     return (int8_t)target;
+}
+
+static void set_peer_rate_only(const uint8_t mac[6], wifi_phy_mode_t mode, wifi_phy_rate_t rate) {
+    esp_now_rate_config_t rc = {
+        .phymode = mode,
+        .rate = rate,
+        .ersu = false,
+        .dcm = false,
+    };
+    esp_err_t err = esp_now_set_peer_rate_config(mac, &rc);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_now_set_peer_rate_config(mode=%d, rate=%d) failed: %s",
+                 (int)mode, (int)rate, esp_err_to_name(err));
+    }
 }
 
 static void add_or_update_peer(const uint8_t mac[6], uint8_t ch, wifi_phy_mode_t mode, wifi_phy_rate_t rate) {
@@ -107,84 +132,114 @@ static void add_or_update_peer(const uint8_t mac[6], uint8_t ch, wifi_phy_mode_t
     } else {
         esp_now_add_peer(&p);
     }
-    esp_now_rate_config_t rc = {
-        .phymode = mode,
-        .rate = rate,
-        .ersu = false,
-        .dcm = false,
-    };
-    esp_now_set_peer_rate_config(mac, &rc);
+    set_peer_rate_only(mac, mode, rate);
 }
 
 /* ============================================================================
  * NAN-STYLE DUAL-END CHANNEL SCAN (scores [Ch1+, Ch6+, Ch6-, Ch11-])
  * ============================================================================ */
+#if CONFIG_FIXED_CHANNEL == 0
 typedef struct {
     uint8_t            ch;
     wifi_second_chan_t sec;
-    int                sec_ch_num;
 } ch_cand_t;
 
 static const ch_cand_t s_ch_cands[4] = {
-    {  1, WIFI_SECOND_CHAN_ABOVE,  5 },
-    {  6, WIFI_SECOND_CHAN_ABOVE, 10 },
-    {  6, WIFI_SECOND_CHAN_BELOW,  2 },
-    { 11, WIFI_SECOND_CHAN_BELOW,  7 },
+    {  1, WIFI_SECOND_CHAN_ABOVE },
+    {  6, WIFI_SECOND_CHAN_ABOVE },
+    {  6, WIFI_SECOND_CHAN_BELOW },
+    { 11, WIFI_SECOND_CHAN_BELOW },
 };
+
+static portMUX_TYPE       s_airtime_mux    = portMUX_INITIALIZER_UNLOCKED;
+static chan_airtime_acc_t s_airtime_acc;
+static volatile bool      s_airtime_active = false;
+
+static void airtime_promisc_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
+    if (!s_airtime_active || !buf || type == WIFI_PKT_MISC) {
+        return;
+    }
+    const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t *)buf;
+    if (pkt->rx_ctrl.rx_state != 0) {
+        return;
+    }
+    int64_t now_us = esp_timer_get_time();
+    uint16_t sig_len = (uint16_t)pkt->rx_ctrl.sig_len;
+    bool is_11b = false;
+#if !SOC_WIFI_HE_SUPPORT
+    bool is_ht = (pkt->rx_ctrl.sig_mode == 1);
+    uint32_t rate_kbps = chan_airtime_rate_kbps(
+        (uint8_t)pkt->rx_ctrl.rate, is_ht, (uint8_t)pkt->rx_ctrl.mcs,
+        pkt->rx_ctrl.cwb != 0, &is_11b);
+#else
+    uint32_t rate_kbps = chan_airtime_rate_kbps(
+        (uint8_t)pkt->rx_ctrl.rate, false, 0, false, &is_11b);
+#endif
+    uint32_t frame_us = chan_airtime_frame_us(sig_len, rate_kbps, is_11b);
+    size_t plen = (sig_len > 4U) ? (size_t)(sig_len - 4U) : (size_t)sig_len;
+    uint32_t nav_us = chan_airtime_parse_nav_us(pkt->payload, plen);
+    portENTER_CRITICAL(&s_airtime_mux);
+    if (s_airtime_active) {
+        chan_airtime_on_frame(&s_airtime_acc, now_us, frame_us, nav_us,
+                              (int8_t)pkt->rx_ctrl.rssi,
+                              (type == WIFI_PKT_MGMT) ? pkt->payload : NULL,
+                              (type == WIFI_PKT_MGMT) ? plen : 0U);
+    }
+    portEXIT_CRITICAL(&s_airtime_mux);
+}
 
 static void scan_channel_scores(uint16_t out_scores[4]) {
     memset(out_scores, 0, sizeof(uint16_t) * 4);
-    wifi_scan_config_t scan_cfg = {
-        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
-        .scan_time.active = { .min = 10, .max = 25 },
+    chan_airtime_summary_t sums[4];
+    memset(sums, 0, sizeof(sums));
+
+    wifi_promiscuous_filter_t filt = {
+        .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT |
+                       WIFI_PROMIS_FILTER_MASK_CTRL |
+                       WIFI_PROMIS_FILTER_MASK_DATA,
     };
-    if (esp_wifi_scan_start(&scan_cfg, true) != ESP_OK) {
+    esp_wifi_set_promiscuous_filter(&filt);
+    esp_wifi_set_promiscuous_rx_cb(airtime_promisc_cb);
+    if (esp_wifi_set_promiscuous(true) != ESP_OK) {
+        esp_wifi_set_promiscuous_rx_cb(NULL);
+        ESP_LOGW(TAG, "scan_channel_scores: promiscuous enable failed, using default scores");
         return;
     }
 
-    uint16_t ap_cnt = 0;
-    esp_wifi_scan_get_ap_num(&ap_cnt);
-    if (ap_cnt > 32) ap_cnt = 32;
-    wifi_ap_record_t *aps = calloc(ap_cnt > 0 ? ap_cnt : 1, sizeof(wifi_ap_record_t));
-    if (!aps) {
-        ESP_LOGW(TAG, "scan_channel_scores: calloc failed, using default scores");
-        return;
-    }
-    if (ap_cnt > 0) {
-        esp_wifi_scan_get_ap_records(&ap_cnt, aps);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    for (size_t c = 0; c < 4; c++) {
+        esp_wifi_set_channel(s_ch_cands[c].ch, s_ch_cands[c].sec);
+        int64_t t0 = esp_timer_get_time();
+        portENTER_CRITICAL(&s_airtime_mux);
+        chan_airtime_init(&s_airtime_acc, t0);
+        s_airtime_active = true;
+        portEXIT_CRITICAL(&s_airtime_mux);
+
+        vTaskDelay(pdMS_TO_TICKS(CHAN_AIRTIME_DWELL_MS));
+
+        chan_airtime_acc_t snap;
+        int64_t t1 = esp_timer_get_time();
+        portENTER_CRITICAL(&s_airtime_mux);
+        s_airtime_active = false;
+        snap = s_airtime_acc;
+        portEXIT_CRITICAL(&s_airtime_mux);
+
+        uint64_t dwell_us = (t1 > t0) ? (uint64_t)(t1 - t0) : ((uint64_t)CHAN_AIRTIME_DWELL_MS * 1000ULL);
+        sums[c] = chan_airtime_finalize(&snap, dwell_us);
+        out_scores[c] = sums[c].score;
     }
 
-    for (uint16_t i = 0; i < ap_cnt; i++) {
-        int ap_ch = aps[i].primary;
-        int weight = aps[i].rssi + 100;
-        if (weight < 1) weight = 1;
-        for (size_t c = 0; c < 4; c++) {
-            int d1 = abs(ap_ch - (int)s_ch_cands[c].ch);
-            int d2 = abs(ap_ch - s_ch_cands[c].sec_ch_num);
-            uint32_t add = 0;
-            if (d1 <= 2) add += (uint32_t)weight * (3 - d1);
-            if (d2 <= 2) add += (uint32_t)weight * (3 - d2);
-            uint32_t sum = out_scores[c] + add;
-            out_scores[c] = sum > 65535U ? 65535U : (uint16_t)sum;
-        }
-    }
-    free(aps);
-    ESP_LOGI(TAG, "Local scan (APs=%u): Ch1+=%u Ch6+=%u Ch6-=%u Ch11-=%u",
-             ap_cnt, out_scores[0], out_scores[1], out_scores[2], out_scores[3]);
-}
+    esp_wifi_set_promiscuous(false);
+    esp_wifi_set_promiscuous_rx_cb(NULL);
 
-static size_t pick_joint_best_channel(const uint16_t tx_scores[4], const uint16_t rx_scores[4]) {
-    size_t best = 0;
-    uint32_t best_sum = (uint32_t)tx_scores[0] + rx_scores[0];
-    for (size_t c = 1; c < 4; c++) {
-        uint32_t sum = (uint32_t)tx_scores[c] + rx_scores[c];
-        if (sum < best_sum) {
-            best_sum = sum;
-            best = c;
-        }
-    }
-    return best;
+    ESP_LOGI(TAG, "Airtime scan (%ums/ch): Ch1+=%u(%.1f%%/bss%.1f%%,%luf) Ch6+=%u(%.1f%%/bss%.1f%%,%luf) Ch6-=%u(%.1f%%/bss%.1f%%,%luf) Ch11-=%u(%.1f%%/bss%.1f%%,%luf)",
+             (unsigned)CHAN_AIRTIME_DWELL_MS,
+             sums[0].score, sums[0].promisc_busy_pm / 10.0f, sums[0].bss_load_pm / 10.0f, (unsigned long)sums[0].frame_count,
+             sums[1].score, sums[1].promisc_busy_pm / 10.0f, sums[1].bss_load_pm / 10.0f, (unsigned long)sums[1].frame_count,
+             sums[2].score, sums[2].promisc_busy_pm / 10.0f, sums[2].bss_load_pm / 10.0f, (unsigned long)sums[2].frame_count,
+             sums[3].score, sums[3].promisc_busy_pm / 10.0f, sums[3].bss_load_pm / 10.0f, (unsigned long)sums[3].frame_count);
 }
+#endif /* CONFIG_FIXED_CHANNEL == 0 */
 
 /* ============================================================================
  * RX NODE (Negotiates on Rendezvous Ch, hops to best channel, streams feedback)
@@ -197,6 +252,9 @@ typedef struct {
     wifi_second_chan_t agreed_sec;
     uint8_t           agreed_bw;
     uint8_t           agreed_rung;
+    chan_select_src_t ch_src;
+    bool              ch_mismatch;
+    uint8_t           tx_req_ch;
     int8_t            target_tx_pwr;
     volatile int64_t  last_rx_us;
     volatile uint64_t rx_bytes;
@@ -248,7 +306,9 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
 
     if (len >= (int)sizeof(fast_rtt_pkt_t)) {
         const fast_rtt_pkt_t *rp = (const fast_rtt_pkt_t *)data;
-        if (rp->magic == FAST_ESPNOW_CTRL_MAGIC && rp->msg_type == FAST_MSG_RTT_PING && s_rx.linked) {
+        if (rp->magic == FAST_ESPNOW_CTRL_MAGIC && rp->msg_type == FAST_MSG_RTT_PING &&
+            s_rx.linked && info && memcmp(info->src_addr, s_rx.peer_mac, 6) == 0) {
+            s_rx.last_rx_us = now;
             portENTER_CRITICAL(&s_rx_pong_mux);
             s_rx.pong_pkt = *rp;
             s_rx.pong_pkt.msg_type = FAST_MSG_RTT_PONG;
@@ -273,16 +333,23 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             uint32_t common_caps = local.cap_flags & cp->caps.cap_flags;
             bool allow_ht40 = (common_caps & FAST_CAP_HT40) != 0;
 
-            size_t best_idx = pick_joint_best_channel(cp->ch_scores, s_rx.local_ch_scores);
+            uint16_t tx_scores[4];
+            memcpy(tx_scores, cp->ch_scores, sizeof(tx_scores));
             int init_rung = rate_ctrl_choose_initial_rung(snr, allow_ht40);
             bool use_ht40 = rate_ctrl_rung_is_ht40(init_rung);
+            chan_select_result_t ch_res = chan_select_resolve(
+                (uint8_t)CONFIG_FIXED_CHANNEL, cp->primary_ch,
+                tx_scores, s_rx.local_ch_scores, use_ht40);
 
             memcpy(s_rx.peer_mac, info->src_addr, 6);
             s_rx.peer_caps     = cp->caps;
-            s_rx.agreed_ch     = s_ch_cands[best_idx].ch;
+            s_rx.agreed_ch     = ch_res.primary_ch;
             s_rx.agreed_rung   = (uint8_t)init_rung;
-            s_rx.agreed_sec    = use_ht40 ? s_ch_cands[best_idx].sec : WIFI_SECOND_CHAN_NONE;
+            s_rx.agreed_sec    = (wifi_second_chan_t)ch_res.second_ch;
             s_rx.agreed_bw     = use_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
+            s_rx.ch_src        = ch_res.source;
+            s_rx.ch_mismatch   = ch_res.fixed_mismatch;
+            s_rx.tx_req_ch     = cp->primary_ch;
             s_rx.target_tx_pwr = compute_target_tx_pwr(cp->tx_pwr_qdbm, rssi);
             s_rx.last_rssi     = rssi;
             s_rx.last_nf       = nf;
@@ -296,7 +363,12 @@ static void rx_ctrl_task(void *arg) {
     (void)arg;
     s_rx.ctrl_task = xTaskGetCurrentTaskHandle();
     fast_espnow_caps_t local = get_local_caps();
+#if CONFIG_FIXED_CHANNEL > 0
+    memset(s_rx.local_ch_scores, 0, sizeof(s_rx.local_ch_scores));
+    ESP_LOGI(TAG, "RX fixed channel mode: Ch %d (skipping active scan)", CONFIG_FIXED_CHANNEL);
+#else
     scan_channel_scores(s_rx.local_ch_scores);
+#endif
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
     esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
     ESP_LOGI(TAG, "RX started: %s | ESP-NOW v%u (%uB) | caps=0x%lx | Listening on Rendezvous Ch %d",
@@ -345,18 +417,23 @@ static void rx_ctrl_task(void *arg) {
             s_rx.linked = true;
             s_rx.last_rx_us = esp_timer_get_time();
 
-            ESP_LOGI(TAG, "LINK NEGOTIATED with %s (v%u, %uB): RSSI=%d dBm (SNR=%d dB) -> Ch %u (%s) | Rate=%s | TargetTX=%.2f dBm",
+            if (s_rx.ch_mismatch) {
+                ESP_LOGW(TAG, "Fixed channel mismatch: TX requested Ch %u, RX fixed Ch %u -> using RX Ch %u",
+                         s_rx.tx_req_ch, s_rx.agreed_ch, s_rx.agreed_ch);
+            }
+            ESP_LOGI(TAG, "LINK NEGOTIATED with %s (v%u, %uB): RSSI=%d dBm (SNR=%d dB) -> Ch %u (%s, src=%s, sec=%u) | Rate=%s | TargetTX=%.2f dBm",
                      chip_model_name(s_rx.peer_caps.chip_model), s_rx.peer_caps.espnow_ver, s_rx.peer_caps.max_mtu,
                      s_rx.last_rssi, snr, s_rx.agreed_ch,
                      s_rx.agreed_bw == WIFI_BW_HT40 ? "HT40" : "HT20",
+                     chan_select_src_name(s_rx.ch_src), (unsigned)s_rx.agreed_sec,
                      g_rate_ladder_meta[s_rx.agreed_rung].name, s_rx.target_tx_pwr / 4.0f);
         }
 
         int64_t now = esp_timer_get_time();
 
-        /* 2-second watchdog: if peer disappears, return to Rendezvous Ch 11 */
-        if (s_rx.linked && (now - s_rx.last_rx_us > 2000000)) {
-            ESP_LOGW(TAG, "RX watchdog timeout (>2s silent) -> returning to Rendezvous Ch %d", FAST_ESPNOW_RENDEZVOUS_CH);
+        /* 4-second watchdog: if peer disappears, return to Rendezvous Ch 11 */
+        if (s_rx.linked && (now - s_rx.last_rx_us > 4000000)) {
+            ESP_LOGW(TAG, "RX watchdog timeout (>4s silent) -> returning to Rendezvous Ch %d", FAST_ESPNOW_RENDEZVOUS_CH);
             s_rx.linked = false;
             esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
             esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
@@ -399,10 +476,10 @@ static void rx_ctrl_task(void *arg) {
             uint32_t d = s_rx.rx_drops;
             double mbps = ((double)(b - last_bytes) * 8.0) / 1e6;
             if (s_rx.linked) {
-                ESP_LOGI(TAG, "RX [Ch %u %s]: %.2f Mbps | %lu pkt/s | drops=%lu | rssi=%d dBm | cwb=%lu",
+                ESP_LOGI(TAG, "RX [Ch %u %s]: %.2f Mbps | %lu pkt/s | drops=%lu | rssi=%d dBm | nf=%d dBm | cwb=%lu",
                          s_rx.agreed_ch, s_rx.agreed_bw == WIFI_BW_HT40 ? "HT40" : "HT20",
                          mbps, (unsigned long)(p - last_pkts), (unsigned long)(d - last_drops),
-                         s_rx.last_rssi, (unsigned long)s_rx.last_cwb);
+                         s_rx.last_rssi, s_rx.last_nf, (unsigned long)s_rx.last_cwb);
             } else {
                 ESP_LOGI(TAG, "RX [WAIT]: Listening for HELLO on Rendezvous Ch %d...", FAST_ESPNOW_RENDEZVOUS_CH);
             }
@@ -459,8 +536,8 @@ typedef struct {
 } tx_state_t;
 
 #define RTT_PROBE_SLOTS       8
-#define RTT_PROBE_INTERVAL_US 50000
-#define CTRL_RTT_WINDOW_US    2000000LL
+#define RTT_PROBE_INTERVAL_US 100000
+#define CTRL_RTT_WINDOW_US    3000000LL
 
 static tx_state_t s_tx = {0};
 static portMUX_TYPE s_rtt_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -502,16 +579,19 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
 }
 
 static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
-    (void)mac_addr;
-    bool is_probe;
+    /*
+     * Probe packets use the broadcast peer (FF:FF:FF:FF:FF:FF) while data uses
+     * unicast `s_tx.peer_mac`, giving deterministic 1:1 callback separation
+     * without draining the data pipeline.
+     */
+    bool is_probe = (mac_addr != NULL) &&
+                    (memcmp(mac_addr, s_bcast_mac, 6) == 0) &&
+                    (memcmp(s_tx.peer_mac, s_bcast_mac, 6) != 0);
     portENTER_CRITICAL(&s_acct_mux);
-    is_probe = tx_probe_acct_on_cb(&s_tx.acct, status == ESP_NOW_SEND_SUCCESS);
+    tx_probe_acct_on_cb(&s_tx.acct, is_probe, status == ESP_NOW_SEND_SUCCESS);
     portEXIT_CRITICAL(&s_acct_mux);
 
     if (is_probe) {
-        if (atomic_exchange_explicit(&s_tx.waiting, false, memory_order_acq_rel)) {
-            xTaskNotifyGive(s_tx.tx_task);
-        }
         return;
     }
 
@@ -543,10 +623,14 @@ static void tx_main_task(void *arg) {
     printf("CSV_HEADER,uptime_ms,ch,bw,mcs,goodput_mbps,ok,fail,per_pct,rtt_p50_us,rtt_p95_us,rtt_p99_us,rssi_dbm,snr_db,tx_pwr_dbm,action,probe_ok,probe_fail\n");
 
     while (1) {
-        /* STEP 1: NAN-Style Auto Channel Scan */
+        /* STEP 1: NAN-Style Auto Channel Scan (skipped when CONFIG_FIXED_CHANNEL > 0) */
         vTaskPrioritySet(NULL, 6);
         uint16_t tx_ch_scores[4] = {0};
+#if CONFIG_FIXED_CHANNEL > 0
+        ESP_LOGI(TAG, "TX fixed channel mode: requesting Ch %d (skipping active scan)", CONFIG_FIXED_CHANNEL);
+#else
         scan_channel_scores(tx_ch_scores);
+#endif
 
         /* STEP 2: Rendezvous Handshake (HELLO -> HELLO_ACK) on Ch 11 at 6 Mbps */
         esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
@@ -558,6 +642,7 @@ static void tx_main_task(void *arg) {
         fast_ctrl_pkt_t hello = {
             .magic       = FAST_ESPNOW_CTRL_MAGIC,
             .msg_type    = FAST_MSG_HELLO,
+            .primary_ch  = (uint8_t)CONFIG_FIXED_CHANNEL,
             .tx_pwr_qdbm = hello_pwr,
             .caps        = local,
         };
@@ -573,10 +658,14 @@ static void tx_main_task(void *arg) {
 
         /* STEP 3: Apply Negotiated Config & Synchronized Channel Hop */
         fast_ctrl_pkt_t ack = s_tx.ack_pkt;
-        /* Initial HT20 sessions (e.g., SNR < 27 dB) intentionally cap max_rung = 5
+        /* Initial HT20 sessions (e.g., SNR < 35 dB) intentionally cap max_rung = 6
          * because RX configures its radio for 20 MHz and cannot decode HT40 frames. */
         bool allow_ht40 = (ack.agreed_bw == WIFI_BW_HT40);
+        #if CONFIG_BENCH_RTT_PROBE
         bool peer_rtt_probe = (ack.caps.cap_flags & FAST_CAP_RTT_PROBE) != 0;
+#else
+        bool peer_rtt_probe = false;
+#endif
         bool rtt_gating_active = peer_rtt_probe;
         int no_rtt_data_epochs = 0;
 
@@ -592,6 +681,12 @@ static void tx_main_task(void *arg) {
                  peer_rtt_probe ? "yes" : "legacy", ack.measured_rssi, ack.primary_ch,
                  g_rate_ladder_meta[rc_state.rung].is_ht40 ? "HT40" : "HT20",
                  g_rate_ladder_meta[rc_state.rung].name, tx_pwr / 4.0f);
+#if CONFIG_FIXED_CHANNEL > 0
+        if (ack.primary_ch != (uint8_t)CONFIG_FIXED_CHANNEL) {
+            ESP_LOGW(TAG, "TX requested fixed Ch %d, RX selected Ch %u -> following RX Ch %u",
+                     CONFIG_FIXED_CHANNEL, ack.primary_ch, ack.primary_ch);
+        }
+#endif
         if (!peer_rtt_probe) {
             ESP_LOGI(TAG, "Legacy RX detected (no FAST_CAP_RTT_PROBE): Control RTT probing/gating disabled, using PER/SNR adaptation");
         }
@@ -604,15 +699,20 @@ static void tx_main_task(void *arg) {
         esp_wifi_set_max_tx_power(tx_pwr);
         add_or_update_peer(s_tx.peer_mac, ack.primary_ch,
                            s_phy_ladder[rc_state.rung].mode, s_phy_ladder[rc_state.rung].rate);
+        if (peer_rtt_probe) {
+            /* Dedicated broadcast peer at 6 Mbps (~56 us/frame) for zero-drain RTT probes */
+            add_or_update_peer(s_bcast_mac, ack.primary_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+        }
 
-        /* STEP 4: Stream with Watermark + Adaptive MCS/BW + Isolated Control RTT */
+        /* STEP 4: Stream with Watermark + Adaptive MCS/BW + Zero-Drain Control RTT */
         vTaskPrioritySet(NULL, 20);
         atomic_store(&s_tx.inflight, 0);
         atomic_store(&s_tx.waiting, false);
         ulTaskNotifyTake(pdTRUE, 0);
 
-        int high_wm = (rc_state.rung >= 5) ? 16 : 10;
-        s_tx.low_wm = (rc_state.rung >= 5) ? 6 : 4;
+        int high_wm = 16, low_wm = 6;
+        rate_ctrl_watermarks(rc_state.rung, &high_wm, &low_wm);
+        s_tx.low_wm = low_wm;
 
         portENTER_CRITICAL(&s_acct_mux);
         tx_probe_acct_init(&s_tx.acct);
@@ -624,55 +724,39 @@ static void tx_main_task(void *arg) {
         portEXIT_CRITICAL(&s_rtt_mux);
 
         s_tx.got_fb = false;
+        int pre_probe_olla_cdb = 0;
         int64_t epoch_us = esp_timer_get_time();
         int64_t last_probe_us = epoch_us;
         uint32_t probe_nonce = 0;
         s_tx.last_fb_us = epoch_us;
 
         while (1) {
-            bool can_send_data;
-            portENTER_CRITICAL(&s_acct_mux);
-            can_send_data = tx_probe_acct_can_send_data(&s_tx.acct);
-            portEXIT_CRITICAL(&s_acct_mux);
+            int cur = atomic_load_explicit(&s_tx.inflight, memory_order_acquire);
+            if (cur < high_wm) {
+                int batch = high_wm - cur;
+                for (int b = 0; b < batch; b++) {
+                    int64_t now_us = esp_timer_get_time();
+                    fast_data_hdr_t *dh = (fast_data_hdr_t *)buf;
+                    dh->magic = FAST_ESPNOW_DATA_MAGIC;
+                    dh->seq = seq;
+                    dh->tx_ts_us = (uint32_t)now_us;
 
-            if (!can_send_data) {
-                /* Hold data TX while an uncollected probe CB is pending (prevents inflight leak / misattribution) */
+                    atomic_fetch_add_explicit(&s_tx.inflight, 1, memory_order_acq_rel);
+
+                    esp_err_t err = esp_now_send(s_tx.peer_mac, buf, mtu);
+                    if (err != ESP_OK) {
+                        atomic_fetch_sub_explicit(&s_tx.inflight, 1, memory_order_acq_rel);
+                        taskYIELD();
+                        break;
+                    }
+                    seq++;
+                }
+            } else {
                 atomic_store_explicit(&s_tx.waiting, true, memory_order_release);
-                portENTER_CRITICAL(&s_acct_mux);
-                can_send_data = tx_probe_acct_can_send_data(&s_tx.acct);
-                portEXIT_CRITICAL(&s_acct_mux);
-                if (!can_send_data) {
+                if (atomic_load_explicit(&s_tx.inflight, memory_order_acquire) > s_tx.low_wm) {
                     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
                 }
                 atomic_store_explicit(&s_tx.waiting, false, memory_order_release);
-            } else {
-                int cur = atomic_load_explicit(&s_tx.inflight, memory_order_acquire);
-                if (cur < high_wm) {
-                    int batch = high_wm - cur;
-                    for (int b = 0; b < batch; b++) {
-                        int64_t now_us = esp_timer_get_time();
-                        fast_data_hdr_t *dh = (fast_data_hdr_t *)buf;
-                        dh->magic = FAST_ESPNOW_DATA_MAGIC;
-                        dh->seq = seq;
-                        dh->tx_ts_us = (uint32_t)now_us;
-
-                        atomic_fetch_add_explicit(&s_tx.inflight, 1, memory_order_acq_rel);
-
-                        esp_err_t err = esp_now_send(s_tx.peer_mac, buf, mtu);
-                        if (err != ESP_OK) {
-                            atomic_fetch_sub_explicit(&s_tx.inflight, 1, memory_order_acq_rel);
-                            taskYIELD();
-                            break;
-                        }
-                        seq++;
-                    }
-                } else {
-                    atomic_store_explicit(&s_tx.waiting, true, memory_order_release);
-                    if (atomic_load_explicit(&s_tx.inflight, memory_order_acquire) > s_tx.low_wm) {
-                        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
-                    }
-                    atomic_store_explicit(&s_tx.waiting, false, memory_order_release);
-                }
             }
 
             /* Apply live RX FEEDBACK (damped TPC + SNR context) */
@@ -688,76 +772,33 @@ static void tx_main_task(void *arg) {
             }
 
             int64_t now = esp_timer_get_time();
-            /* Isolated 16-byte nonce-correlated control RTT PING every 50 ms (20 Hz):
-             * Only sent when peer supports FAST_CAP_RTT_PROBE and no prior probe CB is pending. */
-            if (peer_rtt_probe && can_send_data && (now - last_probe_us >= RTT_PROBE_INTERVAL_US)) {
-                int64_t drain_deadline = now + 25000;
-                while (atomic_load_explicit(&s_tx.inflight, memory_order_acquire) > 0 &&
-                       esp_timer_get_time() < drain_deadline) {
-                    atomic_store_explicit(&s_tx.waiting, true, memory_order_release);
-                    if (atomic_load_explicit(&s_tx.inflight, memory_order_acquire) > 0) {
-                        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2));
-                    }
-                    atomic_store_explicit(&s_tx.waiting, false, memory_order_release);
-                }
+            /* Non-draining 16-byte nonce-correlated control RTT PING every 100 ms (10 Hz, gated on inflight < high_wm):
+             * Sent to broadcast peer (FF:FF:FF:FF:FF:FF) so tx_send_cb separates it 1:1
+             * by destination MAC without stopping or draining the unicast data pipeline. */
+            if (peer_rtt_probe && (now - last_probe_us >= RTT_PROBE_INTERVAL_US) &&
+                atomic_load_explicit(&s_tx.inflight, memory_order_acquire) < high_wm) {
+                last_probe_us = now;
+                probe_nonce++;
+                if (probe_nonce == 0) probe_nonce = 1;
+                uint32_t slot = probe_nonce & (RTT_PROBE_SLOTS - 1U);
+                fast_rtt_pkt_t ping = {
+                    .magic    = FAST_ESPNOW_CTRL_MAGIC,
+                    .msg_type = FAST_MSG_RTT_PING,
+                    .reserved = {0, 0, 0},
+                    .nonce    = probe_nonce,
+                    .tx_ts_us = (uint32_t)now,
+                };
+                portENTER_CRITICAL(&s_rtt_mux);
+                s_tx.rtt_probes[slot].nonce   = probe_nonce;
+                s_tx.rtt_probes[slot].sent_us = now;
+                portEXIT_CRITICAL(&s_rtt_mux);
 
-                if (atomic_load_explicit(&s_tx.inflight, memory_order_acquire) == 0) {
-                    int64_t probe_now = esp_timer_get_time();
-                    last_probe_us = probe_now;
-                    probe_nonce++;
-                    if (probe_nonce == 0) probe_nonce = 1;
-                    uint32_t slot = probe_nonce & (RTT_PROBE_SLOTS - 1U);
-                    fast_rtt_pkt_t ping = {
-                        .magic    = FAST_ESPNOW_CTRL_MAGIC,
-                        .msg_type = FAST_MSG_RTT_PING,
-                        .reserved = {0, 0, 0},
-                        .nonce    = probe_nonce,
-                        .tx_ts_us = (uint32_t)probe_now,
-                    };
+                if (esp_now_send(s_bcast_mac, (const uint8_t *)&ping, sizeof(ping)) != ESP_OK) {
                     portENTER_CRITICAL(&s_rtt_mux);
-                    s_tx.rtt_probes[slot].nonce   = probe_nonce;
-                    s_tx.rtt_probes[slot].sent_us = probe_now;
-                    portEXIT_CRITICAL(&s_rtt_mux);
-
-                    portENTER_CRITICAL(&s_acct_mux);
-                    s_tx.acct.probe_in_flight = true;
-                    portEXIT_CRITICAL(&s_acct_mux);
-
-                    if (esp_now_send(s_tx.peer_mac, (const uint8_t *)&ping, sizeof(ping)) != ESP_OK) {
-                        portENTER_CRITICAL(&s_acct_mux);
-                        s_tx.acct.probe_in_flight = false;
-                        portEXIT_CRITICAL(&s_acct_mux);
-                        portENTER_CRITICAL(&s_rtt_mux);
-                        if (s_tx.rtt_probes[slot].nonce == probe_nonce) {
-                            s_tx.rtt_probes[slot].nonce = 0;
-                        }
-                        portEXIT_CRITICAL(&s_rtt_mux);
-                    } else {
-                        int64_t cb_deadline = esp_timer_get_time() + 50000;
-                        bool still_in_flight = true;
-                        while (esp_timer_get_time() < cb_deadline) {
-                            portENTER_CRITICAL(&s_acct_mux);
-                            still_in_flight = s_tx.acct.probe_in_flight;
-                            portEXIT_CRITICAL(&s_acct_mux);
-                            if (!still_in_flight) break;
-                            atomic_store_explicit(&s_tx.waiting, true, memory_order_release);
-                            portENTER_CRITICAL(&s_acct_mux);
-                            still_in_flight = s_tx.acct.probe_in_flight;
-                            portEXIT_CRITICAL(&s_acct_mux);
-                            if (still_in_flight) {
-                                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2));
-                            }
-                            atomic_store_explicit(&s_tx.waiting, false, memory_order_release);
-                        }
-                        if (still_in_flight) {
-                            portENTER_CRITICAL(&s_acct_mux);
-                            tx_probe_acct_on_probe_timeout(&s_tx.acct);
-                            portEXIT_CRITICAL(&s_acct_mux);
-                            ESP_LOGW(TAG, "RTT probe TX callback timeout (>50ms); holding data TX until CB or watchdog re-handshake");
-                        }
+                    if (s_tx.rtt_probes[slot].nonce == probe_nonce) {
+                        s_tx.rtt_probes[slot].nonce = 0;
                     }
-                } else {
-                    last_probe_us = esp_timer_get_time();
+                    portEXIT_CRITICAL(&s_rtt_mux);
                 }
             }
 
@@ -767,7 +808,7 @@ static void tx_main_task(void *arg) {
                 double dt = (double)(now - epoch_us) / 1e6;
                 portENTER_CRITICAL(&s_acct_mux);
                 tx_epoch_summary_t esum = tx_probe_acct_finish_epoch(
-                    &s_tx.acct, mtu - sizeof(fast_data_hdr_t), dt, 4);
+                    &s_tx.acct, mtu - sizeof(fast_data_hdr_t), dt, 8);
                 int olla_cdb = (int)s_tx.acct.olla_cdb;
                 portEXIT_CRITICAL(&s_acct_mux);
 
@@ -782,7 +823,7 @@ static void tx_main_task(void *arg) {
                 if ((++s_tx_hw_cnt & 3U) == 0) hw_debug_stats_dump(TAG, "BENCH_TX");
 
                 if (esum.watchdog_triggered) {
-                    ESP_LOGW(TAG, "TX watchdog: 2s with 0 data ACKs -> re-scanning & re-negotiating!");
+                    ESP_LOGW(TAG, "TX watchdog: 4s with 0 data ACKs -> re-scanning & re-negotiating!");
                     break;
                 }
 
@@ -799,41 +840,59 @@ static void tx_main_task(void *arg) {
                     }
                 }
 
+                int prev_rung = rc_state.rung;
                 int eff_snr = base_snr + (olla_cdb / 100);
-                uint32_t ctrl_rtt_ref = rtt_gating_active ? rate_ctrl_ctrl_rtt_ref_us(rc_state.rung) : 0U;
+                uint32_t ctrl_rtt_ref = rtt_gating_active ? rate_ctrl_ctrl_rtt_ref_us(prev_rung) : 0U;
                 rate_ctrl_action_t act = rate_ctrl_step(&rc_state, eff_snr, esum.per_pct,
+                                                        esum.goodput_mbps,
                                                         pct.p95_us, pct.count, ctrl_rtt_ref);
 
                 if (act != RATE_ACT_HOLD) {
-                    if (act == RATE_ACT_FAST_DOWN || act == RATE_ACT_BW_DOWN) {
+                    if (act == RATE_ACT_SLOW_UP || act == RATE_ACT_BW_UP) {
+                        pre_probe_olla_cdb = olla_cdb;
+                    } else if (rc_state.last_was_probe_revert) {
+                        /* Failed probe belongs to the higher rung; restore pre-probe OLLA so known-good rung stays healthy */
                         portENTER_CRITICAL(&s_acct_mux);
-                        s_tx.acct.olla_cdb -= 200;
+                        s_tx.acct.olla_cdb = pre_probe_olla_cdb;
+                        portEXIT_CRITICAL(&s_acct_mux);
+                    } else if (act == RATE_ACT_FAST_DOWN || act == RATE_ACT_BW_DOWN) {
+                        portENTER_CRITICAL(&s_acct_mux);
+                        s_tx.acct.olla_cdb -= 100;
+                        if (s_tx.acct.olla_cdb < -1000) {
+                            s_tx.acct.olla_cdb = -1000;
+                        }
                         portEXIT_CRITICAL(&s_acct_mux);
                     }
-                    high_wm = (rc_state.rung >= 5) ? 16 : 10;
-                    s_tx.low_wm = (rc_state.rung >= 5) ? 6 : 4;
-                    if (act == RATE_ACT_BW_DOWN || act == RATE_ACT_BW_UP) {
-                        cur_bw = g_rate_ladder_meta[rc_state.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
-                        cur_sec = (cur_bw == WIFI_BW_HT40) ? (wifi_second_chan_t)ack.second_ch : WIFI_SECOND_CHAN_NONE;
-                        esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
-                        esp_wifi_set_channel(ack.primary_ch, cur_sec);
-                    }
-                    add_or_update_peer(s_tx.peer_mac, ack.primary_ch,
+                    int low_wm = 6;
+                    rate_ctrl_watermarks(rc_state.rung, &high_wm, &low_wm);
+                    s_tx.low_wm = low_wm;
+                    /* Update only TX rate config (avoid esp_now_mod_peer while frames are in-flight) */
+                    set_peer_rate_only(s_tx.peer_mac,
                                        s_phy_ladder[rc_state.rung].mode, s_phy_ladder[rc_state.rung].rate);
                 }
 
-                const char *bw_str = g_rate_ladder_meta[rc_state.rung].is_ht40 ? "HT40" : "HT20";
+                const char *bw_str = g_rate_ladder_meta[prev_rung].is_ht40 ? "HT40" : "HT20";
                 const char *act_str = rate_ctrl_action_name(act);
-                ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | snr=%ddB | pwr=%.1fdBm | %s",
-                         ack.primary_ch, g_rate_ladder_meta[rc_state.rung].name, esum.goodput_mbps,
-                         (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, esum.per_pct,
-                         (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
-                         (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
-                         (unsigned long)pct.count, eff_snr, tx_pwr / 4.0f, act_str);
+                if (rc_state.rung != prev_rung) {
+                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | snr=%ddB | pwr=%.1fdBm | %s->%s",
+                             ack.primary_ch, g_rate_ladder_meta[prev_rung].name, esum.goodput_mbps,
+                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, esum.per_pct,
+                             (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
+                             (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
+                             (unsigned long)pct.count, eff_snr, tx_pwr / 4.0f, act_str,
+                             g_rate_ladder_meta[rc_state.rung].name);
+                } else {
+                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | snr=%ddB | pwr=%.1fdBm | %s",
+                             ack.primary_ch, g_rate_ladder_meta[prev_rung].name, esum.goodput_mbps,
+                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, esum.per_pct,
+                             (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
+                             (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
+                             (unsigned long)pct.count, eff_snr, tx_pwr / 4.0f, act_str);
+                }
 
                 printf("CSV,%lld,%u,%s,%s,%.3f,%lu,%lu,%.2f,%lu,%lu,%lu,%d,%d,%.2f,%s,%lu,%lu\n",
                        (long long)(now / 1000), ack.primary_ch, bw_str,
-                       g_rate_ladder_meta[rc_state.rung].name, esum.goodput_mbps,
+                       g_rate_ladder_meta[prev_rung].name, esum.goodput_mbps,
                        (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, esum.per_pct,
                        (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
                        (int)last_rssi, eff_snr, tx_pwr / 4.0f, act_str,

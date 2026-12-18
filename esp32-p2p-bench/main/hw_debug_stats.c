@@ -42,14 +42,15 @@ void hw_debug_stats_dump(const char *tag, const char *role)
     uint32_t tx_col    = tx_be.collision  + tx_vo.collision;
     uint32_t tx_to     = tx_be.timeout    + tx_vo.timeout;
     uint32_t tx_nomem  = tx_be.tx_no_mem  + tx_vo.tx_no_mem;
-    uint32_t tx_fail   = fail_be.count    + fail_vo.count;
+    /* fail_be.count is total TX completions tracked (denominator), not failure count */
+    uint32_t tx_cnt    = fail_be.count    + fail_vo.count;
 
     ESP_LOGI(tag,
              "HW_STATS[%s] TX(succ=%" PRIu32 " retry=%" PRIu32 " col=%" PRIu32
-             " to=%" PRIu32 " fail=%" PRIu32 " nomem=%" PRIu32 ") "
+             " to=%" PRIu32 " cnt=%" PRIu32 " nomem=%" PRIu32 ") "
              "RX(ht=%" PRIu32 " ht_rty=%" PRIu32 " noeb=%" PRIu32 " leg=%" PRIu32 ") "
              "ERR(fcs=%u abort=%u pwrdrop=%u htsig=%u bfull=%u fifo=%u occ=%" PRIu32 ")",
-             role, tx_succ, tx_retry, tx_col, tx_to, tx_fail, tx_nomem,
+             role, tx_succ, tx_retry, tx_col, tx_to, tx_cnt, tx_nomem,
              rx_st.ht, rx_st.ht_retry, rx_st.ht_noeb, rx_st.legacy,
              hw_rx.rx_fcs_err, hw_rx.rx_abort, hw_rx.nrx_err_pwrdrop,
              hw_rx.nrx_htsig_err, hw_rx.rx_buf_fullcnt, hw_rx.rx_fifo_ovfcnt,

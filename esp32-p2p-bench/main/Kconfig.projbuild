@@ -29,6 +29,18 @@ menu "P2P Benchmark Configuration"
             Target receiver MAC address used in TX mode. Replace the placeholder
             with your receiver board's Wi-Fi MAC address before flashing.
 
+    config FIXED_CHANNEL
+        int "Fixed operating Wi-Fi channel (0=auto scan, 1..13=JP fixed)"
+        range 0 13
+        default 0
+        help
+            Set to 0 (default) to use NAN-style dual-end scan automatic channel
+            selection. Set to 1..13 (Japan TELEC 2.4 GHz range) to override auto
+            selection for reproducible A/B testing. For HT40, secondary channel
+            is deterministic: Ch 1..7 use ABOVE (+4), Ch 8..13 use BELOW (-4).
+            In mixed fixed/auto pairs, the fixed side takes precedence; if both
+            sides are fixed to different channels, RX (negotiator) wins.
+
     config XIAO_C6_RF_SWITCH
         bool "Enable Seeed XIAO ESP32-C6 external u.FL RF switch (GPIO3=0, GPIO14=1)"
         default n
@@ -45,4 +57,21 @@ menu "P2P Benchmark Configuration"
             ACK timeouts, FCS/CRC errors, PHY aborts) via esp_wifi_he_private.h.
             ESP32-C6 only (unavailable on ESP32-S3). Disabled by default.
 
+
+    config BENCH_RTT_PROBE
+        bool "Enable out-of-band 10 Hz Control RTT probe (broadcast PING / unicast PONG)"
+        default y
+        help
+            Send 16-byte nonce-correlated RTT_PING probes to the broadcast peer at 10 Hz
+            for Control RTT telemetry and corroborated RTT-bloat detection. Disable to
+            isolate broadcast-peer / control-plane overhead during A/B testing.
+
+    config BENCH_MAX_TX_POWER_QDBM
+        int "Maximum Wi-Fi TX power ceiling in 0.25 dBm units (40=10 dBm .. 78=19.5 dBm)"
+        range 40 78
+        default 78
+        help
+            Upper cap for TPC and boot TX power (78 = 19.5 dBm TELEC ceiling).
+            Lowering to 64..68 (16..17 dBm) lets you A/B test whether 16-QAM/64-QAM
+            PA EVM compression on small ceramic chip antennas limits MCS3+ at mid-range.
 endmenu

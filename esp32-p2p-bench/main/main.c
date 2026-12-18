@@ -24,7 +24,11 @@ static const char *TAG = "p2p_bench";
 
 #define BENCH_SSID      "P2P_BENCH"
 #define BENCH_PASS      "12345678"
+#if CONFIG_FIXED_CHANNEL > 0
+#define BENCH_CHANNEL   CONFIG_FIXED_CHANNEL
+#else
 #define BENCH_CHANNEL   11
+#endif
 #define BENCH_PORT      5001
 #define PAYLOAD_SIZE    1440
 #define AP_IP_ADDR      "192.168.4.1"
@@ -34,16 +38,15 @@ static EventGroupHandle_t s_wifi_events;
 #define CONNECTED_BIT BIT0
 #endif
 
+#if CONFIG_BENCH_ROLE_AP && !CONFIG_BENCH_MODE_ESPNOW
 static volatile uint64_t s_rx_bytes = 0;
 static volatile uint32_t s_rx_pkts = 0;
 static volatile uint32_t s_rx_drops = 0;
 static volatile int s_last_rssi = 0;
 static volatile uint32_t s_last_rate = 0;
 static volatile uint32_t s_last_cwb = 0;
-static volatile uint32_t s_total_promisc = 0;
-static volatile uint32_t s_big_pkts = 0;
-static volatile bool s_dumped_big = false;
 static uint32_t s_expected_seq = 0;
+#endif
 
 #if CONFIG_BENCH_MODE_RAW_L2
 static const uint8_t RAW_MAGIC[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
@@ -134,10 +137,24 @@ static void wifi_init_common(void) {
 #endif
 
     ESP_ERROR_CHECK(esp_wifi_start());
+    wifi_country_t jp_country = {
+        .cc = "JP",
+        .schan = 1,
+        .nchan = 13,
+        .max_tx_power = 20, /* dBm (omitting leaves 0 -> clamps PHY TX/ACK power to 2 dBm!) */
+        .policy = WIFI_COUNTRY_POLICY_MANUAL,
+    };
+    ESP_ERROR_CHECK(esp_wifi_set_country(&jp_country));
+    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(CONFIG_BENCH_MAX_TX_POWER_QDBM)); /* TELEC-compliant TX/ACK ceiling (default 78 = 19.5 dBm) */
+    int8_t actual_pwr = 0;
+    if (esp_wifi_get_max_tx_power(&actual_pwr) == ESP_OK) {
+        ESP_LOGI(TAG, "Country JP (ch 1..13, max=%d dBm) | Wi-Fi TX power=%.2f dBm (raw=%d)",
+                 (int)jp_country.max_tx_power, actual_pwr / 4.0f, (int)actual_pwr);
+    }
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 #if CONFIG_BENCH_MODE_ESPNOW
     ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40));
-    ESP_ERROR_CHECK(esp_wifi_set_channel(BENCH_CHANNEL, WIFI_SECOND_CHAN_BELOW));
+    ESP_ERROR_CHECK(esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW));
 #elif CONFIG_BENCH_ROLE_AP
     esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT40);
 #else

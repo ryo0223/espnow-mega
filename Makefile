@@ -18,7 +18,8 @@ TEST_SRCS    = tests/test_core.c \
                espnow-live-video/main/vid_pacing.c \
                esp32-p2p-bench/main/rate_ctrl.c \
                esp32-p2p-bench/main/latency_stats.c \
-               esp32-p2p-bench/main/tx_probe_acct.c
+               esp32-p2p-bench/main/tx_probe_acct.c \
+               esp32-p2p-bench/main/chan_select.c
 
 .PHONY: all test test-san clean
 

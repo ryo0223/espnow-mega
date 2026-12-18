@@ -44,7 +44,7 @@ vid_adapt_action_t vid_adapt_update(vid_adapt_state_t *st,
     bool congested = (per_pct >= 8.0f) || (stale_drops >= 2) ||
                      (rx_fps_x10 > 0 && rx_fps_x10 < 80) || (tx_rung <= 3);
     bool clean = (per_pct < 2.5f) && (stale_drops == 0) &&
-                 (rx_fps_x10 >= 140) && (tx_rung >= 5);
+                 (rx_fps_x10 >= 140) && (tx_rung >= 7);
 
     if (congested) {
         st->clean_epochs = 0;

@@ -8,7 +8,7 @@ All multi-byte integer fields are **little-endian** and packed without padding (
 
 - **ESP32-to-ESP32 Transport**: ESP-NOW v2.0 over 802.11 Vendor-Specific Action Frames (OUI `18:FE:34`, type `0x04`), supporting up to `1470` bytes per frame (`ESP_NOW_MAX_DATA_LEN_V2`). Falls back to ESP-NOW v1.0 (`250` bytes) when a peer advertises `espnow_ver == 1`.
 - **Linux / Raspberry Pi Reception Scope**: Linux receivers can decode `espnow-mega` wire frames by capturing 802.11 Vendor-Specific Action Frames on the negotiated primary channel (via monitor-mode `AF_PACKET` as in `src/espnow.c`, or via `nl80211` `REGISTER_FRAME` as in RPINOW). Note that RPINOW operates over `nl80211` P2P action frames without PHY rate forcing; Linux/Pi integration is strictly for **wire-protocol reception and decoding**, not for speeding up RPINOW's TX path.
-- **Regulatory Baseline**: All default TX power ceilings stay within standard TELEC / FCC limits (`<= 19.5 dBm` / `78` in `0.25 dBm` units), external u.FL antenna switching (`CONFIG_XIAO_C6_RF_SWITCH`) defaults to disabled (`n`), and peer MAC addresses default to the locally-administered placeholder `02:00:00:00:00:01`.
+- **Regulatory Baseline**: All default TX power ceilings stay within standard TELEC / FCC limits (`wifi_country_t` `JP` `1..13` with explicit `max_tx_power = 20 dBm`, plus `esp_wifi_set_max_tx_power(78)` = `19.5 dBm` on both TX and RX so 802.11 MAC ACKs are never power-clamped), external u.FL antenna switching (`CONFIG_XIAO_C6_RF_SWITCH`) defaults to disabled (`n`), and peer MAC addresses default to the locally-administered placeholder `02:00:00:00:00:01`.
 
 ## 2. Control Packet (`FNOW`)
 
@@ -23,16 +23,16 @@ Used for rendezvous handshake (`HELLO` / `HELLO_ACK` on Ch 11 at 6 Mbps 11g), pe
 | :--- | :--- | :--- | :--- | :--- |
 | 0 | 4 | `uint32` | `magic` | `0x464E4F57` (`"FNOW"`) |
 | 4 | 1 | `uint8` | `msg_type` | `1=HELLO`, `2=HELLO_ACK`, `3=FEEDBACK` |
-| 5 | 1 | `uint8` | `primary_ch` | Agreed primary channel (1, 6, or 11) |
+| 5 | 1 | `uint8` | `primary_ch` | `HELLO`: optional TX fixed channel (`0`=auto, `1..13`=JP fixed); `HELLO_ACK`: agreed primary channel (`1..13`) |
 | 6 | 1 | `uint8` | `second_ch` | `wifi_second_chan_t` (`0=NONE`, `1=ABOVE`, `2=BELOW`) |
-| 7 | 1 | `uint8` | `agreed_rung` | Initial rate ladder index (`0..7`) |
+| 7 | 1 | `uint8` | `agreed_rung` | Initial rate ladder index (`0..8`) |
 | 8 | 1 | `int8` | `tx_pwr_qdbm` | Current/target TX power in `0.25 dBm` units (`40..78`) |
 | 9 | 1 | `int8` | `measured_rssi` | RX measured RSSI (dBm) |
 | 10 | 1 | `int8` | `noise_floor` | RX noise floor (dBm) |
 | 11 | 1 | `uint8` | `agreed_bw` | `WIFI_BW_HT20` or `WIFI_BW_HT40` (derived from `agreed_rung`) |
 | 12 | 2 | `uint16` | `rx_mbps_x100` | RX goodput * 100 (`FEEDBACK`) |
 | 14 | 2 | `uint16` | `rx_drops` | Sequence drops in last 500 ms window |
-| 16 | 8 | `uint16[4]` | `ch_scores` | Interference scores `[Ch1+, Ch6+, Ch6-, Ch11-]` |
+| 16 | 8 | `uint16[4]` | `ch_scores` | Airtime + BSS Load interference scores `[Ch1+, Ch6+, Ch6-, Ch11-]` (`0..10200`, lower=cleaner) |
 | 24 | 8 | `struct` | `caps` | `chip_model`, `espnow_ver`, `max_mtu`, `cap_flags` (`bit0=HT40`, `bit1=11AX_HE`, `bit2=5GHZ`, `bit3=LR`, `bit4=RTT_PROBE`) |
 | 32 | 1 | `uint8` | `max_burst_drop` | Max consecutive drop burst in window |
 | 33 | 1 | `uint8` | `rec_fec_k` | Recommended FEC block data count `K` (`4..12`, typically `8` or `10`) |
@@ -43,9 +43,9 @@ Used for rendezvous handshake (`HELLO` / `HELLO_ACK` on Ch 11 at 6 Mbps 11g), pe
 | :--- | :--- | :--- | :--- | :--- |
 | 0 | 4 | `uint32` | `magic` | `0x464E4F57` (`"FNOW"`) |
 | 4 | 1 | `uint8` | `msg_type` | `1=HELLO`, `2=HELLO_ACK`, `3=FEEDBACK` |
-| 5 | 1 | `uint8` | `primary_ch` | Agreed primary channel |
+| 5 | 1 | `uint8` | `primary_ch` | `HELLO`: optional TX fixed channel (`0`=auto, `1..13`=JP fixed); `HELLO_ACK`: agreed primary channel (`1..13`) |
 | 6 | 1 | `uint8` | `second_ch` | Secondary channel offset |
-| 7 | 1 | `uint8` | `agreed_rung` | Initial rate ladder index (`0..7`) |
+| 7 | 1 | `uint8` | `agreed_rung` | Initial rate ladder index (`0..8`) |
 | 8 | 1 | `int8` | `tx_pwr_qdbm` | TX power in `0.25 dBm` units |
 | 9 | 1 | `int8` | `measured_rssi` | RX RSSI (dBm) |
 | 10 | 1 | `int8` | `noise_floor` | RX noise floor (dBm) |
@@ -56,11 +56,28 @@ Used for rendezvous handshake (`HELLO` / `HELLO_ACK` on Ch 11 at 6 Mbps 11g), pe
 | 24 | 2 | `uint16` | `rx_frames_dropped` | Incomplete frames dropped in last 500 ms window |
 | 26 | 2 | `uint16` | `rx_reasm_p95_ms` | 95th percentile RX frame reassembly latency (ms) over a 2.0 s rolling window (`>= 8` frames; `0` if insufficient samples) |
 
-### 2.3 Benchmark Isolated Control RTT Probe (`fast_rtt_pkt_t`)
+### 2.2.0 Automatic Channel Selection (Promiscuous Airtime + 802.11e/k BSS Load IE)
 
-Sent out-of-band by `esp32-p2p-bench` TX every `50 ms` (`20 Hz`, `16` bytes, `< 2.5 kbps`) when the peer advertises `FAST_CAP_RTT_PROBE` (`1 << 4`) in `HELLO_ACK.caps.cap_flags`. Control RTT (`RTT_PING` -> `RTT_PONG`) is correlated 1:1 by `nonce` without relying on `esp_now_send_cb` arrival order.
+When `CONFIG_FIXED_CHANNEL == 0`, both `esp32-p2p-bench` and `espnow-live-video` measure real channel occupancy on ESP32-S3 (802.11n) and ESP32-C6 (802.11ax) before exchanging `HELLO.ch_scores[4]`:
 
-- **Data-metric isolation & timeout recovery**: Before transmitting a `RTT_PING`, TX briefly drains data `inflight` to `0`, sets `probe_in_flight = true`, sends the single 16-byte probe, and awaits its `tx_send_cb` completion (`~0.3 ms` per `50 ms` interval, `~0.6%` air pause). If the probe callback does not arrive within `50 ms`, TX marks `probe_timed_out` (incrementing `probe_fail`) and **keeps data TX paused** until either the delayed probe callback arrives (resuming cleanly with `inflight == 0`) or the 2.0 s watchdog triggers a full re-handshake reset. Thus `inflight` never leaks and probe/data callbacks are never misattributed.
+- **Measurement budget**: `4` HT40 candidates (`[Ch1+, Ch6+, Ch6-, Ch11-]`) × `150 ms` promiscuous dwell = **`600 ms` per node** (`> 1` beacon interval of `102.4 ms`, `~0.6–1.2 s` total wall-clock across TX+RX). Promiscuous mode is disabled cleanly before Rendezvous Ch 11.
+- **Virtual-carrier-sense airtime (`chan_airtime_on_frame`)**: For each valid MGMT/CTRL/DATA frame (`rx_state == 0`), computes PPDU air time (`sig_len` + PHY rate) plus bounded 802.11 MAC `Duration/ID` NAV (`<= 6000 µs`, bit15=0), merged via an interval-union watermark (`busy_until_us`) so overlapping TXOP/ACK frames are never double-counted.
+- **802.11e/k BSS Load IE fusion**: Parses Element ID `11` (`len=5`, `channel_utilization 0..255`) from Beacons/Probe Responses, weighted by AP RSSI (`100%` at `>= -70 dBm`, linear taper to `0%` at `<= -85 dBm`) to capture hidden-node / non-Wi-Fi CCA load.
+- **Score encoding (`HELLO.ch_scores[4]`, wire-compatible)**: `score = max(promisc_busy_pm, bss_load_pm) * 10 + min(200, rssi_tiebreak)` (`0..10200`, 100 pts per 1% busy, RSSI capped at 200 pts strictly as a clean-channel tie-breaker). Reuses the existing `uint16_t ch_scores[4]` wire field with zero protocol breakage against legacy firmware.
+
+### 2.2.1 Manual Fixed Channel (`CONFIG_FIXED_CHANNEL`) & Deterministic HT40 Secondary
+
+Both `esp32-p2p-bench` and `espnow-live-video` configure Wi-Fi country code `JP` (`schan=1, nchan=13, WIFI_COUNTRY_POLICY_MANUAL`) at startup and expose `CONFIG_FIXED_CHANNEL` (`0..13`, default `0` = auto scan):
+
+- **Rendezvous preserved**: Both nodes always meet on Rendezvous Ch 11 (`HELLO` / `HELLO_ACK`) so mixed fixed/auto peers still discover each other. Nodes with `CONFIG_FIXED_CHANNEL > 0` skip the active channel scan.
+- **Precedence (`chan_select_resolve`)**: (1) RX `CONFIG_FIXED_CHANNEL` (`1..13`) takes precedence as negotiation authority (if TX also requested a different fixed channel, RX wins and both sides log a mismatch warning rather than deadlocking); (2) if RX is `0` (auto) and TX `HELLO.primary_ch` is `1..13`, RX honors TX's fixed channel; (3) if both are `0`, joint scan scores (`tx_scores + rx_scores`) select from `[Ch1+, Ch6+, Ch6-, Ch11-]`. Legacy TX firmware sends `HELLO.primary_ch = 0` (backward-compatible).
+- **Deterministic HT40 secondary channel**: When `use_ht40 == true`, `Ch 1..7` always use `WIFI_SECOND_CHAN_ABOVE` (`+4`, secondary `5..11`) and `Ch 8..13` always use `WIFI_SECOND_CHAN_BELOW` (`-4`, secondary `4..9`), keeping all 40 MHz channels strictly inside JP `1..13`. When `use_ht40 == false` (HT20), secondary is `WIFI_SECOND_CHAN_NONE`.
+
+### 2.3 Benchmark Non-Draining Isolated Control RTT Probe (`fast_rtt_pkt_t`)
+
+Sent out-of-band by `esp32-p2p-bench` TX every `100 ms` (`10 Hz`, gated on `inflight < high_wm`, `16` bytes, `~56 µs` at 6 Mbps = `~0.06%` airtime) when `CONFIG_BENCH_RTT_PROBE=y` (default) and the peer advertises `FAST_CAP_RTT_PROBE` (`1 << 4`) in `HELLO_ACK.caps.cap_flags`. Control RTT (`RTT_PING` -> `RTT_PONG`) is correlated 1:1 by `nonce` without relying on `esp_now_send_cb` arrival order.
+
+- **Zero-drain callback isolation**: `RTT_PING` is transmitted to the dedicated broadcast peer (`FF:FF:FF:FF:FF:FF`) while data packets are transmitted unicast to `peer_mac`. `tx_send_cb(mac_addr, status)` distinguishes probe completions directly via `mac_addr == FF:FF:FF:FF:FF:FF`, so TX never drains `inflight` to `0` (preserving full 30–32 Mbps near-range throughput) and delayed or missing probe callbacks can never leak `inflight` or contaminate `data_ok`/`data_fail`/OLLA/goodput/watchdog.
 - **Legacy RX graceful degradation**: Peers that do not advertise `FAST_CAP_RTT_PROBE` (legacy v1 RX) disable RTT probing and pass `ctrl_rtt_ref_us = 0` so PER/SNR-based fast-down and slow-up continue normally. As a defense-in-depth fallback, if data is flowing for `>= 2.0 s` with zero valid RTT samples, TX disables RTT gating and logs a warning.
 
 | Offset | Size | Type | Field | Description |
@@ -137,41 +154,44 @@ Header size: **24 bytes** sent from the ESP32-C6 RX bridge to `viewer.py`.
 
 ### 6.1 Rate Ladder
 
-| Rung | Name | Mode | PHY Rate | Nominal Air Time (`pkt_us`) | Control RTT Ref (`2*pkt_us + 2000`) | Min SNR (dB) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 0 | `HT20 MCS0` | HT20 | MCS0 LGI | 2300 | 6600 µs | 0 |
-| 1 | `HT20 MCS1` | HT20 | MCS1 LGI | 1350 | 4700 µs | 8 |
-| 2 | `HT20 MCS3` | HT20 | MCS3 LGI | 850 | 3700 µs | 14 |
-| 3 | `11G 36M` | 11G | 36 Mbps | 750 | 3500 µs | 17 |
-| 4 | `HT20 MCS5` | HT20 | MCS5 LGI | 650 | 3300 µs | 20 |
-| 5 | `HT20 MCS7S` | HT20 | MCS7 SGI | 550 | 3100 µs | 24 |
-| 6 | `HT40 MCS5` | HT40 | MCS5 LGI | 480 | 2960 µs | 27 |
-| 7 | `HT40 MCS7S` | HT40 | MCS7 SGI | 420 | 2840 µs | 30 |
+| Rung | Name | Mode | PHY Rate | Air Time (`pkt_us`) | TX Watermark (`hi/lo`) | Queue-Aware RTT Ref (`hi*pkt_us + 2000`) | Min SNR (dB) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 0 | `HT20 MCS0` | HT20 | MCS0 LGI (6.5M) | 2300 | 4 / 2 | 11200 µs | 0 |
+| 1 | `HT20 MCS1` | HT20 | MCS1 LGI (13.0M) | 1350 | 8 / 3 | 12800 µs | 8 |
+| 2 | `HT20 MCS2` | HT20 | MCS2 LGI (19.5M) | 1050 | 8 / 3 | 10400 µs | 12 |
+| 3 | `HT20 MCS3` | HT20 | MCS3 LGI (26.0M) | 850 | 16 / 6 | 15600 µs | 16 |
+| 4 | `HT20 MCS4` | HT20 | MCS4 LGI (39.0M) | 700 | 16 / 6 | 13200 µs | 21 |
+| 5 | `HT20 MCS5` | HT20 | MCS5 LGI (52.0M) | 600 | 16 / 6 | 11600 µs | 26 |
+| 6 | `HT20 MCS7S` | HT20 | MCS7 SGI (72.2M) | 520 | 16 / 6 | 10320 µs | 31 |
+| 7 | `HT40 MCS5` | HT40 | MCS5 LGI (108M) | 460 | 16 / 6 | 9360 µs | 35 |
+| 8 | `HT40 MCS7S` | HT40 | MCS7 SGI (150M) | 420 | 16 / 6 | 8720 µs | 38 |
 
 ### 6.2 Fast-Down / Slow-Up Hysteresis Policy
 
-Evaluated every **500 ms** epoch using a **2.0 s rolling time window** for latency percentiles (`~40` samples at `20 Hz` in `esp32-p2p-bench`, requiring `n >= 20` valid samples before RTT gating acts; `>= 8` frames in `espnow-live-video`):
+Evaluated every **500 ms** epoch using a rolling time window for latency percentiles (**3.0 s** / up to `30` samples at `10 Hz` in `esp32-p2p-bench`, requiring `n >= 20` valid samples before RTT gating acts; **2.0 s** / `>= 8` frames in `espnow-live-video`). Initial handshake rate selection starts immediately at `HT40 MCS7S` (`>= 50 dB`) or `HT40 MCS5` (`44..49 dB`) at near-range, while mid-range links (`HELLO SNR < 44 dB`) cap startup at `HT20 MCS2` (`QPSK 3/4`, `19.5 Mbps`) to prevent multi-epoch startup collapse and re-handshake loops, and TX/RX link watchdogs allow **4.0 s** (`8` epochs) so transient rate step-downs never trigger premature re-handshakes:
 
-- **Fast-Down**: Step down immediately (1 rung, or 2 rungs on severe loss) if:
-  - Epoch data PER `>= 15%` (or `>= 35%` -> 2-rung drop), OR
-  - **Control RTT bloat** (`esp32-p2p-bench`, when RTT gating is active and `n >= 20`): rolling 2.0 s `ctrl_rtt_p95_us > 3 * ctrl_rtt_ref_us`, OR
-  - **RX reassembly bloat** (`espnow-live-video`): rolling 2.0 s `rx_reasm_p95_ms > 0.75 * CONFIG_VIDEO_FRAME_DEADLINE_MS` (when `>= 8` frames in window), OR
+- **Goodput-regression probe guard (Minstrel-HT, `esp32-p2p-bench`)**: Because 802.11 MAC HW retries can mask 70–80% per-attempt FER as `PER = 0%` while halving actual throughput (e.g., `MCS2 10.5 Mbps -> MCS3 5.5 Mbps`), `rate_ctrl_step` compares probe-epoch `goodput_mbps` against `pre_probe_mbps`. If probe goodput drops below `90%` of pre-probe goodput (even at `PER = 0%`), it immediately reverts 1 rung and applies exponential probe cooldown (`8 -> 16 -> 32` epochs = `4 -> 8 -> 16 s`).
+- **Fast-Down (PER-driven)**: Step down immediately (1 rung, or 2 rungs on severe loss) if:
+  - Epoch data PER `>= 15%` (1-rung drop; `>= 35%` drops 2 rungs only from high 64-QAM rungs `prev >= 5` so `MCS2` never skips `MCS1` to land on `MCS0`), OR
+  - **Corroborated Control RTT bloat** (`esp32-p2p-bench`, when RTT gating is active and `n >= 20`): `PER >= 10%` **AND** rolling 2.0 s `ctrl_rtt_p95_us > 5 * ctrl_rtt_ref_us` (queue-aware ref = `high_wm * pkt_us + 2000 µs`), OR
+  - **Corroborated RX reassembly bloat** (`espnow-live-video`): `PER >= 10%` **AND** rolling 2.0 s `rx_reasm_p95_ms > 0.75 * CONFIG_VIDEO_FRAME_DEADLINE_MS`, OR
   - Effective SNR (`base_snr + olla_offset`) drops below the current rung's `min_snr_db`.
   - Resets `clean_epochs = 0` and sets a holdoff window (`2` epochs) before any step-up.
-- **Slow-Up (Hysteresis)**: Step up by at most **1 rung** only when:
+- **Slow-Up (Hysteresis — Never RTT-Gated)**: Step up by at most **1 rung** when:
   - At least `4` consecutive clean epochs (`2.0 s`) have elapsed with data PER `< 2%`, AND
-  - Effective SNR exceeds `next_rung.min_snr_db + 3 dB` (hysteresis margin), AND
-  - (`esp32-p2p-bench`) either RTT gating is disabled (legacy RX / `ctrl_rtt_ref_us == 0`), OR `n >= 20` and rolling 2.0 s `ctrl_rtt_p95_us <= 2 * ctrl_rtt_ref_us`; (`espnow-live-video`) `rx_reasm_p95_ms == 0 || rx_reasm_p95_ms <= 0.5 * CONFIG_VIDEO_FRAME_DEADLINE_MS`.
+  - Effective SNR exceeds `next_rung.min_snr_db + 3 dB` (hysteresis margin).
+  - Control RTT (`ctrl_rtt_p95_us`) and video `rx_reasm_p95_ms` are **never** required to pass for `SLOW_UP`, because stepping up to a faster MCS directly shrinks per-packet air time and TX AC_BE FIFO queue latency (preventing low-MCS deadlocks such as `HT20 MCS0`).
 - **HT40 <-> HT20 Switching & Initial HT20 Session Cap**:
   - Initial `agreed_bw` is always derived directly from `rate_ctrl_rung_is_ht40(agreed_rung)` so `agreed_bw` and `agreed_rung` never disagree.
-  - **Initial HT40 session** (`agreed_bw == WIFI_BW_HT40`, initial SNR `>= 27 dB`): because an 802.11n HT40 RX listens on both its primary 20 MHz channel and the combined 40 MHz channel, TX can step down from rung 6–7 (`HT40`) to rung 0–5 (`HT20`, `BW_HT20_DOWN`) and later step back up to `HT40` (`BW_HT40_UP`) without breaking reception.
-  - **Initial HT20 session** (`agreed_bw == WIFI_BW_HT20`, e.g. initial SNR `< 27 dB`, including `25–26 dB`): RX configures its radio for 20 MHz and cannot decode 40 MHz frames, so TX caps `max_rung = 5` (`HT20 MCS7S`) and `BW_HT40_UP` is intentionally unreachable for the lifetime of that session (promoting to HT40 requires a re-handshake).
+  - **Probe-failure fast revert & exponential backoff**: If the single epoch immediately following `SLOW_UP` / `BW_UP` fails (`PER >= 15%`, corroborated `rtt_bloat`, or `snr_below`), TX reverts **only 1 rung** back to the known-good rung (never `-2` overshoot to `MCS0`), restores pre-probe OLLA (`olla_cdb`, clamped to `-10 dB` floor) so the failed probe does not poison the healthy rung, and applies per-rung exponential probe cooldown (`8 -> 16 -> 32` epochs = `4s -> 8s -> 16s`; cleared as soon as the target rung survives its first probe epoch). Mid-stream rung changes call `esp_now_set_peer_rate_config()` directly without `esp_now_mod_peer()`.
+  - **Initial HT40 session** (`agreed_bw == WIFI_BW_HT40`, initial SNR `>= 35 dB`): because an 802.11n HT40 RX listens on both its primary 20 MHz channel and the combined 40 MHz channel, TX keeps its interface at `WIFI_BW_HT40` and switches per-peer `phymode` (`HT40 <-> HT20`) via `esp_now_set_peer_rate_config()` without mid-stream radio reconfiguration glitches, stepping down (`BW_HT20_DOWN`) on genuine loss and back up (`BW_HT40_UP`) once clean.
+  - **Initial HT20 session** (`agreed_bw == WIFI_BW_HT20`, initial SNR `< 44 dB` (starting at `HT20 MCS0..MCS2`), e.g. 5 m ceramic-antenna links at `24–30 dB` HELLO SNR): both TX and RX configure narrow 20 MHz bandwidth (+3 dB RX noise-floor margin and adjacent-channel interference rejection). TX caps `max_rung = 6` (`HT20 MCS7S`) and `BW_HT40_UP` is intentionally unreachable for the lifetime of that session (promoting to HT40 requires a re-handshake).
 
 ## 7. Video Adaptive TX Pacing, Stale-Frame Drop & Dynamic Quality
 
 - **Adaptive TX Pacing (`vid_pacing_compute_us`, `CONFIG_VIDEO_TX_PACING_ADAPTIVE=y` default)**:
-  - **Clean high-rung link (`rung >= 6`, `PER < 2%`)**: `pace_us = 0 µs` (watermark-driven pipelining, preserving near-range throughput without artificial cap).
-  - **Mild / moderate loss (`rung >= 6`, `PER 2%–8%` / `>= 8%`)**: `pace_us = 200 µs` / `350 µs` using token-bucket advancement (`next_pace_us += pace_us`).
+  - **Clean high-rung link (`rung >= 7`, `PER < 2%`)**: `pace_us = 0 µs` (watermark-driven pipelining, preserving near-range throughput without artificial cap).
+  - **Mild / moderate loss (`rung >= 7`, `PER 2%–8%` / `>= 8%`)**: `pace_us = 200 µs` / `350 µs` using token-bucket advancement (`next_pace_us += pace_us`).
   - **Lower rungs (`rung 0..5`)** or when adaptive pacing is disabled: uses the rate ladder's `pkt_us` (`550..2300 µs` for rungs `0..5`, `480 / 420 µs` for rungs `6 / 7`).
 - **Immediate Stale-Frame Drop**: If sending a frame exceeds `CONFIG_VIDEO_FRAME_DEADLINE_MS` (default `120 ms`), TX re-checks the deadline before pacing, immediately after pacing sleep, during watermark wait, and right before `esp_now_send()`, aborting both data and parity loops cleanly and grabbing the latest camera frame (`CAMERA_GRAB_LATEST`).
 - **Dynamic Resolution & Quality Tiers (`vid_adapt.c`, evaluated every 500 ms epoch)**:
@@ -179,12 +199,12 @@ Evaluated every **500 ms** epoch using a **2.0 s rolling time window** for laten
   - **Tier 1 (`HD 1280x720`)**: Q `14..26`
   - **Tier 0 (`VGA 640x480`)**: Q `12..28`
   - **Congested condition**: `PER >= 8.0%` OR `stale_drops >= 2` OR `(rx_fps_x10 > 0 && rx_fps_x10 < 80)` (`< 8.0 FPS`) OR `tx_rung <= 3`.
-  - **Clean condition**: `PER < 2.5%` AND `stale_drops == 0` AND `rx_fps_x10 >= 140` (`>= 14.0 FPS`) AND `tx_rung >= 5`.
-  - **Adaptation order**: Q-factor adjusts first (`+3` per congested epoch up to `q_max`; `-2` after `3` clean epochs down to `q_min`). Resolution downgrades by 1 tier only when Q is saturated at `q_max` and `bad_epochs >= 3` (resetting Q to `18`). Resolution upgrades by 1 tier only when Q is at `q_min`, `clean_epochs >= 6`, and `tx_rung >= 6` (HT40, resetting Q to `20`).
+  - **Clean condition**: `PER < 2.5%` AND `stale_drops == 0` AND `rx_fps_x10 >= 140` (`>= 14.0 FPS`) AND `tx_rung >= 6`.
+  - **Adaptation order**: Q-factor adjusts first (`+3` per congested epoch up to `q_max`; `-2` after `3` clean epochs down to `q_min`). Resolution downgrades by 1 tier only when Q is saturated at `q_max` and `bad_epochs >= 3` (resetting Q to `18`). Resolution upgrades by 1 tier only when Q is at `q_min`, `clean_epochs >= 6`, and `tx_rung >= 7` (HT40, resetting Q to `20`).
 
 ## 8. Distance-Sweep CSV Telemetry Format
 
-`esp32-p2p-bench` emits a machine-parseable line every 500 ms (where `rtt_p50_us`, `rtt_p95_us`, `rtt_p99_us` are the 2.0 s rolling Control RTT percentiles, and `probe_ok`/`probe_fail` are per-epoch probe completions/timeouts):
+`esp32-p2p-bench` emits a machine-parseable line every 500 ms (where `rtt_p50_us`, `rtt_p95_us`, `rtt_p99_us` are the 2.0 s rolling Control RTT percentiles, and `probe_ok`/`probe_fail` are per-epoch probe completions):
 
 ```text
 CSV,<uptime_ms>,<ch>,<bw>,<mcs_name>,<goodput_mbps>,<ok>,<fail>,<per_pct>,<rtt_p50_us>,<rtt_p95_us>,<rtt_p99_us>,<rssi_dbm>,<snr_db>,<tx_pwr_dbm>,<action>,<probe_ok>,<probe_fail>
