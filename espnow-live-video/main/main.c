@@ -812,6 +812,8 @@ static void camera_tx_task(void *arg) {
                     set_peer_rate_only(VID_BCAST_MAC, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #endif
                 }
+                tx_tpc_apply_rate_step(&tx_tpc, prev_rung, rc.rung, eff_snr, per_pct, TAG, "TX");
+                tx_pwr = tx_tpc_current(&tx_tpc);
 
                 /* Runtime channel retreat under sustained severe interference */
                 uint8_t next_ch = 0;
@@ -1385,7 +1387,11 @@ static void rx_ctrl_task(void *arg) {
             s_rx_fps_x10 = (uint16_t)(fps * 10.0);
             last_frames = f;
 
-            tx_tpc_apply(&s_rx_tpc, (int8_t)s_last_rssi, TAG, "RX");
+            uint32_t dc_ok = c_ok - last_c_ok;
+            float rx_mbps = (dc_ok >= 50U && now > last_fb_us)
+                ? (float)(((double)dc_ok * (double)VID_CHUNK_PAYLOAD_MAX * 8.0) / (double)(now - last_fb_us))
+                : 0.0f;
+            tx_tpc_apply_ex(&s_rx_tpc, (int8_t)s_last_rssi, rx_mbps, TAG, "RX");
             s_target_pwr = tx_tpc_current(&s_rx_tpc);
             vid_ctrl_pkt_t fb = {
                 .magic             = VID_CTRL_MAGIC,

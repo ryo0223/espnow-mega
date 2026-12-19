@@ -312,6 +312,16 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
     if (len >= (int)sizeof(fast_data_hdr_t)) {
         const fast_data_hdr_t *dh = (const fast_data_hdr_t *)data;
         if (dh->magic == FAST_ESPNOW_DATA_MAGIC) {
+            /* If TX just transitioned from FEC -> M=0 bypass, flush any remaining FEC block */
+            if (s_rx.fec_rx != NULL && s_rx.fec_rx->has_started) {
+                bench_fec_rx_ev_t fl = {0};
+                bench_fec_rx_flush_all(s_rx.fec_rx, &fl);
+                s_rx.rx_bytes     += fl.data_bytes_delivered;
+                s_rx.rx_pkts      += fl.data_pkts_delivered;
+                s_rx.rx_fec_recov += fl.fec_recovered;
+                s_rx.rx_drops     += fl.unrecovered_drops;
+                s_rx.fec_rx->has_started = false;
+            }
             uint32_t seq = dh->seq;
             if (s_rx.rx_pkts > 0 && seq > s_rx.expected_seq) {
                 uint32_t gap = seq - s_rx.expected_seq;
@@ -529,7 +539,7 @@ static void rx_ctrl_task(void *arg) {
             last_fb_drops = d;
             last_fb_recov = rc;
             double mbps = ((double)(b - last_bytes) * 8.0) / ((double)(now - last_fb_us));
-            tx_tpc_apply(&s_rx.tpc, (int8_t)s_rx.last_rssi, TAG, "RX");
+            tx_tpc_apply_ex(&s_rx.tpc, (int8_t)s_rx.last_rssi, (float)mbps, TAG, "RX");
             s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
 
             uint8_t mb = s_rx.max_burst_drop;
@@ -879,15 +889,19 @@ static void tx_main_task(void *arg) {
 #if CONFIG_BENCH_FEC_M > 0
         if (fec_tx && (ack.caps.cap_flags & FAST_CAP_FEC) != 0 && mtu > sizeof(bench_fec_hdr_t)) {
             use_fec = true;
-            bench_fec_tx_init(fec_tx, mtu - sizeof(bench_fec_hdr_t));
-            ESP_LOGI(TAG, "TX FEC enabled: RS(%u,%u) D=%u (adaptive=%s)",
-                     fec_adapt.fec_k, fec_adapt.fec_m, fec_adapt.interleave,
-#ifdef CONFIG_BENCH_FEC_ADAPTIVE
-                     "on"
-#else
-                     "off"
+#if !CONFIG_BENCH_TX_BROADCAST && CONFIG_BENCH_FEC_ADAPTIVE
+            /* Unicast streaming: allow M=0 zero-overhead bypass on clean links; engage RS on drops */
+            fec_adapt_set_allow_zero_m(&fec_adapt, true);
 #endif
-            );
+            bench_fec_tx_init(fec_tx, mtu - sizeof(bench_fec_hdr_t));
+            ESP_LOGI(TAG, "TX FEC enabled: RS(%u,%u) D=%u (adaptive=%s, allow_zero_m=%s)",
+                     fec_adapt.fec_k, fec_adapt.fec_m, fec_adapt.interleave,
+#if CONFIG_BENCH_FEC_ADAPTIVE
+                     "on",
+#else
+                     "off",
+#endif
+                     fec_adapt.allow_zero_m ? "on" : "off");
         }
 #endif
 
@@ -970,7 +984,10 @@ static void tx_main_task(void *arg) {
                     }
 #endif
                     size_t send_len = mtu;
-                    if (use_fec) {
+                    /* Drain any in-progress FEC group cleanly before switching to M=0 raw bypass */
+                    bool fec_sending = use_fec && (fec_adapt.fec_m > 0U ||
+                                                   (fec_tx && fec_tx->emit_idx < fec_tx->emit_total));
+                    if (fec_sending) {
                         bool is_par = false;
                         if (!bench_fec_tx_next_pkt(fec_tx, buf, mtu, &send_len, &is_par)) {
                             bench_fec_tx_prepare_group(fec_tx, fec_adapt.fec_k, fec_adapt.fec_m, fec_adapt.interleave);
@@ -991,17 +1008,21 @@ static void tx_main_task(void *arg) {
                     esp_err_t err = esp_now_send(data_dst_mac, buf, send_len);
                     if (err != ESP_OK) {
                         atomic_fetch_sub_explicit(&s_tx.inflight, 1, memory_order_acq_rel);
-                        if (use_fec) {
+                        if (fec_sending) {
                             bench_fec_tx_rewind_pkt(fec_tx);
                         }
                         epoch_send_err++;
+                        epoch_last_err = err;
                         if (err == ESP_ERR_ESPNOW_NO_MEM) {
                             epoch_send_nomem++;
+                            /* Wi-Fi TX queue full: wait briefly for tx_send_cb instead of busy-spinning */
+                            atomic_store_explicit(&s_tx.waiting, true, memory_order_release);
+                            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
+                            atomic_store_explicit(&s_tx.waiting, false, memory_order_release);
                         } else {
                             epoch_send_other++;
+                            taskYIELD();
                         }
-                        epoch_last_err = err;
-                        taskYIELD();
                         break;
                     }
 #if CONFIG_BENCH_TX_BROADCAST
@@ -1013,7 +1034,9 @@ static void tx_main_task(void *arg) {
                         }
                     }
 #endif
-                    seq++;
+                    if (!fec_sending) {
+                        seq++; /* Keep raw seq contiguous across M=0 <-> M>0 transitions */
+                    }
                 }
             } else {
                 atomic_store_explicit(&s_tx.waiting, true, memory_order_release);
@@ -1079,8 +1102,9 @@ static void tx_main_task(void *arg) {
             now = esp_timer_get_time();
             if (now - epoch_us >= 500000) {
                 double dt = (double)(now - epoch_us) / 1e6;
-                size_t net_payload_b = mtu - sizeof(fast_data_hdr_t);
-                if (use_fec && (fec_adapt.fec_k + fec_adapt.fec_m) > 0U) {
+                size_t raw_payload_b = mtu - sizeof(fast_data_hdr_t);
+                size_t net_payload_b = raw_payload_b;
+                if (use_fec && fec_adapt.fec_m > 0U && (fec_adapt.fec_k + fec_adapt.fec_m) > 0U) {
                     net_payload_b = ((mtu - sizeof(bench_fec_hdr_t)) * fec_adapt.fec_k) /
                                     (size_t)(fec_adapt.fec_k + fec_adapt.fec_m);
                 }
@@ -1152,8 +1176,17 @@ static void tx_main_task(void *arg) {
                 (void)rtt_gating_active;
                 rate_ctrl_action_t act = RATE_ACT_HOLD;
 #else
+                /* Feed pre-FEC air-layer goodput to rate_ctrl so FEC parity does not trigger false MCS down-probes */
+                double air_mbps = (dt > 0.0 && esum.data_ok > 0U)
+                    ? (((double)esum.data_ok * (double)raw_payload_b * 8.0) / (dt * 1e6))
+                    : 0.0;
+#if CONFIG_BENCH_TX_BROADCAST
+                if (esum.goodput_mbps > 0.0) {
+                    air_mbps *= (disp_mbps / esum.goodput_mbps);
+                }
+#endif
                 uint32_t ctrl_rtt_ref = rtt_gating_active ? rate_ctrl_ctrl_rtt_ref_us(prev_rung) : 0U;
-                float rc_gp_mbps = (esum.data_ok > 0U) ? (float)disp_mbps : 0.0f;
+                float rc_gp_mbps = (esum.data_ok > 0U) ? (float)air_mbps : 0.0f;
                 rate_ctrl_action_t act = rate_ctrl_step(&rc_state, eff_snr, eff_per,
                                                         rc_gp_mbps,
                                                         pct.p95_us, pct.count, ctrl_rtt_ref);
@@ -1186,6 +1219,8 @@ static void tx_main_task(void *arg) {
                     set_peer_rate_only(data_dst_mac,
                                        s_phy_ladder[rc_state.rung].mode, s_phy_ladder[rc_state.rung].rate);
                 }
+                tx_tpc_apply_rate_step(&tx_tpc, prev_rung, rc_state.rung, eff_snr, eff_per, TAG, "TX");
+                tx_pwr = tx_tpc_current(&tx_tpc);
 
                 /* Runtime channel retreat under sustained interference or CCA starvation */
                 uint8_t next_ch = 0;

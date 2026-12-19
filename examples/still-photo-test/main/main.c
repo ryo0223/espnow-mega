@@ -802,6 +802,8 @@ static void still_tx_task(void *arg) {
             set_peer_rate_only(STILL_BCAST_MAC, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #endif
         }
+        tx_tpc_apply_rate_step(&tx_tpc, prev_rung, rc.rung, eff_snr, per_pct, TAG, "TX");
+        tx_pwr = tx_tpc_current(&tx_tpc);
 
         uint16_t ack_fec_rec = s_got_photo_ack ? s_ack_pkt.fec_recovered : 0U;
         fec_adapt_update(&fec_st, per_pct, rx_ok ? 0U : 1U, ack_fec_rec, adaptive_fec);
@@ -1104,7 +1106,10 @@ static void still_rx_task(void *arg) {
             portEXIT_CRITICAL(&s_rx_mux);
 
             if (xfer_ms == 0) xfer_ms = 1;
-            tx_tpc_apply(&s_rx_tpc, (int8_t)s_last_rssi, TAG, "RX");
+            float rx_mbps = (ok && flen >= 16384U && xfer_ms >= 5U)
+                ? (float)(((double)flen * 8.0) / ((double)xfer_ms * 1000.0))
+                : 0.0f;
+            tx_tpc_apply_ex(&s_rx_tpc, (int8_t)s_last_rssi, rx_mbps, TAG, "RX");
             s_target_pwr = tx_tpc_current(&s_rx_tpc);
 
             uint16_t raw_ok = (rx_c >= fec_r) ? (uint16_t)(rx_c - fec_r) : 0U;
