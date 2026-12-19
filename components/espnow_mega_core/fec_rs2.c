@@ -560,9 +560,12 @@ bool fec_adapt_update(fec_adapt_state_t *st, float per_pct,
         if (st->level >= 2U) {
             can_step_down = (rx_drops == 0U && per_pct < 5.0f && fec_recovered <= 4U);
         } else if (st->level == 1U) {
-            can_step_down = (rx_drops == 0U && per_pct < 2.0f && fec_recovered <= 2U);
+            /* Unicast packet streams (~1000 pkts/ep) see 3-6 isolated single-pkt recoveries at 0.3-0.6% PER,
+             * which RS(12,1) already covers; frame-atomic modes (allow_zero_m=false) keep tight rec <= 2. */
+            uint32_t max_rec = st->allow_zero_m ? 6U : 2U;
+            can_step_down = (rx_drops == 0U && per_pct < 2.0f && fec_recovered <= max_rec);
         } else if (st->allow_zero_m) {
-            can_step_down = (rx_drops == 0U && per_pct < 2.0f && fec_recovered <= 3U);
+            can_step_down = (rx_drops == 0U && per_pct < 1.5f && fec_recovered <= 4U);
         }
 
         if (can_step_down) {
