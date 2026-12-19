@@ -13,6 +13,9 @@
 #include "latency_stats.h"
 #include "rate_ctrl.h"
 #include "tx_tpc.h"
+#include "link_obs.h"
+#include "rt_cfg.h"
+#include "ota_proto.h"
 #include "tx_probe_acct.h"
 #include "vid_adapt.h"
 #include "vid_pacing.h"
@@ -2018,17 +2021,26 @@ static void test_tx_tpc(void) {
     tx_tpc_state_t rx_tpc, tx_tpc;
     bool changed = false;
 
-    /* 1. Unambiguous desk saturation (> -35 dBm) reduces immediately even without goodput telemetry */
+    /* 1. Unambiguous desk saturation (> -25 dBm) reduces immediately even without goodput telemetry */
     tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
     tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
-    int8_t p = tx_tpc_update(&rx_tpc, -30, &changed);
+    int8_t p = tx_tpc_update(&rx_tpc, -20, &changed);
     assert(changed && p == TX_TPC_NEAR_MIN_QDBM && tx_tpc_is_reduced(&rx_tpc) && !tx_tpc_is_probing(&rx_tpc));
-    assert(tx_tpc_sync_target(&tx_tpc, p, -30, &changed) == TX_TPC_NEAR_MIN_QDBM && changed && tx_tpc_is_reduced(&tx_tpc));
+    assert(tx_tpc_sync_target(&tx_tpc, p, -20, &changed) == TX_TPC_NEAR_MIN_QDBM && changed && tx_tpc_is_reduced(&tx_tpc));
 
-    /* 2. Ambiguous zone (-52..-35 dBm) with NO goodput (handshake/idle) must stay at max power */
+    /* 2. Ambiguous zone (-52..-25 dBm, including -35..-25 dBm Ch 6 HELLO from cap-auto-1m) with NO goodput
+     *    must stay at max power and require the normal goodput-verified reversible probe */
     tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    assert(tx_tpc_update(&rx_tpc, -34, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
+    assert(tx_tpc_update(&rx_tpc, -30, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
+    assert(tx_tpc_update(&rx_tpc, -25, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
     assert(tx_tpc_update(&rx_tpc, -47, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
-    assert(tx_tpc_update(&rx_tpc, -44, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
+    /* -30 dBm with saturated goodput goes through normal 4-epoch baseline -> 15.0 dBm (60) reversible probe */
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    for (int i = 0; i < 3; i++) {
+        assert(tx_tpc_update_ex(&rx_tpc, -30, 14.0f, &changed) == 78 && !changed);
+    }
+    assert(tx_tpc_update_ex(&rx_tpc, -30, 14.0f, &changed) == 60 && changed && tx_tpc_is_probing(&rx_tpc));
 
     /* 3. 1 m overpower saturation (-49 dBm, 19.5 dBm -> 11.8M, 15.0 dBm -> 20.0M):
      *    4 stable baseline epochs -> enters PROBING at 15.0 dBm (60) -> 2 probe epochs show +70% gain -> locks REDUCED */
@@ -2095,31 +2107,33 @@ static void test_tx_tpc(void) {
     }
     assert(tx_tpc_current(&rx_tpc) == 78 && !tx_tpc_is_reduced(&rx_tpc));
 
-    /* 7. Far-range RSSI restore (<= -64 dBm sustained, or <= -70 dBm fast restore) */
+    /* 7. Far-range RSSI restore (<= -64 dBm sustained, or <= -70 dBm fast restore):
+     *    From -20 dBm -> -66 dBm (46 dB step), alpha=1/4 EWMA crosses -64 dBm on step 12
+     *    (weak_count=1) and restores max power on step 13 (weak_count=2). */
     tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
-    assert(tx_tpc_update(&rx_tpc, -30, &changed) == 52 && changed);
-    for (int i = 0; i < 12; i++) {
+    assert(tx_tpc_update(&rx_tpc, -20, &changed) == 52 && changed);
+    for (int i = 0; i < 13; i++) {
         tx_tpc_update(&rx_tpc, -66, &changed);
     }
     assert(tx_tpc_current(&rx_tpc) == 78 && !tx_tpc_is_reduced(&rx_tpc));
 
-    /* 8. Reset restores max power and clears probe backoff */
+    /* 8. Reset restores max power, clears RSSI EWMA (channel hop) and clears probe backoff */
     tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
-    assert(tx_tpc_update(&rx_tpc, -30, &changed) == 52 && changed);
+    assert(tx_tpc_update(&rx_tpc, -20, &changed) == 52 && changed);
     assert(tx_tpc_reset(&rx_tpc, &changed) == 78 && changed && !tx_tpc_is_reduced(&rx_tpc) &&
-           rx_tpc.probe_cooldown == 0 && rx_tpc.probe_stage == 0);
+           !rx_tpc.rssi_valid && rx_tpc.probe_cooldown == 0 && rx_tpc.probe_stage == 0);
 
     /* 9. Disabled (Kconfig = n): ignores saturation, probes, and remote targets */
     tx_tpc_init(&rx_tpc, 78, false);
-    assert(tx_tpc_update_ex(&rx_tpc, -25, 10.0f, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
-    assert(tx_tpc_sync_target(&rx_tpc, 52, -25, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
+    assert(tx_tpc_update_ex(&rx_tpc, -20, 10.0f, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
+    assert(tx_tpc_sync_target(&rx_tpc, 52, -20, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
 
     /* 10. Respects lower max_pwr_qdbm cap and legacy fallback (target_pwr_qdbm == 0) */
     tx_tpc_init(&tx_tpc, 56, true);
     assert(tx_tpc_sync_target(&tx_tpc, 60, -49, &changed) == 56 && !changed);
     assert(tx_tpc_sync_target(&tx_tpc, 52, -40, &changed) == 52 && changed && tx_tpc_is_reduced(&tx_tpc));
     tx_tpc_init(&tx_tpc, 78, true);
-    assert(tx_tpc_sync_target(&tx_tpc, 0, -30, &changed) == 52 && changed && tx_tpc_is_reduced(&tx_tpc));
+    assert(tx_tpc_sync_target(&tx_tpc, 0, -20, &changed) == 52 && changed && tx_tpc_is_reduced(&tx_tpc));
 
     /* 11. Coupled 64-QAM rate+power probe (hardware- and placement-agnostic):
      *     (A) Clean-PA board: MCS4L -> MCS5L succeeds at 19.5 dBm -> stays IDLE at 78 (zero backoff!).
@@ -2235,6 +2249,266 @@ static void test_tx_tpc(void) {
         tx_tpc_update_ex(&rx_tpc, -40, 28.0f, &changed);
     }
     assert(tx_tpc_current(&rx_tpc) == 52);
+
+    /* 13. Smoothed RSSI into rate_ctrl (cap-b8-5m L104 single-packet -92 dBm outlier regression):
+     *     - Steady -50 dBm (nf=-97 -> SNR=47) + 1-packet -92 dBm outlier smooths to -61 dBm (SNR=36 >= 29)
+     *       so HT40 MCS4L (rung 8) holds instead of firing false BW_HT20_DOWN.
+     *     - Real sustained fade to -75 dBm (true SNR=22 < 29) crosses below min_snr within 4 epochs
+     *       and triggers BW_HT20_DOWN cleanly.
+     *     - Works identically when TPC is disabled (enabled=false still updates RSSI EWMA). */
+    for (int en = 0; en <= 1; en++) {
+        tx_tpc_state_t sm_tpc;
+        rate_ctrl_state_t sm_rc;
+        tx_tpc_init(&sm_tpc, TX_TPC_DEFAULT_MAX_QDBM, en != 0);
+        rate_ctrl_init(&sm_rc, 8, true); /* HT40 MCS4L, min_snr=29 */
+        sm_rc.fast_ramp_epochs = 0;
+        sm_rc.soft_cap_rung = 8; /* keep at rung 8 during test */
+        sm_rc.cap_probe_timer = 30;
+        sm_rc.cap_snr_db = 47;
+        tx_tpc_sync_target(&sm_tpc, 78, -50, NULL);
+        assert(sm_tpc.rssi_valid && tx_tpc_smoothed_rssi(&sm_tpc) == -50);
+        /* Single-packet -92 dBm outlier -> smoothed -61 dBm -> SNR=36 >= 29 -> HOLD on HT40 MCS4L */
+        tx_tpc_sync_target(&sm_tpc, 78, -92, NULL);
+        int8_t sm_r = tx_tpc_smoothed_rssi(&sm_tpc);
+        assert(sm_r == -61);
+        int sm_snr = (int)sm_r - (-97);
+        assert(sm_snr == 36);
+        assert(rate_ctrl_step(&sm_rc, sm_snr, 0.0f, 29.68f, 0, 0, 0) == RATE_ACT_HOLD);
+        assert(sm_rc.rung == 8);
+        /* Real sustained fade to -75 dBm -> crosses SNR < 29 within 4 epochs -> BW_HT20_DOWN */
+        tx_tpc_sync_target(&sm_tpc, 78, -50, NULL);
+        tx_tpc_sync_target(&sm_tpc, 78, -50, NULL);
+        bool stepped_down = false;
+        for (int i = 0; i < 6; i++) {
+            tx_tpc_sync_target(&sm_tpc, 78, -75, NULL);
+            int snr_f = (int)tx_tpc_smoothed_rssi(&sm_tpc) - (-97);
+            rate_ctrl_action_t a = rate_ctrl_step(&sm_rc, snr_f, 0.0f, 15.0f, 0, 0, 0);
+            if (a == RATE_ACT_BW_DOWN) {
+                stepped_down = true;
+                break;
+            }
+        }
+        assert(stepped_down && sm_rc.rung == 4);
+    }
+}
+
+static void test_link_obs(void) {
+    /* 1. Clean saturated HT40 MCS7S (cap-b8-1m: 1550 pkts / 500ms, ideal=320us -> ~1.01x CLEAN) */
+    uint32_t ref12 = rate_ctrl_ctrl_rtt_ref_us(12);
+    link_obs_t o = link_obs_compute(12, 1550, 0, 500000ULL, 0.0f, 3600, 28, ref12, 0, 0);
+    assert(o.ideal_pkt_us == 320 && o.actual_pkt_us == 322);
+    assert(o.air_infl > 1.00f && o.air_infl < 1.05f);
+    assert(!o.has_hw_retry && o.hw_retry_pct < 0.0f);
+    assert(o.regime == LINK_OBS_CLEAN && strcmp(link_obs_regime_name(o.regime), "CLEAN") == 0);
+
+    /* 2. Hidden MAC HW retries / PA EVM compression (cap-b2-5m L92: HT40 MCS5L 303 ok + 4 fail / 500ms,
+     *    ideal=410us -> 3.97x inflation while ctrl_rtt p50=3013us <= ref9=8560us -> RETRY) */
+    uint32_t ref9 = rate_ctrl_ctrl_rtt_ref_us(9);
+    o = link_obs_compute(9, 303, 4, 500000ULL, 1.3f, 3013, 29, ref9, 0, 0);
+    assert(o.air_infl > 3.9f && o.regime == LINK_OBS_RETRY);
+    assert(strcmp(link_obs_regime_name(o.regime), "RETRY") == 0);
+
+    /* 3. External CCA contention (cap-b7-1m L80: HT20 MCS4L 310 pkts / 500ms, ideal=700us -> 2.30x
+     *    inflation AND ctrl_rtt p50=21487us > ref4=13200us -> CCA) */
+    uint32_t ref4 = rate_ctrl_ctrl_rtt_ref_us(4);
+    o = link_obs_compute(4, 310, 0, 500000ULL, 0.0f, 21487, 29, ref4, 0, 0);
+    assert(o.air_infl > 2.2f && o.regime == LINK_OBS_CCA);
+    assert(strcmp(link_obs_regime_name(o.regime), "CCA") == 0);
+
+    /* 4. Optional C6 HW TX retry counter confirms RETRY even without RTT probe (legacy RX) */
+    o = link_obs_compute(9, 400, 0, 500000ULL, 0.0f, 0, 0, 0, 120, 400);
+    assert(o.has_hw_retry && o.hw_retry_pct > 29.0f && o.hw_retry_pct < 31.0f);
+    assert(o.regime == LINK_OBS_RETRY);
+
+    /* 5. Inflated airtime without RTT or HW retry disambiguation -> INFL */
+    o = link_obs_compute(9, 400, 0, 500000ULL, 0.0f, 0, 0, 0, 0, 0);
+    assert(o.air_infl > 3.0f && o.regime == LINK_OBS_INFLATED);
+    assert(strcmp(link_obs_regime_name(o.regime), "INFL") == 0);
+
+    /* 6. Visible post-retry loss (PER >= 5%) -> LOSS */
+    o = link_obs_compute(9, 200, 20, 500000ULL, 9.1f, 3500, 20, ref9, 0, 0);
+    assert(o.regime == LINK_OBS_LOSS && strcmp(link_obs_regime_name(o.regime), "LOSS") == 0);
+
+    /* 7. Idle / zero-packet epoch + out-of-range rung clamping -> IDLE */
+    o = link_obs_compute(99, 0, 0, 500000ULL, 0.0f, 0, 0, 0, 0, 0);
+    assert(o.regime == LINK_OBS_IDLE && o.air_infl == 0.0f && o.ideal_pkt_us == 320);
+}
+
+static void test_rt_cfg(void) {
+    /* 1. Resolver: NVS overrides Kconfig when valid; Kconfig fallback when unset or corrupt */
+    assert(rt_cfg_resolve_fixed_ch(13, false, 0) == 13);
+    assert(rt_cfg_resolve_fixed_ch(0,  false, 11) == 0);
+    assert(rt_cfg_resolve_fixed_ch(13, true,  0) == 0);   /* NVS 'auto' overrides fixed Kconfig */
+    assert(rt_cfg_resolve_fixed_ch(0,  true,  13) == 13); /* NVS '13' overrides auto Kconfig */
+    assert(rt_cfg_resolve_fixed_ch(13, true,  14) == 13); /* Corrupt NVS (>13) falls back to Kconfig */
+    assert(rt_cfg_resolve_fixed_ch(99, false, 0) == 0);   /* Corrupt Kconfig falls back to auto (0) */
+
+    /* 2. Formatter */
+    char buf[8];
+    assert(strcmp(rt_cfg_format_ch(0, buf, sizeof(buf)), "auto") == 0);
+    assert(strcmp(rt_cfg_format_ch(13, buf, sizeof(buf)), "13") == 0);
+
+    /* 3. Line parser: valid commands (case-insensitive, leading/trailing whitespace) */
+    rt_cfg_cmd_t c;
+    c = rt_cfg_parse_line("");
+    assert(c.type == RT_CFG_CMD_NONE);
+    c = rt_cfg_parse_line("   \t\r\n ");
+    assert(c.type == RT_CFG_CMD_NONE);
+    c = rt_cfg_parse_line("chan");
+    assert(c.type == RT_CFG_CMD_SHOW);
+    c = rt_cfg_parse_line("  CHAN show  ");
+    assert(c.type == RT_CFG_CMD_SHOW);
+    c = rt_cfg_parse_line("chan ?");
+    assert(c.type == RT_CFG_CMD_SHOW);
+    c = rt_cfg_parse_line("chan 13");
+    assert(c.type == RT_CFG_CMD_SET && c.channel == 13);
+    c = rt_cfg_parse_line("CHAN 1");
+    assert(c.type == RT_CFG_CMD_SET && c.channel == 1);
+    c = rt_cfg_parse_line("chan auto");
+    assert(c.type == RT_CFG_CMD_SET && c.channel == 0);
+    c = rt_cfg_parse_line("chan 0");
+    assert(c.type == RT_CFG_CMD_SET && c.channel == 0);
+    c = rt_cfg_parse_line("chan reset");
+    assert(c.type == RT_CFG_CMD_CLEAR);
+    c = rt_cfg_parse_line("chan default");
+    assert(c.type == RT_CFG_CMD_CLEAR);
+    c = rt_cfg_parse_line("reboot");
+    assert(c.type == RT_CFG_CMD_REBOOT);
+    c = rt_cfg_parse_line("HELP");
+    assert(c.type == RT_CFG_CMD_HELP);
+    c = rt_cfg_parse_line("?");
+    assert(c.type == RT_CFG_CMD_HELP);
+
+    /* 4. Line parser: invalid inputs (out-of-range JP channel, extra args, garbage) */
+    assert(rt_cfg_parse_line("chan 14").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("chan -1").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("chan 999").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("chan 13 extra").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("chan abc").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("reboot now").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("foo").type == RT_CFG_CMD_INVALID);
+
+    /* 5. Bench role & peer MAC resolution + parsing */
+    assert(rt_cfg_resolve_role(false, false, 0) == RT_CFG_ROLE_RX);
+    assert(rt_cfg_resolve_role(true,  false, 0) == RT_CFG_ROLE_TX);
+    assert(rt_cfg_resolve_role(false, true,  RT_CFG_ROLE_TX) == RT_CFG_ROLE_TX);
+    assert(rt_cfg_resolve_role(true,  true,  RT_CFG_ROLE_RX) == RT_CFG_ROLE_RX);
+    assert(rt_cfg_resolve_role(true,  true,  99) == RT_CFG_ROLE_TX); /* invalid NVS -> Kconfig */
+
+    c = rt_cfg_parse_line("role");
+    assert(c.type == RT_CFG_CMD_ROLE_SHOW);
+    c = rt_cfg_parse_line("ROLE tx");
+    assert(c.type == RT_CFG_CMD_ROLE_SET && c.role == RT_CFG_ROLE_TX);
+    c = rt_cfg_parse_line("role rx");
+    assert(c.type == RT_CFG_CMD_ROLE_SET && c.role == RT_CFG_ROLE_RX);
+    c = rt_cfg_parse_line("role reset");
+    assert(c.type == RT_CFG_CMD_ROLE_CLR);
+    assert(rt_cfg_parse_line("role admin").type == RT_CFG_CMD_INVALID);
+
+    c = rt_cfg_parse_line("peer");
+    assert(c.type == RT_CFG_CMD_PEER_SHOW);
+    c = rt_cfg_parse_line("PEER AA:BB:CC:DD:EE:FF");
+    assert(c.type == RT_CFG_CMD_PEER_SET && strcmp(c.mac_str, "aa:bb:cc:dd:ee:ff") == 0 &&
+           c.mac[0] == 0xaa && c.mac[5] == 0xff);
+    c = rt_cfg_parse_line("peer reset");
+    assert(c.type == RT_CFG_CMD_PEER_CLR);
+    assert(rt_cfg_parse_line("peer badmac").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("peer aa:bb:cc:dd:ee").type == RT_CFG_CMD_INVALID);
+}
+
+static void test_ota_proto(void) {
+    /* 1. CRC-32 IEEE 802.3 known vector ("123456789" == 0xCBF43926) */
+    const uint8_t vec[] = "123456789";
+    assert(espnow_ota_crc32(vec, 9) == 0xCBF43926U);
+
+    /* 2. BEGIN validation: valid, size overflow, chip mismatch, chunk count mismatch */
+    uint8_t sha[32];
+    memset(sha, 0x5A, sizeof(sha));
+    espnow_ota_begin_pkt_t b = {
+        .magic = ESPNOW_OTA_MAGIC,
+        .msg_type = ESPNOW_OTA_MSG_BEGIN,
+        .chip_id = 5, /* ESP32-C6 */
+        .chunk_size = 1024,
+        .image_size = 2500,
+        .total_chunks = 3,
+    };
+    memcpy(b.sha256, sha, sizeof(sha));
+    assert(espnow_ota_validate_begin(&b, 0x1E0000U, 5) == ESPNOW_OTA_ERR_NONE);
+    assert(espnow_ota_validate_begin(&b, 2000U, 5) == ESPNOW_OTA_ERR_SIZE);
+    assert(espnow_ota_validate_begin(&b, 0x1E0000U, 3) == ESPNOW_OTA_ERR_CHIP);
+    b.total_chunks = 2;
+    assert(espnow_ota_validate_begin(&b, 0x1E0000U, 5) == ESPNOW_OTA_ERR_SIZE);
+
+    /* 3. First-chunk ESP-IDF image header magic & chip check */
+    uint8_t bad_hdr[16] = {0};
+    bad_hdr[0] = 0x00;
+    assert(espnow_ota_validate_first_chunk(bad_hdr, sizeof(bad_hdr), 5) == ESPNOW_OTA_ERR_APP_MAGIC);
+    uint8_t good_hdr[16] = {0};
+    good_hdr[0] = ESPNOW_OTA_APP_MAGIC;
+    good_hdr[12] = 0x09; /* ESP32-S3 = 0x0009 at bytes 12..13 */
+    good_hdr[13] = 0x00;
+    assert(espnow_ota_validate_first_chunk(good_hdr, sizeof(good_hdr), 0x0009) == ESPNOW_OTA_ERR_NONE);
+    assert(espnow_ota_validate_first_chunk(good_hdr, sizeof(good_hdr), 0x000D) == ESPNOW_OTA_ERR_CHIP);
+
+    /* 4. Digest equality & hex parsing */
+    uint8_t sha2[32];
+    memcpy(sha2, sha, sizeof(sha));
+    assert(espnow_ota_sha256_equal(sha, sha2));
+    sha2[31] ^= 1U;
+    assert(!espnow_ota_sha256_equal(sha, sha2));
+
+    uint8_t parsed_sha[32];
+    const char *hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert(espnow_ota_parse_sha256_hex(hex64, parsed_sha));
+    assert(parsed_sha[0] == 0x01 && parsed_sha[7] == 0xef && parsed_sha[31] == 0xef);
+    assert(!espnow_ota_parse_sha256_hex("short", parsed_sha));
+    assert(!espnow_ota_parse_sha256_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", parsed_sha));
+
+    /* 5. Base64 decode */
+    uint8_t b64_out[16];
+    assert(espnow_ota_b64_decode("SGVsbG8=", b64_out, sizeof(b64_out)) == 5);
+    assert(memcmp(b64_out, "Hello", 5) == 0);
+    assert(espnow_ota_b64_decode("YWJj", b64_out, sizeof(b64_out)) == 3);
+    assert(memcmp(b64_out, "abc", 3) == 0);
+    assert(espnow_ota_b64_decode("bad!", b64_out, sizeof(b64_out)) == -1);
+    assert(espnow_ota_b64_decode("SGVsbG8=", b64_out, 4) == -1);
+
+    /* 6. Console parser: ota push / chunk / commit */
+    rt_cfg_cmd_t oc = rt_cfg_parse_line("ota push 884224 9 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    assert(oc.type == RT_CFG_CMD_OTA_PUSH && oc.ota_size == 884224 && oc.ota_chip_id == 9 && oc.ota_sha256[0] == 0x01);
+    oc = rt_cfg_parse_line("ota chunk 42 SGVsbG8=");
+    assert(oc.type == RT_CFG_CMD_OTA_CHUNK && oc.ota_seq == 42 && strcmp(oc.ota_b64, "SGVsbG8=") == 0);
+    oc = rt_cfg_parse_line("ota commit");
+    assert(oc.type == RT_CFG_CMD_OTA_COMMIT);
+    assert(rt_cfg_parse_line("ota push 0 9 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("ota chunk abc SGVsbG8=").type == RT_CFG_CMD_INVALID);
+
+    /* 7. OTA RX ring buffer: FIFO ordering, wrap-around, full-queue rejection without overwrite */
+    espnow_ota_rx_ring_t ring;
+    espnow_ota_rx_ring_init(&ring);
+    uint8_t mac[6] = { 0x10, 0xbd, 0xa3, 0xa0, 0xc4, 0x48 };
+    espnow_ota_rx_item_t out;
+    assert(!espnow_ota_rx_ring_pop(&ring, &out));
+    for (uint8_t i = 0; i < ESPNOW_OTA_RX_RING_DEPTH; i++) {
+        uint8_t pkt[4] = { i, 0xAA, 0xBB, 0xCC };
+        assert(espnow_ota_rx_ring_push(&ring, mac, pkt, sizeof(pkt)));
+    }
+    /* Pushing into full ring must fail and increment dropped without overwriting slot 0 */
+    uint8_t extra[4] = { 0xFF, 0x11, 0x22, 0x33 };
+    assert(!espnow_ota_rx_ring_push(&ring, mac, extra, sizeof(extra)));
+    assert(ring.dropped == 1U && ring.count == ESPNOW_OTA_RX_RING_DEPTH);
+    /* Pop 2, push 2 to exercise wrap-around */
+    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.len == 4 && out.data[0] == 0);
+    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.len == 4 && out.data[0] == 1);
+    uint8_t p4[4] = { 4, 1, 2, 3 };
+    uint8_t p5[4] = { 5, 1, 2, 3 };
+    assert(espnow_ota_rx_ring_push(&ring, mac, p4, sizeof(p4)));
+    assert(espnow_ota_rx_ring_push(&ring, mac, p5, sizeof(p5)));
+    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.data[0] == 2);
+    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.data[0] == 3);
+    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.data[0] == 4);
+    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.data[0] == 5);
+    assert(!espnow_ota_rx_ring_pop(&ring, &out) && ring.count == 0U);
 }
 
 int main(void) {
@@ -2245,6 +2519,9 @@ int main(void) {
     test_vid_pacing_table();
     test_rate_ctrl();
     test_tx_tpc();
+    test_link_obs();
+    test_rt_cfg();
+    test_ota_proto();
     test_tx_probe_acct();
     test_vid_adapt();
     test_latency_stats();
