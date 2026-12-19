@@ -15,6 +15,7 @@
 
 #define STILL_FLAG_PARITY        (1U << 0)
 #define STILL_FLAG_PARITY_P1     (1U << 1)
+#define STILL_FLAG_RS4           (1U << 2) /* Cauchy RS(K,M) parity (pidx = chunk_idx & 0x3, M <= 4) */
 
 #define STILL_CHUNK_PAYLOAD_MAX  (STILL_ESPNOW_MAX_DATA_LEN_V2 - 24U) /* 1446 bytes */
 /* 192 KB single-buffer fits safely in ESP32-C6 internal SRAM (~280 KB free)
@@ -28,6 +29,7 @@ typedef enum {
     STILL_MSG_PHOTO_DONE = 3, /* TX -> RX (op ch): end-of-photo marker + TX stats */
     STILL_MSG_PHOTO_ACK  = 4, /* RX -> TX (op ch): photo delivery status + RSSI/NF/TPC */
     STILL_MSG_STOP       = 5, /* RX -> TX (op ch): 5-minute test complete stop signal */
+    STILL_MSG_CH_SWITCH  = 6, /* TX -> RX (op ch): synchronized runtime channel retreat */
 } still_msg_type_t;
 
 typedef enum {
@@ -46,14 +48,14 @@ typedef enum {
 typedef struct __attribute__((packed)) {
     uint32_t magic;         /* STILL_CTRL_MAGIC */
     uint8_t  msg_type;      /* still_msg_type_t */
-    uint8_t  primary_ch;    /* Requested fixed ch (READY) or agreed ch (START) */
+    uint8_t  primary_ch;    /* Requested fixed ch (READY) or agreed/target ch (START/CH_SWITCH) */
     uint8_t  second_ch;     /* wifi_second_chan_t */
     uint8_t  agreed_bw;     /* WIFI_BW_HT20 / WIFI_BW_HT40 */
-    uint8_t  agreed_rung;   /* 0..8 */
+    uint8_t  agreed_rung;   /* 0..12 */
     int8_t   tx_pwr_qdbm;   /* 0.25 dBm units */
     int8_t   measured_rssi; /* dBm */
     int8_t   noise_floor;   /* dBm */
-    uint16_t ch_scores[4];  /* [Ch1+, Ch6+, Ch6-, Ch11-] */
+    uint16_t ch_scores[6];  /* [Ch1+, Ch6+, Ch6-, Ch11-, Ch12-, Ch13-] */
     uint32_t session_id;    /* Session nonce */
     uint16_t interval_sec;  /* Capture interval (default 30s) */
     uint16_t duration_sec;  /* Session duration (default 300s) */
@@ -62,9 +64,9 @@ typedef struct __attribute__((packed)) {
     uint16_t photo_id;      /* Photo sequence index (0, 1, ...) */
     uint32_t frame_len;     /* Photo size in bytes */
     uint32_t elapsed_ms;    /* Transfer time or total session ms */
-    uint16_t fec_recovered; /* Chunks recovered by RS(K,2) FEC */
-    uint16_t metric_ok;     /* tx_ok (PHOTO_DONE) or total_ok (STOP) */
-    uint16_t metric_fail;   /* tx_fail (PHOTO_DONE) or total_fail (STOP) */
+    uint16_t fec_recovered; /* Chunks recovered by RS(K,M) FEC */
+    uint16_t metric_ok;     /* tx_ok (PHOTO_DONE), rx_chunks_ok (PHOTO_ACK), or total_ok (STOP) */
+    uint16_t metric_fail;   /* tx_fail (PHOTO_DONE), rx_chunks_lost (PHOTO_ACK), or total_fail (STOP) */
 } still_ctrl_pkt_t;
 
 typedef struct __attribute__((packed)) {
@@ -75,7 +77,7 @@ typedef struct __attribute__((packed)) {
     uint16_t chunk_idx;     /* Data: 0..total_chunks-1; Parity: (block_id<<2)|pidx */
     uint16_t total_chunks;  /* Total data chunks in this photo */
     uint8_t  fec_k;         /* Data chunks per FEC block (4..12; 0=off) */
-    uint8_t  fec_m;         /* Parity chunks per FEC block (0..2) */
+    uint8_t  fec_m;         /* Parity chunks per FEC block (0..4) */
     uint8_t  flags;         /* STILL_FLAG_* */
     uint8_t  reserved;      /* 0 */
 } still_chunk_hdr_t;

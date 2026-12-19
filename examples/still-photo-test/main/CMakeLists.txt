@@ -1,13 +1,2 @@
-idf_component_register(
-    SRCS
-        "main.c"
-        "still_session.c"
-        "../../../espnow-live-video/main/fec_rs2.c"
-        "../../../espnow-live-video/main/vid_pacing.c"
-        "../../../esp32-p2p-bench/main/chan_select.c"
-        "../../../esp32-p2p-bench/main/rate_ctrl.c"
-    INCLUDE_DIRS
-        "."
-        "../../../espnow-live-video/main"
-        "../../../esp32-p2p-bench/main"
-)
+idf_component_register(SRCS "main.c" "still_session.c"
+                       INCLUDE_DIRS ".")

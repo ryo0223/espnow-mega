@@ -4,11 +4,32 @@
 
 #include <string.h>
 
-static void try_decode_cur_block(still_reasm_t *r) {
-    if (!r->active || r->cur_blk < 0 || r->fec_k == 0 || r->fec_m == 0 || r->cur_p_mask == 0) {
+static bool block_is_complete(const still_reasm_t *r, int32_t block_id) {
+    if (block_id < 0 || r->fec_k == 0) {
+        return true;
+    }
+    uint16_t blk_start = (uint16_t)((uint32_t)block_id * r->fec_k);
+    if (blk_start >= r->total_chunks) {
+        return true;
+    }
+    uint16_t blk_len = r->total_chunks - blk_start;
+    if (blk_len > r->fec_k) {
+        blk_len = r->fec_k;
+    }
+    for (uint16_t bi = 0; bi < blk_len; bi++) {
+        if (!r->present[blk_start + bi]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void try_decode_slot(still_reasm_t *r, still_fec_slot_t *slot) {
+    if (!r->active || !slot || slot->block_id < 0 || r->fec_k == 0 ||
+        r->fec_m == 0 || slot->p_mask == 0) {
         return;
     }
-    uint16_t blk_start = (uint16_t)((uint32_t)r->cur_blk * r->fec_k);
+    uint16_t blk_start = (uint16_t)((uint32_t)slot->block_id * r->fec_k);
     if (blk_start >= r->total_chunks) {
         return;
     }
@@ -16,12 +37,12 @@ static void try_decode_cur_block(still_reasm_t *r) {
     if (blk_len > r->fec_k) {
         blk_len = r->fec_k;
     }
-    if (blk_len == 0 || blk_len > FEC_RS2_MAX_K) {
+    if (blk_len == 0 || blk_len > FEC_RS_MAX_K) {
         return;
     }
 
-    uint8_t *ptrs[FEC_RS2_MAX_K];
-    bool pres[FEC_RS2_MAX_K];
+    uint8_t *ptrs[FEC_RS_MAX_K];
+    bool pres[FEC_RS_MAX_K];
     uint16_t missing = 0;
     uint8_t tail_scratch[STILL_CHUNK_PAYLOAD_MAX];
     int tail_idx = -1;
@@ -50,12 +71,27 @@ static void try_decode_cur_block(still_reasm_t *r) {
         }
     }
 
-    if (missing == 0 || missing > 2) {
+    if (missing == 0) {
         return;
     }
-    const uint8_t *p0_ptr = (r->cur_p_mask & 1U) ? r->p0 : NULL;
-    const uint8_t *p1_ptr = (r->cur_p_mask & 2U) ? r->p1 : NULL;
-    int rec = fec_rs2_decode(ptrs, pres, blk_len, STILL_CHUNK_PAYLOAD_MAX, p0_ptr, p1_ptr);
+
+    uint8_t avail_p = 0;
+    const uint8_t *p_ptrs[FEC_RS_MAX_M] = { NULL, NULL, NULL, NULL };
+    uint8_t max_m = slot->is_rs4 ? FEC_RS_MAX_M : FEC_RS2_MAX_M;
+    for (uint8_t pi = 0; pi < max_m; pi++) {
+        if (slot->p_mask & (1U << pi)) {
+            p_ptrs[pi] = slot->parity[pi];
+            avail_p++;
+        }
+    }
+    if (missing > avail_p) {
+        return;
+    }
+
+    int rec = slot->is_rs4
+        ? fec_rs_decode(ptrs, pres, blk_len, max_m, STILL_CHUNK_PAYLOAD_MAX, p_ptrs)
+        : fec_rs2_decode(ptrs, pres, blk_len, STILL_CHUNK_PAYLOAD_MAX, p_ptrs[0], p_ptrs[1]);
+
     if (rec > 0) {
         for (uint16_t bi = 0; bi < blk_len; bi++) {
             uint16_t ci = blk_start + bi;
@@ -78,11 +114,53 @@ static void try_decode_cur_block(still_reasm_t *r) {
     }
 }
 
+static still_fec_slot_t *find_slot(still_reasm_t *r, int32_t block_id) {
+    for (int i = 0; i < STILL_FEC_WINDOW_BLKS; i++) {
+        if (r->fec_slots[i].block_id == block_id) {
+            return &r->fec_slots[i];
+        }
+    }
+    return NULL;
+}
+
+static still_fec_slot_t *find_or_alloc_slot(still_reasm_t *r, int32_t block_id) {
+    still_fec_slot_t *existing = find_slot(r, block_id);
+    if (existing) {
+        return existing;
+    }
+    /* Prefer an unused slot or one whose block is already fully complete */
+    for (int i = 0; i < STILL_FEC_WINDOW_BLKS; i++) {
+        if (r->fec_slots[i].block_id < 0 || block_is_complete(r, r->fec_slots[i].block_id)) {
+            r->fec_slots[i].block_id = block_id;
+            r->fec_slots[i].p_mask = 0;
+            r->fec_slots[i].is_rs4 = false;
+            return &r->fec_slots[i];
+        }
+    }
+    /* Otherwise evict the oldest (lowest block_id) slot if incoming block_id is newer */
+    int oldest = 0;
+    for (int i = 1; i < STILL_FEC_WINDOW_BLKS; i++) {
+        if (r->fec_slots[i].block_id < r->fec_slots[oldest].block_id) {
+            oldest = i;
+        }
+    }
+    if (block_id < r->fec_slots[oldest].block_id) {
+        return NULL;
+    }
+    try_decode_slot(r, &r->fec_slots[oldest]);
+    r->fec_slots[oldest].block_id = block_id;
+    r->fec_slots[oldest].p_mask = 0;
+    r->fec_slots[oldest].is_rs4 = false;
+    return &r->fec_slots[oldest];
+}
+
 void still_reasm_init(still_reasm_t *r, uint8_t *photo_buf, size_t cap) {
     memset(r, 0, sizeof(*r));
     r->photo_buf = photo_buf;
     r->photo_buf_cap = cap;
-    r->cur_blk = -1;
+    for (int i = 0; i < STILL_FEC_WINDOW_BLKS; i++) {
+        r->fec_slots[i].block_id = -1;
+    }
 }
 
 void still_reasm_reset(still_reasm_t *r) {
@@ -101,7 +179,7 @@ bool still_reasm_begin(still_reasm_t *r, uint32_t photo_id, uint32_t frame_len,
     if (total_chunks == 0 || total_chunks > STILL_MAX_CHUNKS || total_chunks != expected_chunks) {
         return false;
     }
-    if (fec_k > FEC_RS2_MAX_K || fec_m > FEC_RS2_MAX_M) {
+    if (fec_k > FEC_RS_MAX_K || fec_m > FEC_RS_MAX_M) {
         return false;
     }
 
@@ -113,8 +191,11 @@ bool still_reasm_begin(still_reasm_t *r, uint32_t photo_id, uint32_t frame_len,
     r->fec_recovered = 0;
     r->fec_k = fec_k;
     r->fec_m = fec_m;
-    r->cur_blk = -1;
-    r->cur_p_mask = 0;
+    for (int i = 0; i < STILL_FEC_WINDOW_BLKS; i++) {
+        r->fec_slots[i].block_id = -1;
+        r->fec_slots[i].p_mask = 0;
+        r->fec_slots[i].is_rs4 = false;
+    }
     r->start_us = now_us;
     r->active = true;
     r->completed = false;
@@ -145,38 +226,25 @@ bool still_reasm_on_chunk(still_reasm_t *r, const still_chunk_hdr_t *hdr,
             return false;
         }
         int32_t blk_id = (int32_t)(hdr->chunk_idx >> 2);
-        uint8_t pidx = (uint8_t)(hdr->chunk_idx & 0x3U);
-        if (pidx >= FEC_RS2_MAX_M) {
+        bool is_rs4 = (hdr->flags & STILL_FLAG_RS4) != 0;
+        uint8_t pidx = is_rs4
+            ? (uint8_t)(hdr->chunk_idx & 0x3U)
+            : ((hdr->flags & STILL_FLAG_PARITY_P1) ? 1U : 0U);
+        uint8_t max_p = is_rs4 ? FEC_RS_MAX_M : FEC_RS2_MAX_M;
+        if (pidx >= max_p) {
             return false;
         }
-        if (r->cur_blk != blk_id) {
-            try_decode_cur_block(r);
-            r->cur_blk = blk_id;
-            r->cur_p_mask = 0;
+        still_fec_slot_t *slot = find_or_alloc_slot(r, blk_id);
+        if (slot) {
+            memcpy(slot->parity[pidx], payload, STILL_CHUNK_PAYLOAD_MAX);
+            slot->p_mask |= (uint8_t)(1U << pidx);
+            slot->is_rs4 = is_rs4;
+            try_decode_slot(r, slot);
         }
-        if (pidx == 0) {
-            memcpy(r->p0, payload, STILL_CHUNK_PAYLOAD_MAX);
-            r->cur_p_mask |= 1U;
-        } else {
-            memcpy(r->p1, payload, STILL_CHUNK_PAYLOAD_MAX);
-            r->cur_p_mask |= 2U;
-        }
-        try_decode_cur_block(r);
     } else {
         uint16_t ci = hdr->chunk_idx;
         if (ci >= r->total_chunks) {
             return false;
-        }
-        if (r->fec_k > 0) {
-            int32_t blk_id = (int32_t)(ci / r->fec_k);
-            if (r->cur_blk >= 0 && r->cur_blk != blk_id) {
-                try_decode_cur_block(r);
-                r->cur_blk = blk_id;
-                r->cur_p_mask = 0;
-            } else if (r->cur_blk < 0) {
-                r->cur_blk = blk_id;
-                r->cur_p_mask = 0;
-            }
         }
         if (!r->present[ci]) {
             size_t off = (size_t)ci * STILL_CHUNK_PAYLOAD_MAX;
@@ -185,6 +253,13 @@ bool still_reasm_on_chunk(still_reasm_t *r, const still_chunk_hdr_t *hdr,
             memcpy(r->photo_buf + off, payload, copy_len);
             r->present[ci] = 1;
             r->received_chunks++;
+            if (r->fec_k > 0 && r->fec_m > 0) {
+                int32_t blk_id = (int32_t)(ci / r->fec_k);
+                still_fec_slot_t *slot = find_slot(r, blk_id);
+                if (slot) {
+                    try_decode_slot(r, slot);
+                }
+            }
         }
     }
 
@@ -199,7 +274,9 @@ bool still_reasm_finalize(still_reasm_t *r) {
         return false;
     }
     if (!r->completed) {
-        try_decode_cur_block(r);
+        for (int i = 0; i < STILL_FEC_WINDOW_BLKS; i++) {
+            try_decode_slot(r, &r->fec_slots[i]);
+        }
         if (r->received_chunks >= r->total_chunks) {
             r->completed = true;
         }

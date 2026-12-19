@@ -41,6 +41,7 @@
 #include "vid_pacing.h"
 #include "chan_select.h"
 #include "rate_ctrl.h"
+#include "tx_tpc.h"
 
 #ifdef CONFIG_STILL_ROLE_TX
 #include "esp_camera.h"
@@ -62,15 +63,19 @@ typedef struct {
 } phy_rung_t;
 
 static const phy_rung_t s_phy_ladder[RATE_CTRL_LADDER_LEN] = {
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS0_LGI }, /* 0: HT20 MCS0 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS1_LGI }, /* 1: HT20 MCS1 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS2_LGI }, /* 2: HT20 MCS2 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS3_LGI }, /* 3: HT20 MCS3 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS4_LGI }, /* 4: HT20 MCS4 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS5_LGI }, /* 5: HT20 MCS5 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS7_SGI }, /* 6: HT20 MCS7S */
-    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS5_LGI }, /* 7: HT40 MCS5 */
-    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS7_SGI }, /* 8: HT40 MCS7S */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS0_LGI }, /*  0: HT20 MCS0L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS1_LGI }, /*  1: HT20 MCS1L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS2_LGI }, /*  2: HT20 MCS2L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS3_LGI }, /*  3: HT20 MCS3L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS4_LGI }, /*  4: HT20 MCS4L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS5_LGI }, /*  5: HT20 MCS5L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS6_LGI }, /*  6: HT20 MCS6L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS7_LGI }, /*  7: HT20 MCS7L */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS4_LGI }, /*  8: HT40 MCS4L */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS5_LGI }, /*  9: HT40 MCS5L */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS6_LGI }, /* 10: HT40 MCS6L */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS7_LGI }, /* 11: HT40 MCS7L */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS7_SGI }, /* 12: HT40 MCS7S */
 };
 
 static bool parse_mac_str(const char *str, uint8_t out[6]) {
@@ -119,17 +124,6 @@ static void add_or_update_peer(const uint8_t mac[6], uint8_t ch, wifi_phy_mode_t
  * DUAL-END AIRTIME + BSS LOAD CHANNEL SCAN (skipped when CONFIG_FIXED_CHANNEL > 0)
  * ============================================================================ */
 #if CONFIG_FIXED_CHANNEL == 0
-typedef struct {
-    uint8_t            ch;
-    wifi_second_chan_t sec;
-} ch_cand_t;
-
-static const ch_cand_t s_ch_cands[4] = {
-    {  1, WIFI_SECOND_CHAN_ABOVE },
-    {  6, WIFI_SECOND_CHAN_ABOVE },
-    {  6, WIFI_SECOND_CHAN_BELOW },
-    { 11, WIFI_SECOND_CHAN_BELOW },
-};
 
 static portMUX_TYPE       s_airtime_mux    = portMUX_INITIALIZER_UNLOCKED;
 static chan_airtime_acc_t s_airtime_acc;
@@ -164,8 +158,8 @@ static void airtime_promisc_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     portEXIT_CRITICAL(&s_airtime_mux);
 }
 
-static void scan_channel_scores(uint16_t out_scores[4]) {
-    memset(out_scores, 0, sizeof(uint16_t) * 4);
+static void scan_channel_scores(uint16_t out_scores[CHAN_SELECT_NUM_CANDS]) {
+    memset(out_scores, 0, sizeof(uint16_t) * CHAN_SELECT_NUM_CANDS);
     wifi_promiscuous_filter_t filt = {
         .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT |
                        WIFI_PROMIS_FILTER_MASK_CTRL |
@@ -177,26 +171,33 @@ static void scan_channel_scores(uint16_t out_scores[4]) {
         esp_wifi_set_promiscuous_rx_cb(NULL);
         return;
     }
+    chan_airtime_summary_t pass_sums[CHAN_SELECT_NUM_CANDS][CHAN_AIRTIME_SCAN_PASSES];
+    memset(pass_sums, 0, sizeof(pass_sums));
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
-    for (size_t c = 0; c < 4; c++) {
-        esp_wifi_set_channel(s_ch_cands[c].ch, s_ch_cands[c].sec);
-        int64_t t0 = esp_timer_get_time();
-        portENTER_CRITICAL(&s_airtime_mux);
-        chan_airtime_init(&s_airtime_acc, t0);
-        s_airtime_active = true;
-        portEXIT_CRITICAL(&s_airtime_mux);
+    for (size_t pass = 0; pass < CHAN_AIRTIME_SCAN_PASSES; pass++) {
+        for (size_t c = 0; c < CHAN_SELECT_NUM_CANDS; c++) {
+            esp_wifi_set_channel(g_chan_cands[c].ch, (wifi_second_chan_t)g_chan_cands[c].sec);
+            int64_t t0 = esp_timer_get_time();
+            portENTER_CRITICAL(&s_airtime_mux);
+            chan_airtime_init(&s_airtime_acc, t0);
+            s_airtime_active = true;
+            portEXIT_CRITICAL(&s_airtime_mux);
 
-        vTaskDelay(pdMS_TO_TICKS(CHAN_AIRTIME_DWELL_MS));
+            vTaskDelay(pdMS_TO_TICKS(CHAN_AIRTIME_DWELL_MS));
 
-        chan_airtime_acc_t snap;
-        int64_t t1 = esp_timer_get_time();
-        portENTER_CRITICAL(&s_airtime_mux);
-        s_airtime_active = false;
-        snap = s_airtime_acc;
-        portEXIT_CRITICAL(&s_airtime_mux);
+            chan_airtime_acc_t snap;
+            int64_t t1 = esp_timer_get_time();
+            portENTER_CRITICAL(&s_airtime_mux);
+            s_airtime_active = false;
+            snap = s_airtime_acc;
+            portEXIT_CRITICAL(&s_airtime_mux);
 
-        uint64_t dwell_us = (t1 > t0) ? (uint64_t)(t1 - t0) : ((uint64_t)CHAN_AIRTIME_DWELL_MS * 1000ULL);
-        chan_airtime_summary_t sum = chan_airtime_finalize(&snap, dwell_us);
+            uint64_t dwell_us = (t1 > t0) ? (uint64_t)(t1 - t0) : ((uint64_t)CHAN_AIRTIME_DWELL_MS * 1000ULL);
+            pass_sums[c][pass] = chan_airtime_finalize(&snap, dwell_us);
+        }
+    }
+    for (size_t c = 0; c < CHAN_SELECT_NUM_CANDS; c++) {
+        chan_airtime_summary_t sum = chan_airtime_combine_passes(pass_sums[c], CHAN_AIRTIME_SCAN_PASSES);
         out_scores[c] = sum.score;
     }
     esp_wifi_set_promiscuous(false);
@@ -210,6 +211,9 @@ static void scan_channel_scores(uint16_t out_scores[4]) {
 #ifdef CONFIG_STILL_ROLE_TX
 
 static uint8_t        s_rx_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+#ifdef CONFIG_STILL_TX_BROADCAST
+static const uint8_t  STILL_BCAST_MAC[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+#endif
 static TaskHandle_t   s_tx_task   = NULL;
 static atomic_int     s_inflight  = 0;
 static atomic_bool    s_waiting   = false;
@@ -338,8 +342,8 @@ static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
     } else {
         atomic_fetch_add_explicit(&s_cb_fail, 1, memory_order_relaxed);
         int off = atomic_load_explicit(&s_olla_cdb, memory_order_relaxed);
-        int next = off - 99;
-        if (next < -1000) next = -1000;
+        int next = off - 19;
+        if (next < -600) next = -600;
         atomic_store_explicit(&s_olla_cdb, next, memory_order_relaxed);
     }
     int cur = atomic_fetch_sub_explicit(&s_inflight, 1, memory_order_acq_rel) - 1;
@@ -372,11 +376,18 @@ static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
         atomic_store_explicit(&s_waiting, false, memory_order_release);
     }
 
-    if (esp_timer_get_time() > deadline_us || s_got_stop) return false;
+    while (1) {
+        if (esp_timer_get_time() > deadline_us || s_got_stop) return false;
 
-    atomic_fetch_add_explicit(&s_inflight, 1, memory_order_acq_rel);
-    esp_err_t err = esp_now_send(s_rx_mac, pkt, pkt_len);
-    if (err != ESP_OK) {
+        atomic_fetch_add_explicit(&s_inflight, 1, memory_order_acq_rel);
+#ifdef CONFIG_STILL_TX_BROADCAST
+        esp_err_t err = esp_now_send(STILL_BCAST_MAC, pkt, pkt_len);
+#else
+        esp_err_t err = esp_now_send(s_rx_mac, pkt, pkt_len);
+#endif
+        if (err == ESP_OK) {
+            break;
+        }
         atomic_fetch_sub_explicit(&s_inflight, 1, memory_order_acq_rel);
         vTaskDelay(1);
     }
@@ -401,17 +412,42 @@ static void still_tx_task(void *arg) {
 
     ESP_ERROR_CHECK(init_xiao_s3_camera((uint8_t)CONFIG_STILL_JPEG_QUALITY));
 
+    uint8_t max_fec_m = (uint8_t)CONFIG_STILL_FEC_M;
+    uint8_t max_fec_d = (uint8_t)CONFIG_STILL_FEC_INTERLEAVE;
+#ifdef CONFIG_STILL_FEC_ADAPTIVE
+    const bool adaptive_fec = true;
+#else
+    const bool adaptive_fec = false;
+#endif
+    if (max_fec_m > FEC_RS_MAX_M) max_fec_m = FEC_RS_MAX_M;
+    if (max_fec_d < 1) max_fec_d = 1;
+    if (max_fec_d > 2) max_fec_d = 2;
+
     uint8_t *pkt = malloc(STILL_ESPNOW_MAX_DATA_LEN_V2);
     uint8_t *pad_tail = malloc(STILL_CHUNK_PAYLOAD_MAX);
-    uint8_t *fec_p0 = (CONFIG_STILL_FEC_M >= 1) ? malloc(STILL_CHUNK_PAYLOAD_MAX) : NULL;
-    uint8_t *fec_p1 = (CONFIG_STILL_FEC_M >= 2) ? malloc(STILL_CHUNK_PAYLOAD_MAX) : NULL;
+    uint8_t *fec_p_pool = NULL;
     if (!pkt || !pad_tail) {
         ESP_LOGE(TAG, "TX buffer OOM");
+        free(pkt);
+        free(pad_tail);
         vTaskDelete(NULL);
         return;
     }
+    if (max_fec_m > 0) {
+        fec_p_pool = malloc((size_t)max_fec_d * max_fec_m * STILL_CHUNK_PAYLOAD_MAX);
+        if (!fec_p_pool && max_fec_d > 1) {
+            ESP_LOGW(TAG, "TX FEC interleave D=%u OOM -> degrading to D=1", (unsigned)max_fec_d);
+            max_fec_d = 1;
+            fec_p_pool = malloc((size_t)max_fec_m * STILL_CHUNK_PAYLOAD_MAX);
+        }
+        if (!fec_p_pool) {
+            ESP_LOGW(TAG, "TX FEC pool OOM -> degrading to FEC-off (M=0)");
+            max_fec_m = 0;
+            max_fec_d = 1;
+        }
+    }
 
-    uint16_t tx_scores[4] = {0};
+    uint16_t tx_scores[CHAN_SELECT_NUM_CANDS] = {0};
 #if CONFIG_FIXED_CHANNEL == 0
     scan_channel_scores(tx_scores);
 #endif
@@ -452,7 +488,9 @@ static void still_tx_task(void *arg) {
     bool allow_ht40 = (start.agreed_bw == WIFI_BW_HT40);
     rate_ctrl_state_t rc;
     rate_ctrl_init(&rc, start.agreed_rung, allow_ht40);
-    int8_t tx_pwr = start.tx_pwr_qdbm;
+    tx_tpc_state_t tx_tpc;
+    tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, TX_TPC_DEFAULT_ENABLED);
+    int8_t tx_pwr = tx_tpc_sync_target(&tx_tpc, start.tx_pwr_qdbm, start.measured_rssi, NULL);
     int base_snr = (int)start.measured_rssi - (int)(start.noise_floor ? start.noise_floor : -95);
     atomic_store(&s_olla_cdb, 0);
 
@@ -463,20 +501,39 @@ static void still_tx_task(void *arg) {
              (unsigned)interval_sec, (unsigned)duration_sec);
 
     vTaskDelay(pdMS_TO_TICKS(45));
+    uint8_t cur_ch = start.primary_ch;
     wifi_bandwidth_t cur_bw = g_rate_ladder_meta[rc.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
     wifi_second_chan_t cur_sec = (cur_bw == WIFI_BW_HT40) ? (wifi_second_chan_t)start.second_ch : WIFI_SECOND_CHAN_NONE;
     esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
-    esp_wifi_set_channel(start.primary_ch, cur_sec);
-    esp_wifi_set_max_tx_power(tx_pwr);
-    add_or_update_peer(s_rx_mac, start.primary_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+    esp_wifi_set_channel(cur_ch, cur_sec);
+    tx_tpc_apply_target(&tx_tpc, start.tx_pwr_qdbm, start.measured_rssi, TAG, "TX");
+    tx_pwr = tx_tpc_current(&tx_tpc);
+    add_or_update_peer(s_rx_mac, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+#ifdef CONFIG_STILL_TX_BROADCAST
+    add_or_update_peer(STILL_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+    ESP_LOGI(TAG, "TX photo mode: BROADCAST + FEC (no 802.11 ACK/retry overhead)");
+#endif
+
+    chan_retreat_state_t ch_retreat;
+#if (CONFIG_FIXED_CHANNEL == 0) && defined(CONFIG_STILL_CHAN_RETREAT)
+    const bool retreat_en = true;
+#else
+    const bool retreat_en = false;
+#endif
+    chan_retreat_init(&ch_retreat, tx_scores, start.ch_scores, cur_ch, (chan_sec_t)cur_sec,
+                      allow_ht40, retreat_en, 2U, 2U);
 
     /* 3. Capture & send 2048x1536 JPEG every interval_sec until STILL_MSG_STOP */
     int64_t session_start_us = esp_timer_get_time();
     uint32_t photo_id = 0;
     uint32_t ok_photos = 0;
     uint32_t fail_photos = 0;
-    uint8_t fec_k = (uint8_t)CONFIG_STILL_FEC_K;
-    uint8_t fec_m = (uint8_t)CONFIG_STILL_FEC_M;
+    fec_adapt_state_t fec_st;
+    fec_adapt_init(&fec_st, (uint8_t)CONFIG_STILL_FEC_K, max_fec_m, max_fec_d, adaptive_fec);
+    if (adaptive_fec && max_fec_m >= 3) {
+        /* 30s photo interval has ample airtime: start at Level 2 RS(8,3) D=2 (6-pkt burst tolerance) */
+        fec_adapt_set_level(&fec_st, 2);
+    }
     int pre_probe_olla = 0;
 
     while (!s_got_stop) {
@@ -516,7 +573,11 @@ static void still_tx_task(void *arg) {
         }
 
         int high_wm = 16, low_wm = 6;
+#ifdef CONFIG_STILL_TX_BROADCAST
+        vid_pacing_bcast_watermarks(rc.rung, VID_PACING_BCAST_DEFAULT_HIGH_WM, &high_wm, &low_wm);
+#else
         rate_ctrl_watermarks(rc.rung, &high_wm, &low_wm);
+#endif
         s_low_wm = low_wm;
         atomic_store(&s_inflight, 0);
         atomic_store(&s_waiting, false);
@@ -527,79 +588,122 @@ static void still_tx_task(void *arg) {
         uint16_t total_chunks = (uint16_t)((fb->len + STILL_CHUNK_PAYLOAD_MAX - 1U) / STILL_CHUNK_PAYLOAD_MAX);
         uint32_t tx_ts_ms = (uint32_t)(tx_start_us / 1000LL);
         int64_t deadline_us = tx_start_us + ((int64_t)CONFIG_STILL_PHOTO_DEADLINE_MS * 1000LL);
+#ifdef CONFIG_STILL_TX_BROADCAST
+        uint32_t pace_us = vid_pacing_compute_bcast_us(
+            rc.rung, 0.0f, VID_PACING_BCAST_DEFAULT_US, g_rate_ladder_meta[rc.rung].pkt_us);
+#else
 #ifdef CONFIG_STILL_TX_PACING_ADAPTIVE
         const bool adaptive_pace = true;
 #else
         const bool adaptive_pace = false;
 #endif
         uint32_t pace_us = vid_pacing_compute_us(rc.rung, 0.0f, adaptive_pace, g_rate_ladder_meta[rc.rung].pkt_us);
+#endif
         int64_t next_pace_us = tx_start_us;
         bool aborted = false;
 
+        uint8_t fec_k = fec_st.fec_k;
+        uint8_t fec_m = fec_st.fec_m;
+        uint8_t grp_d = (fec_m > 0 && fec_st.interleave >= 2 && max_fec_d >= 2) ? 2 : 1;
+
         uint16_t block_id = 0;
-        for (uint16_t blk_start = 0; blk_start < total_chunks && !aborted; blk_start += fec_k, block_id++) {
-            uint16_t blk_len = total_chunks - blk_start;
-            if (blk_len > fec_k) blk_len = fec_k;
-            const uint8_t *blk_ptrs[FEC_RS2_MAX_K];
+        uint16_t blk_cursor = 0;
+        while (blk_cursor < total_chunks && !aborted) {
+            uint8_t n_blks = 0;
+            uint16_t blk_start[2] = { 0, 0 };
+            uint16_t blk_len[2] = { 0, 0 };
+            const uint8_t *blk_ptrs[2][FEC_RS_MAX_K];
+            uint16_t max_bi = 0;
 
-            for (uint16_t bi = 0; bi < blk_len && !aborted; bi++) {
-                uint16_t ci = blk_start + bi;
-                size_t off = (size_t)ci * STILL_CHUNK_PAYLOAD_MAX;
-                size_t clen = fb->len - off;
-                if (clen > STILL_CHUNK_PAYLOAD_MAX) clen = STILL_CHUNK_PAYLOAD_MAX;
-
-                if (clen < STILL_CHUNK_PAYLOAD_MAX) {
-                    memcpy(pad_tail, fb->buf + off, clen);
-                    memset(pad_tail + clen, 0, STILL_CHUNK_PAYLOAD_MAX - clen);
-                    blk_ptrs[bi] = pad_tail;
-                } else {
-                    blk_ptrs[bi] = fb->buf + off;
+            for (uint8_t g = 0; g < grp_d && blk_cursor < total_chunks; g++) {
+                uint16_t len_g = total_chunks - blk_cursor;
+                if (len_g > fec_k) len_g = fec_k;
+                blk_start[g] = blk_cursor;
+                blk_len[g] = len_g;
+                if (len_g > max_bi) max_bi = len_g;
+                for (uint16_t bi = 0; bi < len_g; bi++) {
+                    uint16_t ci = (uint16_t)(blk_start[g] + bi);
+                    size_t off = (size_t)ci * STILL_CHUNK_PAYLOAD_MAX;
+                    size_t clen = fb->len - off;
+                    if (clen > STILL_CHUNK_PAYLOAD_MAX) clen = STILL_CHUNK_PAYLOAD_MAX;
+                    if (clen < STILL_CHUNK_PAYLOAD_MAX) {
+                        memcpy(pad_tail, fb->buf + off, clen);
+                        memset(pad_tail + clen, 0, STILL_CHUNK_PAYLOAD_MAX - clen);
+                        blk_ptrs[g][bi] = pad_tail;
+                    } else {
+                        blk_ptrs[g][bi] = fb->buf + off;
+                    }
                 }
-
-                still_chunk_hdr_t *h = (still_chunk_hdr_t *)pkt;
-                h->magic        = STILL_CHUNK_MAGIC;
-                h->photo_id     = photo_id;
-                h->frame_len    = fb->len;
-                h->tx_ts_ms     = tx_ts_ms;
-                h->chunk_idx    = ci;
-                h->total_chunks = total_chunks;
-                h->fec_k        = (fec_m > 0) ? fec_k : 0;
-                h->fec_m        = fec_m;
-                h->flags        = 0;
-                h->reserved     = 0;
-                memcpy(pkt + sizeof(still_chunk_hdr_t), fb->buf + off, clen);
-
-                if (!send_paced_packet(pkt, sizeof(still_chunk_hdr_t) + clen,
-                                       high_wm, &next_pace_us, pace_us, deadline_us)) {
-                    aborted = true;
-                    break;
-                }
+                blk_cursor = (uint16_t)(blk_cursor + len_g);
+                n_blks++;
             }
 
-            if (!aborted && fec_m > 0 && blk_len > 0) {
-                fec_rs2_encode(blk_ptrs, blk_len, STILL_CHUNK_PAYLOAD_MAX,
-                               fec_p0, (fec_m >= 2) ? fec_p1 : NULL);
-                for (uint8_t pi = 0; pi < fec_m && !aborted; pi++) {
+            /* Data pass (round-robin interleaved across n_blks) */
+            for (uint16_t bi = 0; bi < max_bi && !aborted; bi++) {
+                for (uint8_t g = 0; g < n_blks && !aborted; g++) {
+                    if (bi >= blk_len[g]) continue;
+                    uint16_t ci = (uint16_t)(blk_start[g] + bi);
+                    size_t off = (size_t)ci * STILL_CHUNK_PAYLOAD_MAX;
+                    size_t clen = fb->len - off;
+                    if (clen > STILL_CHUNK_PAYLOAD_MAX) clen = STILL_CHUNK_PAYLOAD_MAX;
+
                     still_chunk_hdr_t *h = (still_chunk_hdr_t *)pkt;
                     h->magic        = STILL_CHUNK_MAGIC;
                     h->photo_id     = photo_id;
                     h->frame_len    = fb->len;
                     h->tx_ts_ms     = tx_ts_ms;
-                    h->chunk_idx    = (uint16_t)((block_id << 2) | (pi & 0x3U));
+                    h->chunk_idx    = ci;
                     h->total_chunks = total_chunks;
-                    h->fec_k        = fec_k;
+                    h->fec_k        = (fec_m > 0) ? fec_k : 0;
                     h->fec_m        = fec_m;
-                    h->flags        = STILL_FLAG_PARITY | ((pi == 1) ? STILL_FLAG_PARITY_P1 : 0);
+                    h->flags        = 0;
                     h->reserved     = 0;
-                    memcpy(pkt + sizeof(still_chunk_hdr_t), (pi == 0) ? fec_p0 : fec_p1, STILL_CHUNK_PAYLOAD_MAX);
+                    memcpy(pkt + sizeof(still_chunk_hdr_t), fb->buf + off, clen);
 
-                    if (!send_paced_packet(pkt, sizeof(still_chunk_hdr_t) + STILL_CHUNK_PAYLOAD_MAX,
+                    if (!send_paced_packet(pkt, sizeof(still_chunk_hdr_t) + clen,
                                            high_wm, &next_pace_us, pace_us, deadline_us)) {
                         aborted = true;
                         break;
                     }
                 }
             }
+
+            /* Parity pass (Cauchy RS(K,M), round-robin interleaved across n_blks) */
+            if (!aborted && fec_m > 0 && fec_p_pool) {
+                for (uint8_t g = 0; g < n_blks; g++) {
+                    uint8_t *p_out[FEC_RS_MAX_M] = { NULL, NULL, NULL, NULL };
+                    for (uint8_t pi = 0; pi < fec_m; pi++) {
+                        p_out[pi] = fec_p_pool + (((size_t)g * max_fec_m + pi) * STILL_CHUNK_PAYLOAD_MAX);
+                    }
+                    fec_rs_encode(blk_ptrs[g], blk_len[g], fec_m, STILL_CHUNK_PAYLOAD_MAX, p_out);
+                }
+                for (uint8_t pi = 0; pi < fec_m && !aborted; pi++) {
+                    for (uint8_t g = 0; g < n_blks && !aborted; g++) {
+                        uint16_t bid = (uint16_t)(block_id + g);
+                        const uint8_t *p_src = fec_p_pool + (((size_t)g * max_fec_m + pi) * STILL_CHUNK_PAYLOAD_MAX);
+                        still_chunk_hdr_t *h = (still_chunk_hdr_t *)pkt;
+                        h->magic        = STILL_CHUNK_MAGIC;
+                        h->photo_id     = photo_id;
+                        h->frame_len    = fb->len;
+                        h->tx_ts_ms     = tx_ts_ms;
+                        h->chunk_idx    = (uint16_t)((bid << 2) | (pi & 0x3U));
+                        h->total_chunks = total_chunks;
+                        h->fec_k        = fec_k;
+                        h->fec_m        = fec_m;
+                        h->flags        = (uint8_t)(STILL_FLAG_PARITY | STILL_FLAG_RS4 | ((pi == 1) ? STILL_FLAG_PARITY_P1 : 0));
+                        h->reserved     = 0;
+                        memcpy(pkt + sizeof(still_chunk_hdr_t), p_src, STILL_CHUNK_PAYLOAD_MAX);
+
+                        if (!send_paced_packet(pkt, sizeof(still_chunk_hdr_t) + STILL_CHUNK_PAYLOAD_MAX,
+                                               high_wm, &next_pace_us, pace_us, deadline_us)) {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            block_id = (uint16_t)(block_id + n_blks);
         }
 
         /* Drain remaining inflight TX callbacks */
@@ -638,9 +742,23 @@ static void still_tx_task(void *arg) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
 
+#ifdef CONFIG_STILL_TX_BROADCAST
+        float per_pct = 100.0f;
+        if (s_got_photo_ack) {
+            uint32_t rx_tot = (uint32_t)s_ack_pkt.metric_ok + (uint32_t)s_ack_pkt.metric_fail;
+            per_pct = (rx_tot > 0) ? (100.0f * (float)s_ack_pkt.metric_fail / (float)rx_tot) : 0.0f;
+        }
+#else
         uint32_t tot_pkts = tx_ok + tx_fail;
         float per_pct = (tot_pkts > 0) ? (100.0f * (float)tx_fail / (float)tot_pkts) : 100.0f;
+#endif
         float mbps = ((float)photo_len * 8.0f) / ((float)tx_elapsed_ms * 1000.0f);
+#ifdef CONFIG_STILL_TX_BROADCAST
+        if (per_pct > 0.0f) {
+            float keep = 1.0f - (per_pct / 100.0f);
+            mbps *= (keep > 0.0f) ? keep : 0.0f;
+        }
+#endif
 
         bool rx_ok = s_got_photo_ack && (s_ack_pkt.photo_id == (uint16_t)photo_id) &&
                      (s_ack_pkt.status == STILL_STATUS_OK);
@@ -652,32 +770,95 @@ static void still_tx_task(void *arg) {
 
         if (s_got_photo_ack) {
             base_snr = (int)s_ack_pkt.measured_rssi - (int)(s_ack_pkt.noise_floor ? s_ack_pkt.noise_floor : -95);
-            if (abs((int)s_ack_pkt.tx_pwr_qdbm - (int)tx_pwr) >= 4) {
-                tx_pwr = s_ack_pkt.tx_pwr_qdbm;
-                esp_wifi_set_max_tx_power(tx_pwr);
-            }
+            tx_tpc_apply_target(&tx_tpc, s_ack_pkt.tx_pwr_qdbm, s_ack_pkt.measured_rssi, TAG, "TX");
+            tx_pwr = tx_tpc_current(&tx_tpc);
         }
 
-        /* Adapt rate_ctrl rung between photos using PER, SNR, and goodput */
+        /* Adapt rate_ctrl rung between photos; skip goodput checks on tiny/non-saturated bursts */
         int prev_rung = rc.rung;
         int eff_snr = base_snr + (atomic_load(&s_olla_cdb) / 100);
-        rate_ctrl_action_t act = rate_ctrl_step(&rc, eff_snr, per_pct, mbps, 0, 0, 0);
+        float rc_gp_mbps = (photo_len >= 16384U && tx_elapsed_ms >= 5U) ? mbps : 0.0f;
+        rate_ctrl_action_t act = rate_ctrl_step(&rc, eff_snr, per_pct, rc_gp_mbps, 0, 0, 0);
         if (act != RATE_ACT_HOLD) {
             if (act == RATE_ACT_SLOW_UP || act == RATE_ACT_BW_UP) {
                 pre_probe_olla = atomic_load(&s_olla_cdb);
             } else if (rc.last_was_probe_revert) {
                 atomic_store(&s_olla_cdb, pre_probe_olla);
+            } else if (act == RATE_ACT_FAST_DOWN || act == RATE_ACT_BW_DOWN) {
+                if (atomic_load(&s_olla_cdb) < -200) {
+                    atomic_store(&s_olla_cdb, -200);
+                }
+            }
+            if (act == RATE_ACT_BW_DOWN || act == RATE_ACT_BW_UP) {
+                cur_bw = g_rate_ladder_meta[rc.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
+                cur_sec = (cur_bw == WIFI_BW_HT40)
+                    ? (wifi_second_chan_t)chan_select_ht40_secondary(cur_ch, true)
+                    : WIFI_SECOND_CHAN_NONE;
+                esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
+                esp_wifi_set_channel(cur_ch, cur_sec);
             }
             set_peer_rate_only(s_rx_mac, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+#ifdef CONFIG_STILL_TX_BROADCAST
+            set_peer_rate_only(STILL_BCAST_MAC, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+#endif
         }
 
-        ESP_LOGI(TAG, "PHOTO #%lu %s | size=%u B (%.1f KB) | tx=%lu ms (%.2f Mbps) | rate=%s->%s | PER=%.1f%% | fec=%u | rssi=%d dBm",
+        uint16_t ack_fec_rec = s_got_photo_ack ? s_ack_pkt.fec_recovered : 0U;
+        fec_adapt_update(&fec_st, per_pct, rx_ok ? 0U : 1U, ack_fec_rec, adaptive_fec);
+
+        /* Runtime channel retreat after consecutive bad or CCA-starved photos */
+        uint8_t next_ch = 0;
+        chan_sec_t next_sec = CHAN_SEC_NONE;
+        chan_retreat_metrics_t srm = {
+            .per_pct           = per_pct,
+            .unrecovered_drops = rx_ok ? 0U : 1U,
+            .goodput_mbps      = (float)mbps,
+            .tx_ok_pkts        = ok,
+            .ctrl_rtt_p50_us   = 0U,
+            .ctrl_rtt_ref_us   = 0U,
+            .ctrl_rtt_samples  = 0U,
+            .saturated         = (photo_len >= 16384U && tx_elapsed_ms >= 5U),
+        };
+        if (chan_retreat_update_metrics(&ch_retreat, &srm, &next_ch, &next_sec)) {
+            wifi_second_chan_t next_wsec = (cur_bw == WIFI_BW_HT40)
+                ? (wifi_second_chan_t)next_sec : WIFI_SECOND_CHAN_NONE;
+            still_ctrl_pkt_t sw = {
+                .magic      = STILL_CTRL_MAGIC,
+                .msg_type   = STILL_MSG_CH_SWITCH,
+                .primary_ch = next_ch,
+                .second_ch  = (uint8_t)next_wsec,
+                .agreed_bw  = (uint8_t)cur_bw,
+                .session_id = start.session_id,
+            };
+            for (int rep = 0; rep < 3; rep++) {
+                esp_now_send(s_rx_mac, (const uint8_t *)&sw, sizeof(sw));
+                vTaskDelay(pdMS_TO_TICKS(15));
+            }
+            vTaskDelay(pdMS_TO_TICKS(35));
+            cur_ch = next_ch;
+            cur_sec = next_wsec;
+            esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
+            esp_wifi_set_channel(cur_ch, cur_sec);
+            add_or_update_peer(s_rx_mac, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+#ifdef CONFIG_STILL_TX_BROADCAST
+            add_or_update_peer(STILL_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+#endif
+            rate_ctrl_trigger_fast_ramp(&rc);
+            ESP_LOGW(TAG, "CHANNEL RETREAT #%lu (%s) -> Ch %u (%s, sec=%u) (PER=%.1f%%, %.2f Mbps)",
+                     (unsigned long)ch_retreat.switch_count,
+                     chan_retreat_reason_name(ch_retreat.last_reason),
+                     cur_ch, cur_bw == WIFI_BW_HT40 ? "HT40" : "HT20",
+                     (unsigned)cur_sec, per_pct, mbps);
+        }
+
+        ESP_LOGI(TAG, "PHOTO #%lu %s | size=%u B (%.1f KB) | tx=%lu ms (%.2f Mbps) | rate=%s->%s | RS(%u,%u)D%u->(%u,%u)D%u | PER=%.1f%% | fec=%u | rssi=%d dBm",
                  (unsigned long)photo_id, rx_ok ? "OK" : "FAIL",
                  (unsigned)photo_len, photo_len / 1024.0f,
                  (unsigned long)tx_elapsed_ms, mbps,
                  g_rate_ladder_meta[prev_rung].name, g_rate_ladder_meta[rc.rung].name,
-                 per_pct,
-                 s_got_photo_ack ? (unsigned)s_ack_pkt.fec_recovered : 0U,
+                 (unsigned)fec_k, (unsigned)fec_m, (unsigned)grp_d,
+                 (unsigned)fec_st.fec_k, (unsigned)fec_st.fec_m, (unsigned)fec_st.interleave,
+                 per_pct, (unsigned)ack_fec_rec,
                  s_got_photo_ack ? (int)s_ack_pkt.measured_rssi : 0);
 
         photo_id++;
@@ -714,14 +895,12 @@ static volatile int       s_last_nf     = -95;
 static volatile int64_t   s_last_pkt_us = 0;
 static uint8_t            s_agreed_ch   = STILL_RENDEZVOUS_CH;
 static int8_t             s_target_pwr  = 78;
+static volatile bool      s_pending_sw  = false;
+static uint8_t            s_sw_ch       = STILL_RENDEZVOUS_CH;
+static wifi_second_chan_t s_sw_sec      = WIFI_SECOND_CHAN_NONE;
+static uint8_t            s_sw_bw       = WIFI_BW_HT20;
 
-static int8_t compute_damped_tpc(int8_t cur_pwr_qdbm, int8_t rx_rssi_dbm) {
-    int delta_db = -35 - (int)rx_rssi_dbm;
-    int target = (int)cur_pwr_qdbm + (delta_db * 2);
-    if (target < 40) target = 40;
-    if (target > 78) target = 78;
-    return (int8_t)target;
-}
+static tx_tpc_state_t s_rx_tpc;
 
 static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     int64_t now = esp_timer_get_time();
@@ -759,6 +938,13 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
                 s_got_done = true;
             }
             portEXIT_CRITICAL(&s_rx_mux);
+        } else if (cp->msg_type == STILL_MSG_CH_SWITCH && s_session_up) {
+            if (chan_select_is_valid_jp(cp->primary_ch)) {
+                s_sw_ch = cp->primary_ch;
+                s_sw_sec = (wifi_second_chan_t)cp->second_ch;
+                s_sw_bw = cp->agreed_bw;
+                s_pending_sw = true;
+            }
         }
     }
 }
@@ -786,7 +972,7 @@ static void still_rx_task(void *arg) {
     }
     still_reasm_init(&s_reasm, s_photo_buf, STILL_MAX_PHOTO_BYTES);
 
-    uint16_t rx_scores[4] = {0};
+    uint16_t rx_scores[CHAN_SELECT_NUM_CANDS] = {0};
 #if CONFIG_FIXED_CHANNEL == 0
     scan_channel_scores(rx_scores);
 #endif
@@ -801,7 +987,7 @@ static void still_rx_task(void *arg) {
     int rssi = s_last_rssi;
     int nf = (s_last_nf != 0) ? s_last_nf : -95;
     int snr = rssi - nf;
-    uint16_t tx_scores[4];
+    uint16_t tx_scores[CHAN_SELECT_NUM_CANDS];
     memcpy(tx_scores, s_ready_pkt.ch_scores, sizeof(tx_scores));
     int init_rung = rate_ctrl_choose_initial_rung(snr, true);
     bool use_ht40 = rate_ctrl_rung_is_ht40(init_rung);
@@ -810,7 +996,8 @@ static void still_rx_task(void *arg) {
         tx_scores, rx_scores, use_ht40);
 
     s_agreed_ch = ch_res.primary_ch;
-    s_target_pwr = compute_damped_tpc(s_ready_pkt.tx_pwr_qdbm, (int8_t)rssi);
+    tx_tpc_init(&s_rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, TX_TPC_DEFAULT_ENABLED);
+    s_target_pwr = tx_tpc_update(&s_rx_tpc, (int8_t)rssi, NULL);
     uint32_t session_id = (uint32_t)(esp_timer_get_time() & 0xFFFFFFFFULL);
     if (session_id == 0) session_id = 1;
 
@@ -831,6 +1018,7 @@ static void still_rx_task(void *arg) {
         .duration_sec  = (uint16_t)CONFIG_STILL_DURATION_SEC,
         .jpeg_quality  = (uint8_t)CONFIG_STILL_JPEG_QUALITY,
     };
+    memcpy(start.ch_scores, rx_scores, sizeof(rx_scores));
 
     ESP_LOGI(TAG, "Sending START to S3 TX -> Ch %u (%s) | Rate=%s | interval=%ds duration=%ds (switching USB to binary framing)",
              start.primary_ch, use_ht40 ? "HT40" : "HT20",
@@ -852,6 +1040,8 @@ static void still_rx_task(void *arg) {
 
     esp_wifi_set_bandwidth(WIFI_IF_STA, (wifi_bandwidth_t)start.agreed_bw);
     esp_wifi_set_channel(start.primary_ch, (wifi_second_chan_t)start.second_ch);
+    tx_tpc_apply(&s_rx_tpc, (int8_t)rssi, TAG, "RX");
+    s_target_pwr = tx_tpc_current(&s_rx_tpc);
     add_or_update_peer(s_tx_mac, start.primary_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
 
     int64_t session_start_us = esp_timer_get_time();
@@ -865,6 +1055,13 @@ static void still_rx_task(void *arg) {
     portEXIT_CRITICAL(&s_rx_mux);
 
     while (!still_session_should_stop(session_start_us, esp_timer_get_time(), (uint16_t)CONFIG_STILL_DURATION_SEC)) {
+        if (s_pending_sw && !s_usb_busy) {
+            s_pending_sw = false;
+            s_agreed_ch = s_sw_ch;
+            esp_wifi_set_bandwidth(WIFI_IF_STA, (wifi_bandwidth_t)s_sw_bw);
+            esp_wifi_set_channel(s_sw_ch, s_sw_sec);
+            add_or_update_peer(s_tx_mac, s_sw_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+        }
         int64_t now = esp_timer_get_time();
         bool photo_ready = false;
         bool photo_timed_out = false;
@@ -907,8 +1104,11 @@ static void still_rx_task(void *arg) {
             portEXIT_CRITICAL(&s_rx_mux);
 
             if (xfer_ms == 0) xfer_ms = 1;
-            s_target_pwr = compute_damped_tpc(s_target_pwr, (int8_t)s_last_rssi);
+            tx_tpc_apply(&s_rx_tpc, (int8_t)s_last_rssi, TAG, "RX");
+            s_target_pwr = tx_tpc_current(&s_rx_tpc);
 
+            uint16_t raw_ok = (rx_c >= fec_r) ? (uint16_t)(rx_c - fec_r) : 0U;
+            uint16_t raw_lost = (tot_c >= raw_ok) ? (uint16_t)(tot_c - raw_ok) : 0U;
             still_ctrl_pkt_t ack = {
                 .magic         = STILL_CTRL_MAGIC,
                 .msg_type      = STILL_MSG_PHOTO_ACK,
@@ -921,6 +1121,8 @@ static void still_rx_task(void *arg) {
                 .frame_len     = flen,
                 .elapsed_ms    = xfer_ms,
                 .fec_recovered = fec_r,
+                .metric_ok     = raw_ok,
+                .metric_fail   = raw_lost,
             };
             esp_now_send(s_tx_mac, (const uint8_t *)&ack, sizeof(ack));
 

@@ -25,8 +25,15 @@ menu "ESP-NOW Still Photo Transfer Test"
         range 0 13
         default 0
         help
-            0 = dual-end promiscuous airtime + BSS Load IE automatic channel selection.
-            1..13 = pin operating channel for reproducible A/B testing (JP TELEC).
+            0 = dual-end promiscuous airtime + BSS Load IE automatic channel selection
+            across JP Ch 1/6/11/12/13. 1..13 = pin operating channel for A/B testing.
+
+    config STILL_CHAN_RETREAT
+        bool "Enable runtime channel retreat under sustained interference"
+        default y
+        help
+            When FIXED_CHANNEL=0, automatically switches TX and RX to the next cleanest
+            scanned JP channel (including Ch 12/13) after consecutive high-loss/failed photos.
 
     config XIAO_C6_RF_SWITCH
         bool "Enable Seeed XIAO ESP32-C6 external u.FL RF switch (GPIO3=0, GPIO14=1)"
@@ -58,12 +65,38 @@ menu "ESP-NOW Still Photo Transfer Test"
     config STILL_FEC_K
         int "Intra-photo FEC block size K (data chunks per RS(K,M) block)"
         range 4 12
-        default 10
+        default 8
 
     config STILL_FEC_M
-        int "Intra-photo FEC parity chunks M (0=off, 1=XOR, 2=RS(K,2))"
-        range 0 2
+        int "Intra-photo FEC max parity chunks M (0=off, 1..4=Cauchy RS)"
+        range 0 4
+        default 4
+        help
+            Maximum parity chunks per FEC block (0..4). With M=4 and interleave D=2,
+            recovers up to 8 consecutive lost packets under co-channel interference.
+
+    config STILL_FEC_ADAPTIVE
+        bool "Adaptive FEC (auto-scales RS(K,M) and interleaving between photos)"
+        default y
+        help
+            Starts at RS(8,3) D=2 (when M>=3) and adapts between RS(12,1) D=1
+            and RS(8,4) D=2 based on per-photo PER, FEC recoveries, and drops.
+
+    config STILL_FEC_INTERLEAVE
+        int "Intra-photo FEC inter-block interleave depth (D, 1=off, 2=2-block)"
+        range 1 2
         default 2
+        help
+            Interleaves packets across D consecutive FEC blocks to spread burst
+            interference losses across blocks (D=2 tolerates up to 2*M burst loss).
+
+    config STILL_TX_BROADCAST
+        bool "Use ESP-NOW broadcast (no-ACK) for photo data+FEC chunks (A/B test mode)"
+        default n
+        help
+            When enabled, TX sends photo data and FEC parity chunks to FF:FF:FF:FF:FF:FF
+            without 802.11 ACK/retry overhead, using RX PHOTO_ACK chunk-loss stats for
+            rate and FEC adaptation. Control packets remain unicast.
 
     config STILL_TX_PACING_ADAPTIVE
         bool "Adaptive TX pacing (reuses espnow-live-video vid_pacing)"
@@ -73,7 +106,6 @@ menu "ESP-NOW Still Photo Transfer Test"
         int "Per-photo TX transfer timeout in milliseconds"
         range 2000 25000
         default 10000
-
 
     config STILL_WB_MODE
         int "OV3660 White Balance Mode (0=Auto, 1=Sunny, 2=Cloudy, 3=Office, 4=Home)"
