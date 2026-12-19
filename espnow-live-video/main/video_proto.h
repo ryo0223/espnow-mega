@@ -14,6 +14,7 @@
 
 #define VID_FLAG_PARITY       (1U << 0)
 #define VID_FLAG_PARITY_P1    (1U << 1)
+#define VID_FLAG_RS4          (1U << 2) /* Cauchy RS(K,M) parity (pidx = chunk_idx & 0x3, M <= 4) */
 
 #define VID_CHUNK_PAYLOAD_MAX (ESP_NOW_MAX_DATA_LEN_V2 - 24) /* 1446 bytes */
 #define VID_MAX_FRAME_BYTES   (104 * 1024)
@@ -24,23 +25,26 @@ typedef enum {
     VID_MSG_HELLO     = 1,
     VID_MSG_HELLO_ACK = 2,
     VID_MSG_FEEDBACK  = 3,
+    VID_MSG_CH_SWITCH = 4, /* TX -> RX: synchronized runtime channel retreat */
 } vid_msg_type_t;
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;            /* VID_CTRL_MAGIC */
     uint8_t  msg_type;         /* vid_msg_type_t */
-    uint8_t  primary_ch;       /* Agreed channel */
+    uint8_t  primary_ch;       /* Agreed or target channel */
     uint8_t  second_ch;        /* wifi_second_chan_t */
-    uint8_t  agreed_rung;      /* 0..7 */
+    uint8_t  agreed_rung;      /* 0..12 */
     int8_t   tx_pwr_qdbm;      /* 0.25 dBm units */
     int8_t   measured_rssi;    /* dBm */
     int8_t   noise_floor;      /* dBm */
     uint8_t  agreed_bw;        /* WIFI_BW_HT20 / HT40 */
-    uint16_t ch_scores[4];     /* NAN dual-end scores: [Ch1+, Ch6+, Ch6-, Ch11-] */
+    uint16_t ch_scores[6];     /* Dual-end scores: [Ch1+, Ch6+, Ch6-, Ch11-, Ch12-, Ch13-] */
     uint16_t rx_fps_x10;       /* Live RX FPS * 10 */
     uint16_t rx_fec_recovered; /* Chunks recovered by FEC in last 500ms */
     uint16_t rx_frames_dropped;/* Incomplete frames dropped in last 500ms */
     uint16_t rx_reasm_p95_ms;  /* 95th percentile RX reassembly latency (ms) */
+    uint16_t rx_chunks_ok;     /* Data chunks received on-air in last 500ms (for broadcast PER) */
+    uint16_t rx_chunks_lost;   /* Missing data chunks detected by RX in last 500ms */
 } vid_ctrl_pkt_t;
 
 typedef struct __attribute__((packed)) {
@@ -51,7 +55,7 @@ typedef struct __attribute__((packed)) {
     uint16_t chunk_idx;        /* Data: 0..total_chunks-1; Parity: (block_id<<2)|pidx */
     uint16_t total_chunks;     /* Total data chunks in this frame */
     uint8_t  fec_k;            /* Data chunks per FEC block (4..12; 0=off; RX max 16) */
-    uint8_t  fec_m;            /* Parity chunks per FEC block (0..2) */
+    uint8_t  fec_m;            /* Parity chunks per FEC block (0..4) */
     uint8_t  flags;            /* VID_FLAG_* */
     uint8_t  reserved;         /* Reserved for future hop_count/crypto (0) */
 } vid_chunk_hdr_t;

@@ -22,11 +22,19 @@ menu "ESP-NOW Live Video Config"
         default 0
         help
             Set to 0 (default) to use NAN-style dual-end scan automatic channel
-            selection. Set to 1..13 (Japan TELEC 2.4 GHz range) to override auto
-            selection for reproducible A/B testing. For HT40, secondary channel
-            is deterministic: Ch 1..7 use ABOVE (+4), Ch 8..13 use BELOW (-4).
-            In mixed fixed/auto pairs, the fixed side takes precedence; if both
-            sides are fixed to different channels, RX (negotiator) wins.
+            selection across JP Ch 1/6/11/12/13. Set to 1..13 (Japan TELEC 2.4 GHz
+            range) to override auto selection for reproducible A/B testing. For HT40,
+            secondary channel is deterministic: Ch 1..7 use ABOVE (+4), Ch 8..13 use
+            BELOW (-4). In mixed fixed/auto pairs, the fixed side takes precedence;
+            if both sides are fixed to different channels, RX (negotiator) wins.
+
+    config VIDEO_CHAN_RETREAT
+        bool "Enable runtime channel retreat under sustained interference"
+        default y
+        help
+            When FIXED_CHANNEL=0, automatically switches TX and RX together to the
+            next cleanest scanned JP channel (including Ch 12/13) after sustained
+            high interference (PER >= 18% for 3 seconds). Ignored when FIXED_CHANNEL!=0.
 
     config XIAO_C6_RF_SWITCH
         bool "Enable Seeed XIAO ESP32-C6 external u.FL RF switch (GPIO3=0, GPIO14=1)"
@@ -40,20 +48,47 @@ menu "ESP-NOW Live Video Config"
         range 4 12
         default 8
         help
-            Number of data chunks protected by each RS(K, M) FEC block (4..12; 8 or 10 recommended).
+            Number of data chunks protected by each RS(K, M) FEC block (4..12).
+            When VIDEO_FEC_ADAPTIVE is enabled, K adapts between 12 (clean) and 8 (interference).
 
     config VIDEO_FEC_M
-        int "Intra-frame FEC parity chunks per block (M, 0=off, 1=XOR, 2=RS2)"
-        range 0 2
-        default 2
+        int "Intra-frame FEC max parity chunks per block (M, 0=off, 1..4=Cauchy RS)"
+        range 0 4
+        default 4
         help
-            Number of parity chunks per FEC block. 2 enables recovery of up to 2 lost chunks per block.
+            Maximum parity chunks per FEC block (0..4). With M=4 and interleave D=2,
+            recovers up to 8 consecutive lost packets under co-channel interference.
 
-    config VIDEO_TX_PACING_ADAPTIVE
-        bool "Enable adaptive TX packet pacing (0us when clean, paced on loss)"
+    config VIDEO_FEC_ADAPTIVE
+        bool "Enable adaptive FEC (auto-scales RS(K,M) and interleaving with PER/drops)"
         default y
         help
-            When enabled, clean high-rung links (rung >= 6, PER < 2%) run with 0us
+            Automatically adjusts FEC from RS(12,1) D=1 on clean links up to
+            RS(8,4) D=2 under burst interference (bounded by VIDEO_FEC_M and VIDEO_FEC_INTERLEAVE).
+
+    config VIDEO_FEC_INTERLEAVE
+        int "Intra-frame FEC inter-block interleave depth (D, 1=off, 2=2-block)"
+        range 1 2
+        default 2
+        help
+            Interleaves packets across D consecutive FEC blocks to turn burst
+            interference losses into recoverable per-block erasures (D=2 doubles
+            consecutive burst tolerance up to 2*M packets).
+
+    config VIDEO_TX_BROADCAST
+        bool "Use ESP-NOW broadcast (no-ACK) for data+FEC chunks (A/B test mode)"
+        default n
+        help
+            When enabled, TX sends video data and FEC parity chunks to the broadcast
+            MAC (FF:FF:FF:FF:FF:FF) with zero 802.11 ACK / retry overhead, relying on
+            RS(K,M) FEC + interleaving and RX chunk-loss feedback for rate/FEC control.
+            Control packets (HELLO/FEEDBACK/CH_SWITCH) remain unicast.
+
+    config VIDEO_TX_PACING_ADAPTIVE
+        bool "Enable adaptive TX packet pacing (0us when clean on MCS4+, paced on loss)"
+        default y
+        help
+            When enabled, clean mid/high-rung links (rung >= 4, PER < 2%) run with 0us
             pacing so watermark pipelining keeps full throughput; pacing scales up
             automatically under loss or lower MCS rungs to prevent queue bloat.
 
