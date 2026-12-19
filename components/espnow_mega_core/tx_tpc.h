@@ -67,8 +67,10 @@ extern "C" {
  *   immediately on MCS0..4 or if thermal margin falls < +4 dB).
  * - If 64-QAM still fails at backed-off power, abort and back off 30 -> 60 -> 120 ep.
  */
-#define TX_TPC_64QAM_BACKOFF_QDBM        16    /* Relative -4.0 dB PA backoff from max_pwr */
-#define TX_TPC_64QAM_TRIGGER_MARGIN_DB   8     /* Pre-backoff eff_snr >= min_snr + 8 dB -> EVM-limited */
+#define TX_TPC_64QAM_BACKOFF_QDBM        16    /* Stage 1: relative -4.0 dB PA backoff from max_pwr */
+#define TX_TPC_64QAM_BACKOFF2_QDBM       26    /* Stage 2: relative -6.5 dB near-range PA/RX backoff */
+#define TX_TPC_64QAM_TRIGGER_MARGIN_DB   8     /* Stage 1: eff_snr >= min_snr + 8 dB -> EVM-limited */
+#define TX_TPC_64QAM_TRIGGER2_MARGIN_DB  12    /* Stage 2: eff_snr >= min_snr + 12 dB -> near-range compression */
 #define TX_TPC_64QAM_ARM_MARGIN_DB       4     /* Pre-backoff eff_snr >= min_snr + 4 dB -> safe to cut 4 dB */
 #define TX_TPC_64QAM_RELEASE_MARGIN_DB   0     /* Post-backoff eff_snr < min_snr -> thermal-limited (4 dB hyst) */
 #define TX_TPC_64QAM_RELEASE_EPOCHS      2U    /* Debounce 2 consecutive low-SNR epochs before releasing LOCKED */
@@ -110,6 +112,10 @@ typedef struct {
     uint16_t             qam64_cooldown; /* Backoff epochs after failed 64-QAM power probe */
     uint8_t              qam64_stage;    /* Exponential backoff stage (0..2) */
     uint8_t              qam64_low_snr_cnt; /* Consecutive thermal-limited epochs in LOCKED */
+    uint8_t              qam64_level;       /* 0=none, 1=-4.0 dB, 2=-6.5 dB */
+    uint8_t              qam64_prev_level;  /* Previous confirmed level to restore on failed probe */
+    int8_t               qam64_stage2_rung; /* Min rung where Stage 2 (-6.5 dB) applies (e.g. MCS6L=10) */
+    int8_t               cur_rung;          /* Latest active TX rate rung */
     bool                 is_64qam;       /* Active TX modulation is 64-QAM (MCS5..7) */
     bool                 reduced;        /* True when cur_pwr_qdbm < max_pwr_qdbm */
     bool          hw_applied;

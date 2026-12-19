@@ -229,11 +229,21 @@ int8_t tx_tpc_update(tx_tpc_state_t *st, int8_t peer_rssi_dbm, bool *changed) {
     return tx_tpc_update_ex(st, peer_rssi_dbm, 0.0f, changed);
 }
 
-static int8_t qam64_backoff_target(const tx_tpc_state_t *st) {
-    int32_t target = (int32_t)st->max_pwr_qdbm - (int32_t)TX_TPC_64QAM_BACKOFF_QDBM;
+static int8_t qam64_backoff_target_for_level(const tx_tpc_state_t *st, uint8_t level) {
+    int32_t backoff = 0;
+    if (level >= 2U) {
+        backoff = TX_TPC_64QAM_BACKOFF2_QDBM;
+    } else if (level == 1U) {
+        backoff = TX_TPC_64QAM_BACKOFF_QDBM;
+    }
+    int32_t target = (int32_t)st->max_pwr_qdbm - backoff;
     if (target < TX_TPC_ABS_MIN_QDBM) target = TX_TPC_ABS_MIN_QDBM;
     if (target > st->max_pwr_qdbm) target = st->max_pwr_qdbm;
     return (int8_t)target;
+}
+
+static int8_t qam64_backoff_target(const tx_tpc_state_t *st) {
+    return qam64_backoff_target_for_level(st, st->qam64_level);
 }
 
 static int8_t recompute_follower_pwr(tx_tpc_state_t *st, bool *changed) {
@@ -243,17 +253,32 @@ static int8_t recompute_follower_pwr(tx_tpc_state_t *st, bool *changed) {
         st->qam64_cooldown = 0U;
         st->qam64_stage = 0U;
         st->qam64_low_snr_cnt = 0U;
+        st->qam64_level = 0U;
+        st->qam64_prev_level = 0U;
+        st->qam64_stage2_rung = 0;
         enter_max_mode(st);
         if (changed) *changed = (st->cur_pwr_qdbm != prev_pwr);
         return st->cur_pwr_qdbm;
     }
 
     int8_t eff = clamp_qdbm(st->peer_pwr_qdbm, TX_TPC_ABS_MIN_QDBM, st->max_pwr_qdbm);
-    bool apply_64qam = st->is_64qam &&
-                       (st->qam64_state == TX_TPC_64QAM_PROBING ||
-                        st->qam64_state == TX_TPC_64QAM_LOCKED);
+    uint8_t eff_level = 0U;
+    if (st->is_64qam) {
+        if (st->qam64_state == TX_TPC_64QAM_PROBING || st->qam64_state == TX_TPC_64QAM_LOCKED) {
+            if (st->qam64_level >= 2U && st->cur_rung < st->qam64_stage2_rung) {
+                /* Below Stage 2's target rung (e.g. healthy MCS5L), keep Stage 1 backoff */
+                eff_level = st->qam64_prev_level;
+            } else {
+                eff_level = st->qam64_level;
+            }
+        } else if (st->qam64_state == TX_TPC_64QAM_ARMED) {
+            /* While armed for a Stage 2 probe on a higher rung, preserve confirmed Stage 1 */
+            eff_level = st->qam64_prev_level;
+        }
+    }
+    bool apply_64qam = (eff_level > 0U);
     if (apply_64qam) {
-        int8_t cap = qam64_backoff_target(st);
+        int8_t cap = qam64_backoff_target_for_level(st, eff_level);
         if (eff > cap) {
             eff = cap;
         }
@@ -304,6 +329,7 @@ int8_t tx_tpc_on_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
     bool prev_64 = rate_ctrl_rung_is_64qam(prev_rung);
     bool new_64  = rate_ctrl_rung_is_64qam(new_rung);
     st->is_64qam = new_64;
+    st->cur_rung = (int8_t)new_rung;
 
     if (!st->enabled) {
         return recompute_follower_pwr(st, changed);
@@ -314,24 +340,30 @@ int8_t tx_tpc_on_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
     int new_min_snr  = (new_rung >= 0 && new_rung < RATE_CTRL_LADDER_LEN)
                            ? g_rate_ladder_meta[new_rung].min_snr_db : 0;
 
-    if (st->qam64_state == TX_TPC_64QAM_IDLE && st->qam64_cooldown > 0U) {
+    if ((st->qam64_state == TX_TPC_64QAM_IDLE || st->qam64_state == TX_TPC_64QAM_LOCKED) &&
+        st->qam64_cooldown > 0U) {
         st->qam64_cooldown--;
     }
 
     bool stepped_down = (new_rung < prev_rung);
-    int8_t backoff_pwr = qam64_backoff_target(st);
+    int8_t lvl1_pwr = qam64_backoff_target_for_level(st, 1U);
+    int8_t lvl2_pwr = qam64_backoff_target_for_level(st, 2U);
 
     if (st->qam64_state == TX_TPC_64QAM_PROBING) {
         if (prev_64 && stepped_down) {
-            /* Coupled backoff probe still regressed -> PA EVM wasn't the fix; abort + backoff */
-            st->qam64_state = TX_TPC_64QAM_IDLE;
+            /* Coupled backoff probe still regressed -> restore previous confirmed level + backoff */
+            st->qam64_level = st->qam64_prev_level;
+            st->qam64_state = (st->qam64_level > 0U) ? TX_TPC_64QAM_LOCKED : TX_TPC_64QAM_IDLE;
             st->qam64_cooldown = (uint16_t)(TX_TPC_64QAM_BASE_COOLDOWN << st->qam64_stage);
             if (st->qam64_stage < TX_TPC_64QAM_MAX_STAGE) {
                 st->qam64_stage++;
             }
-        } else if (new_64) {
-            /* 64-QAM held cleanly at backed-off power -> lock backoff for 64-QAM rungs */
+        } else if (new_64 && (st->qam64_level < 2U || new_rung >= st->qam64_stage2_rung)) {
+            /* Target 64-QAM rung held cleanly at backed-off power -> lock backoff level */
             st->qam64_state = TX_TPC_64QAM_LOCKED;
+            if (st->qam64_level < 2U) {
+                st->qam64_prev_level = st->qam64_level;
+            }
             st->qam64_stage = 0U;
             st->qam64_cooldown = 0U;
             st->qam64_low_snr_cnt = 0U;
@@ -341,30 +373,65 @@ int8_t tx_tpc_on_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
     } else if (st->qam64_state == TX_TPC_64QAM_IDLE) {
         if (prev_64 && stepped_down &&
             st->qam64_cooldown == 0U &&
-            st->cur_pwr_qdbm > backoff_pwr &&
+            st->cur_pwr_qdbm > lvl1_pwr &&
             per_pct < TX_TPC_64QAM_MAX_PER_PCT &&
             eff_snr_db >= (prev_min_snr + TX_TPC_64QAM_TRIGGER_MARGIN_DB)) {
+            st->qam64_prev_level = 0U;
+            st->qam64_level = 1U;
+            st->qam64_stage2_rung = 0;
             st->qam64_state = new_64 ? TX_TPC_64QAM_PROBING : TX_TPC_64QAM_ARMED;
         }
     } else if (st->qam64_state == TX_TPC_64QAM_ARMED) {
-        if (new_64) {
+        bool ready_to_probe = new_64 && (st->qam64_level < 2U || new_rung >= st->qam64_stage2_rung);
+        if (ready_to_probe) {
             if (eff_snr_db >= (new_min_snr + TX_TPC_64QAM_ARM_MARGIN_DB)) {
                 st->qam64_state = TX_TPC_64QAM_PROBING;
             } else {
-                st->qam64_state = TX_TPC_64QAM_IDLE;
+                st->qam64_level = st->qam64_prev_level;
+                st->qam64_state = (st->qam64_level > 0U) ? TX_TPC_64QAM_LOCKED : TX_TPC_64QAM_IDLE;
             }
         }
     } else { /* TX_TPC_64QAM_LOCKED */
-        if (new_64 && eff_snr_db < (new_min_snr + TX_TPC_64QAM_RELEASE_MARGIN_DB)) {
+        bool thermal_down = prev_64 && stepped_down &&
+                            (eff_snr_db < (prev_min_snr + TX_TPC_64QAM_RELEASE_MARGIN_DB));
+        bool thermal_hold = new_64 &&
+                            (eff_snr_db < (new_min_snr + TX_TPC_64QAM_RELEASE_MARGIN_DB));
+        if (thermal_down || thermal_hold) {
             if (st->qam64_low_snr_cnt < 255U) {
                 st->qam64_low_snr_cnt++;
             }
-            if (st->qam64_low_snr_cnt >= TX_TPC_64QAM_RELEASE_EPOCHS) {
-                st->qam64_state = TX_TPC_64QAM_IDLE;
+            if (thermal_down || st->qam64_low_snr_cnt >= TX_TPC_64QAM_RELEASE_EPOCHS) {
+                if (st->qam64_level > 1U) {
+                    st->qam64_level = 1U;
+                    st->qam64_prev_level = 1U;
+                    st->qam64_stage2_rung = 0;
+                } else {
+                    st->qam64_level = 0U;
+                    st->qam64_prev_level = 0U;
+                    st->qam64_state = TX_TPC_64QAM_IDLE;
+                }
                 st->qam64_low_snr_cnt = 0U;
             }
         } else {
             st->qam64_low_snr_cnt = 0U;
+            /*
+             * Stage 2 near-range escalation (-4.0 dB -> -6.5 dB):
+             * Only when a higher 64-QAM rung (e.g. MCS6L/7S) still regresses at Stage 1
+             * despite >= +12 dB thermal SNR headroom above its min_snr_db.
+             * Always ARM for `prev_rung` (do NOT cut power on the already-healthy lower rung);
+             * probe Stage 2 only when rate_ctrl re-attempts >= prev_rung, and lock only if it holds.
+             */
+            if (st->qam64_level == 1U &&
+                prev_64 && stepped_down &&
+                st->qam64_cooldown == 0U &&
+                st->cur_pwr_qdbm > lvl2_pwr &&
+                per_pct < TX_TPC_64QAM_MAX_PER_PCT &&
+                eff_snr_db >= (prev_min_snr + TX_TPC_64QAM_TRIGGER2_MARGIN_DB)) {
+                st->qam64_prev_level = 1U;
+                st->qam64_level = 2U;
+                st->qam64_stage2_rung = (int8_t)prev_rung;
+                st->qam64_state = TX_TPC_64QAM_ARMED;
+            }
         }
     }
 
@@ -383,6 +450,10 @@ int8_t tx_tpc_reset(tx_tpc_state_t *st, bool *changed) {
     st->qam64_cooldown = 0U;
     st->qam64_stage = 0U;
     st->qam64_low_snr_cnt = 0U;
+    st->qam64_level = 0U;
+    st->qam64_prev_level = 0U;
+    st->qam64_stage2_rung = 0;
+    st->cur_rung = 0;
     st->probe_cooldown = 0U;
     st->probe_stage = 0U;
     st->fail_rssi_dbm = -127;
