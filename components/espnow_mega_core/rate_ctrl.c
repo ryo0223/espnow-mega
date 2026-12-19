@@ -710,8 +710,12 @@ rate_ctrl_action_t rate_ctrl_step(rate_ctrl_state_t *st,
                 st->clean_epochs++;
             }
             if (st->clean_epochs >= req_clean && tax_ok && up_stable) {
-                /* Optional +2 jump during fast ramp within same BW when very clean */
-                if (!is_ht40_shortcut && in_fast_ramp && per_pct < RATE_FAST_JUMP_MAX_PER_PCT && (prev + 2) <= eff_max_rung) {
+                /* Optional +2 jump during fast ramp within same BW when very clean AND not CCA-starved
+                 * (>= 50% of current rung's nominal ceiling when saturated goodput is measured). */
+                bool jump_gp_ok = (goodput_mbps <= 0.0f) ||
+                                  (goodput_mbps >= rate_ctrl_nominal_mbps(prev) * 0.50f);
+                if (!is_ht40_shortcut && in_fast_ramp && jump_gp_ok &&
+                    per_pct < RATE_FAST_JUMP_MAX_PER_PCT && (prev + 2) <= eff_max_rung) {
                     int jump = prev + 2;
                     bool same_bw = (g_rate_ladder_meta[jump].is_ht40 == prev_ht40);
                     bool jump_snr_ok = eff_snr_db >= (g_rate_ladder_meta[jump].min_snr_db + RATE_HYST_SNR_MARGIN_DB);
