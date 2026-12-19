@@ -137,10 +137,10 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
     }
     buf[n] = '\0';
 
-    char *tok[5] = { NULL, NULL, NULL, NULL, NULL };
+    char *tok[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
     int ntok = 0;
     char *p = buf;
-    while (*p != '\0' && ntok < 5) {
+    while (*p != '\0' && ntok < 6) {
         while (*p != '\0' && isspace((unsigned char)*p)) p++;
         if (*p == '\0') break;
         tok[ntok++] = p;
@@ -215,6 +215,43 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
             out.type = RT_CFG_CMD_OTA_PUSH;
             out.ota_size = sz;
             out.ota_chip_id = (uint16_t)cid;
+            return out;
+        }
+        if ((ntok == 5 || ntok == 6) && ascii_strieq(tok[1], "bpush")) {
+            /* ota bpush <size> <chip_id> <sha256_hex> [window] */
+            uint32_t sz = 0U;
+            const char *s = tok[2];
+            if (*s == '\0') { out.type = RT_CFG_CMD_INVALID; return out; }
+            for (; *s; s++) {
+                if (!isdigit((unsigned char)*s)) { out.type = RT_CFG_CMD_INVALID; return out; }
+                sz = sz * 10U + (uint32_t)(*s - '0');
+            }
+            uint32_t cid = 0U;
+            s = tok[3];
+            if (*s == '\0') { out.type = RT_CFG_CMD_INVALID; return out; }
+            for (; *s; s++) {
+                if (!isdigit((unsigned char)*s)) { out.type = RT_CFG_CMD_INVALID; return out; }
+                cid = cid * 10U + (uint32_t)(*s - '0');
+                if (cid > 65535U) { out.type = RT_CFG_CMD_INVALID; return out; }
+            }
+            uint32_t win = 0U;
+            if (ntok == 6) {
+                s = tok[5];
+                if (*s == '\0') { out.type = RT_CFG_CMD_INVALID; return out; }
+                for (; *s; s++) {
+                    if (!isdigit((unsigned char)*s)) { out.type = RT_CFG_CMD_INVALID; return out; }
+                    win = win * 10U + (uint32_t)(*s - '0');
+                    if (win > 255U) { out.type = RT_CFG_CMD_INVALID; return out; }
+                }
+            }
+            if (sz == 0U || !espnow_ota_parse_sha256_hex(tok[4], out.ota_sha256)) {
+                out.type = RT_CFG_CMD_INVALID;
+                return out;
+            }
+            out.type = RT_CFG_CMD_OTA_BPUSH;
+            out.ota_size = sz;
+            out.ota_chip_id = (uint16_t)cid;
+            out.ota_window = (uint8_t)win;
             return out;
         }
         out.type = RT_CFG_CMD_INVALID;
@@ -338,6 +375,7 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "nvs.h"
 #include "sdkconfig.h"
 #include "soc/soc_caps.h"
@@ -373,10 +411,15 @@ static char          s_kconfig_peer_mac[18] = "";
 static char          s_active_peer_mac[18] = "";
 static rt_cfg_ota_send_cb_t        s_ota_send_cb = NULL;
 static void                      (*s_ota_abort_cb)(void) = NULL;
-static rt_cfg_ota_push_begin_cb_t  s_ota_push_begin_cb = NULL;
-static rt_cfg_ota_push_chunk_cb_t  s_ota_push_chunk_cb = NULL;
-static rt_cfg_ota_push_commit_cb_t s_ota_push_commit_cb = NULL;
-static bool                        s_ota_push_active = false;
+static rt_cfg_ota_push_begin_cb_t   s_ota_push_begin_cb = NULL;
+static rt_cfg_ota_push_chunk_cb_t   s_ota_push_chunk_cb = NULL;
+static rt_cfg_ota_push_commit_cb_t  s_ota_push_commit_cb = NULL;
+static rt_cfg_ota_bpush_begin_cb_t  s_ota_bpush_begin_cb = NULL;
+static rt_cfg_ota_bpush_chunk_cb_t  s_ota_bpush_chunk_cb = NULL;
+static rt_cfg_ota_bpush_poll_cb_t   s_ota_bpush_poll_cb = NULL;
+static rt_cfg_ota_bpush_commit_cb_t s_ota_bpush_commit_cb = NULL;
+static bool                         s_ota_push_active = false;
+static bool                         s_ota_bin_mode = false;
 
 uint8_t rt_cfg_load_fixed_ch(uint8_t kconfig_default, bool *from_nvs_out) {
     bool has_nvs = false;
@@ -518,6 +561,16 @@ void rt_cfg_console_set_ota_push_hooks(rt_cfg_ota_push_begin_cb_t begin_cb,
     s_ota_push_begin_cb = begin_cb;
     s_ota_push_chunk_cb = chunk_cb;
     s_ota_push_commit_cb = commit_cb;
+}
+
+void rt_cfg_console_set_ota_bpush_hooks(rt_cfg_ota_bpush_begin_cb_t begin_cb,
+                                        rt_cfg_ota_bpush_chunk_cb_t chunk_cb,
+                                        rt_cfg_ota_bpush_poll_cb_t poll_cb,
+                                        rt_cfg_ota_bpush_commit_cb_t commit_cb) {
+    s_ota_bpush_begin_cb = begin_cb;
+    s_ota_bpush_chunk_cb = chunk_cb;
+    s_ota_bpush_poll_cb = poll_cb;
+    s_ota_bpush_commit_cb = commit_cb;
 }
 
 void rt_cfg_console_configure_bench(bool is_tx, bool kconfig_is_tx,
@@ -689,13 +742,36 @@ static void rt_cfg_handle_line(const char *line) {
             }
             return;
 
+        case RT_CFG_CMD_OTA_BPUSH: {
+            if (!s_ota_bpush_begin_cb) {
+                printf("OTA_HOST_ERR NO_BPUSH_HOOK\n");
+                fflush(stdout);
+                return;
+            }
+            uint16_t chunk_sz = ESPNOW_OTA_HOST_CHUNK;
+            uint8_t eff_win = ESPNOW_OTA_WIN_DEFAULT;
+            esp_err_t err = s_ota_bpush_begin_cb(cmd.ota_size, cmd.ota_chip_id, cmd.ota_sha256,
+                                                 cmd.ota_window, &chunk_sz, &eff_win);
+            if (err == ESP_OK) {
+                s_ota_push_active = true;
+                s_ota_bin_mode = true;
+                printf("OTA_HOST_BREADY %u %u\n", (unsigned)chunk_sz, (unsigned)eff_win);
+            } else {
+                s_ota_push_active = false;
+                s_ota_bin_mode = false;
+                printf("OTA_HOST_ERR BEGIN_0x%x\n", (unsigned)err);
+            }
+            fflush(stdout);
+            return;
+        }
+
         case RT_CFG_CMD_OTA_PUSH: {
             if (!s_ota_push_begin_cb) {
                 printf("OTA_HOST_ERR NO_PUSH_HOOK\n");
                 fflush(stdout);
                 return;
             }
-            uint16_t chunk_sz = ESPNOW_OTA_HOST_CHUNK;
+            uint16_t chunk_sz = ESPNOW_OTA_B64_CHUNK;
             esp_err_t err = s_ota_push_begin_cb(cmd.ota_size, cmd.ota_chip_id, cmd.ota_sha256, &chunk_sz);
             if (err == ESP_OK) {
                 s_ota_push_active = true;
@@ -722,7 +798,7 @@ static void rt_cfg_handle_line(const char *line) {
                 blen++;
             }
             b64_tmp[blen] = '\0';
-            static uint8_t raw[ESPNOW_OTA_HOST_CHUNK];
+            static uint8_t raw[ESPNOW_OTA_B64_CHUNK];
             int dec = espnow_ota_b64_decode(b64_tmp, raw, sizeof(raw));
             if (dec <= 0) {
                 printf("OTA_HOST_ERR BAD_B64\n");
@@ -760,6 +836,7 @@ static void rt_cfg_handle_line(const char *line) {
 
         case RT_CFG_CMD_OTA_ABORT:
             s_ota_push_active = false;
+            s_ota_bin_mode = false;
             if (s_ota_abort_cb) s_ota_abort_cb();
             ESP_LOGI(RT_CFG_TAG, "OTA abort requested");
             return;
@@ -785,10 +862,167 @@ static void rt_cfg_handle_line(const char *line) {
     }
 }
 
+static int rt_cfg_read_serial_chunk(uint8_t *dst, size_t max_len, bool stdin_nonblock) {
+    (void)stdin_nonblock;
+    int got = 0;
+#if RT_CFG_POLL_USB_JTAG_LL
+    if (usb_serial_jtag_ll_rxfifo_data_available()) {
+        got = usb_serial_jtag_ll_read_rxfifo(dst, max_len);
+    }
+#endif
+#if RT_CFG_POLL_STDIN_UART
+    if (got <= 0 && stdin_nonblock) {
+        ssize_t r = read(STDIN_FILENO, dst, max_len);
+        if (r > 0) {
+            got = (int)r;
+        }
+    }
+#endif
+    return got;
+}
+
+static void rt_cfg_exit_bin_mode(const char *err_msg, bool do_abort) {
+    s_ota_bin_mode = false;
+    s_ota_push_active = false;
+    if (do_abort && s_ota_abort_cb) {
+        s_ota_abort_cb();
+    }
+    if (err_msg) {
+        printf("OTA_HOST_ERR %s\n", err_msg);
+        fflush(stdout);
+    }
+}
+
+static void rt_cfg_run_bin_loop(bool stdin_nonblock) {
+    static uint8_t s_bin_hdr_buf[sizeof(espnow_ota_bin_hdr_t)];
+    static uint8_t s_bin_payload[ESPNOW_OTA_CHUNK_MAX];
+    enum { BIN_SYNC = 0, BIN_HDR = 1, BIN_PAYLOAD = 2 } state = BIN_SYNC;
+    size_t hdr_pos = 0U;
+    size_t pay_pos = 0U;
+    espnow_ota_bin_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+
+    int64_t last_rx_us = esp_timer_get_time();
+    uint8_t tmp[64];
+    unsigned empty_spins = 0U;
+
+    while (s_ota_bin_mode) {
+        int got = rt_cfg_read_serial_chunk(tmp, sizeof(tmp), stdin_nonblock);
+        if (got > 0) {
+            last_rx_us = esp_timer_get_time();
+            empty_spins = 0U;
+            for (int i = 0; i < got && s_ota_bin_mode; i++) {
+                uint8_t b = tmp[i];
+                if (state == BIN_SYNC) {
+                    static const uint8_t magic[4] = {
+                        ESPNOW_OTA_BIN_MAGIC_0, ESPNOW_OTA_BIN_MAGIC_1,
+                        ESPNOW_OTA_BIN_MAGIC_2, ESPNOW_OTA_BIN_MAGIC_3
+                    };
+                    if (b == magic[hdr_pos]) {
+                        s_bin_hdr_buf[hdr_pos++] = b;
+                        if (hdr_pos == 4U) {
+                            state = BIN_HDR;
+                        }
+                    } else {
+                        hdr_pos = (b == magic[0]) ? 1U : 0U;
+                        if (hdr_pos == 1U) s_bin_hdr_buf[0] = b;
+                    }
+                } else if (state == BIN_HDR) {
+                    s_bin_hdr_buf[hdr_pos++] = b;
+                    if (hdr_pos == sizeof(espnow_ota_bin_hdr_t)) {
+                        memcpy(&hdr, s_bin_hdr_buf, sizeof(hdr));
+                        if (hdr.op == (uint8_t)ESPNOW_OTA_BIN_OP_DATA) {
+                            if (hdr.payload_len == 0U || hdr.payload_len > ESPNOW_OTA_CHUNK_MAX) {
+                                rt_cfg_exit_bin_mode("BAD_LEN", true);
+                                break;
+                            }
+                            pay_pos = 0U;
+                            state = BIN_PAYLOAD;
+                        } else if (hdr.op == (uint8_t)ESPNOW_OTA_BIN_OP_COMMIT) {
+                            esp_err_t cerr = s_ota_bpush_commit_cb ? s_ota_bpush_commit_cb() : ESP_ERR_NOT_SUPPORTED;
+                            s_ota_bin_mode = false;
+                            s_ota_push_active = false;
+                            if (cerr == ESP_OK) {
+                                printf("OTA_HOST_DONE\n");
+                            } else {
+                                printf("OTA_HOST_ERR COMMIT_0x%x\n", (unsigned)cerr);
+                            }
+                            fflush(stdout);
+                            break;
+                        } else if (hdr.op == (uint8_t)ESPNOW_OTA_BIN_OP_ABORT) {
+                            rt_cfg_exit_bin_mode("ABORTED", true);
+                            break;
+                        } else {
+                            rt_cfg_exit_bin_mode("BAD_OP", true);
+                            break;
+                        }
+                    }
+                } else { /* BIN_PAYLOAD */
+                    s_bin_payload[pay_pos++] = b;
+                    if (pay_pos == hdr.payload_len) {
+                        uint32_t calc_crc = espnow_ota_crc32(s_bin_payload, hdr.payload_len);
+                        if (calc_crc != hdr.crc32) {
+                            rt_cfg_exit_bin_mode("BAD_CRC", true);
+                            break;
+                        }
+                        uint32_t ack_seq = 0U, ack_off = 0U;
+                        bool adv = false;
+                        esp_err_t cerr = s_ota_bpush_chunk_cb
+                            ? s_ota_bpush_chunk_cb(hdr.seq, s_bin_payload, hdr.payload_len, hdr.crc32,
+                                                   &ack_seq, &ack_off, &adv)
+                            : ESP_ERR_NOT_SUPPORTED;
+                        if (cerr != ESP_OK) {
+                            char emsg[24];
+                            snprintf(emsg, sizeof(emsg), "CHUNK_0x%x", (unsigned)cerr);
+                            rt_cfg_exit_bin_mode(emsg, true);
+                            break;
+                        }
+                        if (adv) {
+                            printf("OTA_HOST_BACK %lu %lu\n", (unsigned long)ack_seq, (unsigned long)ack_off);
+                            fflush(stdout);
+                        }
+                        hdr_pos = 0U;
+                        pay_pos = 0U;
+                        state = BIN_SYNC;
+                    }
+                }
+            }
+        } else {
+            /* Drain RF ACKs while waiting for next USB burst */
+            if (s_ota_bpush_poll_cb) {
+                uint32_t ack_seq = 0U, ack_off = 0U;
+                bool adv = false;
+                esp_err_t perr = s_ota_bpush_poll_cb(&ack_seq, &ack_off, &adv);
+                if (perr != ESP_OK) {
+                    char emsg[24];
+                    snprintf(emsg, sizeof(emsg), "POLL_0x%x", (unsigned)perr);
+                    rt_cfg_exit_bin_mode(emsg, true);
+                    break;
+                }
+                if (adv) {
+                    printf("OTA_HOST_BACK %lu %lu\n", (unsigned long)ack_seq, (unsigned long)ack_off);
+                    fflush(stdout);
+                }
+            }
+            if ((esp_timer_get_time() - last_rx_us) > 10000000LL) {
+                rt_cfg_exit_bin_mode("USB_TIMEOUT", true);
+                break;
+            }
+            if (empty_spins < 16U) {
+                empty_spins++;
+                taskYIELD();
+            } else {
+                empty_spins = 0U;
+                vTaskDelay(pdMS_TO_TICKS(1));
+            }
+        }
+    }
+}
+
 static void rt_cfg_console_task(void *arg) {
     (void)arg;
-#if RT_CFG_POLL_STDIN_UART
     bool stdin_nonblock = false;
+#if RT_CFG_POLL_STDIN_UART
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     if (flags >= 0 && fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) == 0) {
         stdin_nonblock = true;
@@ -801,22 +1035,13 @@ static void rt_cfg_console_task(void *arg) {
     unsigned empty_spins = 0U;
 
     while (1) {
-        int got = 0;
-
-#if RT_CFG_POLL_USB_JTAG_LL
-        if (usb_serial_jtag_ll_rxfifo_data_available()) {
-            got = usb_serial_jtag_ll_read_rxfifo(tmp, sizeof(tmp));
+        if (s_ota_bin_mode) {
+            pos = 0U;
+            rt_cfg_run_bin_loop(stdin_nonblock);
+            continue;
         }
-#endif
-#if RT_CFG_POLL_STDIN_UART
-        if (got <= 0 && stdin_nonblock) {
-            ssize_t r = read(STDIN_FILENO, tmp, 1);
-            if (r > 0) {
-                got = (int)r;
-            }
-        }
-#endif
 
+        int got = rt_cfg_read_serial_chunk(tmp, sizeof(tmp), stdin_nonblock);
         if (got > 0) {
             empty_spins = 0U;
             for (int i = 0; i < got; i++) {
@@ -826,6 +1051,15 @@ static void rt_cfg_console_task(void *arg) {
                         line[pos] = '\0';
                         rt_cfg_handle_line(line);
                         pos = 0U;
+                        if (s_ota_bin_mode) {
+                            /* Discard any remaining '
+' of '
+' right after 'ota bpush' */
+                            if (i + 1 < got && (tmp[i + 1] == '\n' || tmp[i + 1] == '\r')) {
+                                i++;
+                            }
+                            break;
+                        }
                     }
                 } else if (c == '\b' || c == 0x7F) {
                     if (pos > 0U) pos--;

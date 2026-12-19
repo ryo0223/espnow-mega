@@ -3,19 +3,28 @@
 
 #ifdef ESP_PLATFORM
 
-#include <string.h>
-#include "esp_log.h"
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "sdkconfig.h"
+#include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_app_format.h"
 #include "mbedtls/sha256.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#define OTA_TX_RTO_US         250000LL /* 250 ms per-chunk RTO (covers 4 KB flash erase + RF RTT) */
+#define OTA_TX_NACK_GAP_US    15000LL  /* 15 ms min gap between NACK-triggered retransmits */
+#define OTA_TX_MAX_RETRIES    12U      /* Max retries per chunk before aborting */
+
 static const char *TAG = "ota_mgr";
 static bool s_boot_confirmed = false;
 static espnow_ota_data_pkt_t s_tx_pkt;
+static uint8_t __attribute__((aligned(4))) s_rx_wbuf[ESPNOW_OTA_WRITE_BUF_SZ];
+static uint8_t __attribute__((aligned(4))) s_sha_buf[4096];
+static portMUX_TYPE s_tx_ack_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static uint16_t detect_local_chip_id(void) {
 #ifdef CONFIG_IDF_FIRMWARE_CHIP_ID
@@ -104,17 +113,16 @@ static esp_err_t verify_partition_sha256(const esp_partition_t *part, uint32_t s
     mbedtls_sha256_init(&ctx);
     mbedtls_sha256_starts(&ctx, 0);
 
-    uint8_t buf[1024];
     uint32_t rem = size;
     uint32_t off = 0U;
     while (rem > 0U) {
-        size_t n = (rem > sizeof(buf)) ? sizeof(buf) : (size_t)rem;
-        esp_err_t err = esp_partition_read(part, off, buf, n);
+        size_t n = (rem > sizeof(s_sha_buf)) ? sizeof(s_sha_buf) : (size_t)rem;
+        esp_err_t err = esp_partition_read(part, off, s_sha_buf, n);
         if (err != ESP_OK) {
             mbedtls_sha256_free(&ctx);
             return err;
         }
-        mbedtls_sha256_update(&ctx, buf, n);
+        mbedtls_sha256_update(&ctx, s_sha_buf, n);
         off += (uint32_t)n;
         rem -= (uint32_t)n;
     }
@@ -129,10 +137,12 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
                           int len,
                           espnow_ota_ack_pkt_t *ack_out,
                           bool *send_ack_out,
-                          bool *reboot_requested_out) {
+                          bool *reboot_requested_out,
+                          bool *coalesce_ok_out) {
     (void)peer_mac;
     if (send_ack_out) *send_ack_out = false;
     if (reboot_requested_out) *reboot_requested_out = false;
+    if (coalesce_ok_out) *coalesce_ok_out = false;
     if (!st || !data || len < 8 || !ack_out) return;
 
     memset(ack_out, 0, sizeof(*ack_out));
@@ -146,6 +156,17 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
 
     if (msg_type == (uint8_t)ESPNOW_OTA_MSG_BEGIN && len >= (int)sizeof(espnow_ota_begin_pkt_t)) {
         const espnow_ota_begin_pkt_t *b = (const espnow_ota_begin_pkt_t *)data;
+        /* Idempotent duplicate BEGIN: if already pre-erased for the exact same image, re-ACK without re-erasing */
+        if (st->active && st->written_bytes == 0U && st->expected_size == b->image_size &&
+            st->total_chunks == b->total_chunks &&
+            espnow_ota_sha256_equal(st->expected_sha256, b->sha256)) {
+            ESP_LOGW(TAG, "OTA BEGIN duplicate ignored (already pre-erased) -> re-ACK");
+            ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_OK;
+            ack_out->seq = 0U;
+            ack_out->next_offset = 0U;
+            if (send_ack_out) *send_ack_out = true;
+            return;
+        }
         if (st->active) {
             esp_ota_abort(st->handle);
             memset(st, 0, sizeof(*st));
@@ -154,7 +175,7 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
         const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
         if (!target) {
             abort_rx(st, ack_out, ESPNOW_OTA_ERR_FLASH, 0U);
-            *send_ack_out = true;
+            if (send_ack_out) *send_ack_out = true;
             return;
         }
         espnow_ota_err_t verr = espnow_ota_validate_begin(b, target->size, local_chip);
@@ -163,42 +184,52 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
                      espnow_ota_err_name(verr), (unsigned long)b->image_size,
                      (unsigned)b->chip_id, (unsigned)local_chip);
             abort_rx(st, ack_out, verr, 0U);
-            *send_ack_out = true;
+            if (send_ack_out) *send_ack_out = true;
             return;
         }
-        /* Sequential erase avoids multi-second flash stall inside BEGIN ACK window */
-        esp_err_t ferr = esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &st->handle);
+        /*
+         * Pre-erase exact image_size (rounded up to 4 KB by esp_ota_begin) in the RX worker
+         * task so esp_flash_erase_region() uses 64 KB block erase (0xD8) on 64 KB-aligned
+         * ota_0/ota_1 slots and subsequent esp_ota_write() calls perform zero erases.
+         */
+        int64_t t_erase0 = esp_timer_get_time();
+        esp_err_t ferr = esp_ota_begin(target, b->image_size, &st->handle);
+        int64_t erase_ms = (esp_timer_get_time() - t_erase0) / 1000LL;
         if (ferr != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(ferr));
             abort_rx(st, ack_out, ESPNOW_OTA_ERR_FLASH, 0U);
-            *send_ack_out = true;
+            if (send_ack_out) *send_ack_out = true;
             return;
         }
         st->active = true;
         st->first_chunk_checked = false;
         st->target_part = target;
         st->local_chip_id = local_chip;
+        st->peer_win_size = (b->window_size == 0U) ? 1U : espnow_ota_clamp_window(b->window_size);
         st->expected_size = b->image_size;
         st->written_bytes = 0U;
         st->expected_seq = 0U;
         st->total_chunks = b->total_chunks;
+        st->wbuf_len = 0U;
         memcpy(st->expected_sha256, b->sha256, ESPNOW_OTA_SHA256_LEN);
 
-        ESP_LOGI(TAG, "OTA BEGIN accepted: ver='%s' size=%lu chunks=%lu -> slot '%s'",
+        ESP_LOGI(TAG, "OTA BEGIN accepted: ver='%s' size=%lu chunks=%lu chunk=%u win=%u -> slot '%s' (pre-erase=%lldms)",
                  b->version, (unsigned long)b->image_size,
-                 (unsigned long)b->total_chunks, target->label);
+                 (unsigned long)b->total_chunks, (unsigned)b->chunk_size,
+                 (unsigned)st->peer_win_size, target->label, (long long)erase_ms);
         ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_OK;
         ack_out->seq = 0U;
         ack_out->next_offset = 0U;
-        *send_ack_out = true;
+        if (send_ack_out) *send_ack_out = true;
         return;
     }
 
-    if (msg_type == (uint8_t)ESPNOW_OTA_MSG_DATA && len >= (int)(sizeof(espnow_ota_data_pkt_t) - ESPNOW_OTA_CHUNK_MAX)) {
+    if (msg_type == (uint8_t)ESPNOW_OTA_MSG_DATA &&
+        len >= (int)offsetof(espnow_ota_data_pkt_t, payload)) {
         const espnow_ota_data_pkt_t *d = (const espnow_ota_data_pkt_t *)data;
         if (!st->active) {
             abort_rx(st, ack_out, ESPNOW_OTA_ERR_STATE, d->seq);
-            *send_ack_out = true;
+            if (send_ack_out) *send_ack_out = true;
             return;
         }
         if (d->payload_len == 0U || d->payload_len > ESPNOW_OTA_CHUNK_MAX ||
@@ -212,17 +243,15 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
             ack_out->err_code = (uint8_t)ESPNOW_OTA_ERR_HASH;
             ack_out->seq = st->expected_seq;
             ack_out->next_offset = st->written_bytes;
-            *send_ack_out = true;
+            if (send_ack_out) *send_ack_out = true;
             return;
         }
         if (d->seq < st->expected_seq) {
-            /* Duplicate already-written chunk: re-ack current progress */
-            ESP_LOGW(TAG, "OTA RX dup chunk %" PRIu32 " (exp=%" PRIu32 ", off=%" PRIu32 ") -> re-ACK",
-                     d->seq, st->expected_seq, st->written_bytes);
+            /* Duplicate already-written chunk: re-ack current cumulative progress */
             ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_OK;
-            ack_out->seq = d->seq;
+            ack_out->seq = (st->expected_seq > 0U) ? (st->expected_seq - 1U) : 0U;
             ack_out->next_offset = st->written_bytes;
-            *send_ack_out = true;
+            if (send_ack_out) *send_ack_out = true;
             return;
         }
         if (d->seq > st->expected_seq || d->offset != st->written_bytes) {
@@ -232,7 +261,7 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
             ack_out->err_code = (uint8_t)ESPNOW_OTA_ERR_OFFSET;
             ack_out->seq = st->expected_seq;
             ack_out->next_offset = st->written_bytes;
-            *send_ack_out = true;
+            if (send_ack_out) *send_ack_out = true;
             return;
         }
         if (!st->first_chunk_checked && d->offset == 0U) {
@@ -240,20 +269,44 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
             if (herr != ESPNOW_OTA_ERR_NONE) {
                 ESP_LOGE(TAG, "OTA image header rejected: %s", espnow_ota_err_name(herr));
                 abort_rx(st, ack_out, herr, d->seq);
-                *send_ack_out = true;
+                if (send_ack_out) *send_ack_out = true;
                 return;
             }
             st->first_chunk_checked = true;
         }
-        esp_err_t werr = esp_ota_write(st->handle, d->payload, d->payload_len);
-        if (werr != ESP_OK) {
-            ESP_LOGE(TAG, "esp_ota_write failed at %lu: %s", (unsigned long)d->offset, esp_err_to_name(werr));
-            abort_rx(st, ack_out, ESPNOW_OTA_ERR_FLASH, d->seq);
-            *send_ack_out = true;
-            return;
+        /* Stage into 4 KB aligned DRAM buffer to cut SPI flash write & cache-disable cycles ~3x */
+        const uint8_t *src_p = d->payload;
+        uint16_t rem_p = d->payload_len;
+        while (rem_p > 0U) {
+            uint16_t space = (uint16_t)(sizeof(s_rx_wbuf) - st->wbuf_len);
+            uint16_t take = (rem_p < space) ? rem_p : space;
+            memcpy(s_rx_wbuf + st->wbuf_len, src_p, take);
+            st->wbuf_len = (uint16_t)(st->wbuf_len + take);
+            src_p += take;
+            rem_p = (uint16_t)(rem_p - take);
+            if (st->wbuf_len == sizeof(s_rx_wbuf)) {
+                esp_err_t werr = esp_ota_write(st->handle, s_rx_wbuf, st->wbuf_len);
+                if (werr != ESP_OK) {
+                    ESP_LOGE(TAG, "esp_ota_write failed at %lu: %s", (unsigned long)d->offset, esp_err_to_name(werr));
+                    abort_rx(st, ack_out, ESPNOW_OTA_ERR_FLASH, d->seq);
+                    if (send_ack_out) *send_ack_out = true;
+                    return;
+                }
+                st->wbuf_len = 0U;
+            }
         }
         st->written_bytes += d->payload_len;
         st->expected_seq++;
+        if (st->written_bytes == st->expected_size && st->wbuf_len > 0U) {
+            esp_err_t werr = esp_ota_write(st->handle, s_rx_wbuf, st->wbuf_len);
+            if (werr != ESP_OK) {
+                ESP_LOGE(TAG, "esp_ota_write final flush failed: %s", esp_err_to_name(werr));
+                abort_rx(st, ack_out, ESPNOW_OTA_ERR_FLASH, d->seq);
+                if (send_ack_out) *send_ack_out = true;
+                return;
+            }
+            st->wbuf_len = 0U;
+        }
         if ((st->expected_seq & 0x3FU) == 0U || st->written_bytes == st->expected_size) {
             ESP_LOGI(TAG, "OTA RX progress: %" PRIu32 "/%" PRIu32 " KB (chunk %" PRIu32 "/%" PRIu32 ")",
                      st->written_bytes / 1024U, st->expected_size / 1024U,
@@ -262,7 +315,10 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
         ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_OK;
         ack_out->seq = d->seq;
         ack_out->next_offset = st->written_bytes;
-        *send_ack_out = true;
+        if (send_ack_out) *send_ack_out = true;
+        if (coalesce_ok_out) {
+            *coalesce_ok_out = (st->peer_win_size > 1U) && (st->written_bytes < st->expected_size);
+        }
         return;
     }
 
@@ -270,7 +326,7 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
         const espnow_ota_commit_pkt_t *c = (const espnow_ota_commit_pkt_t *)data;
         if (!st->active || st->written_bytes != st->expected_size || c->image_size != st->expected_size) {
             abort_rx(st, ack_out, ESPNOW_OTA_ERR_SIZE, st->expected_seq);
-            *send_ack_out = true;
+            if (send_ack_out) *send_ack_out = true;
             return;
         }
         esp_err_t eerr = esp_ota_end(st->handle);
@@ -280,18 +336,21 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
             memset(st, 0, sizeof(*st));
             ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_REJECT;
             ack_out->err_code = (uint8_t)ESPNOW_OTA_ERR_FLASH;
-            *send_ack_out = true;
+            if (send_ack_out) *send_ack_out = true;
             return;
         }
+        int64_t t_sha0 = esp_timer_get_time();
         uint8_t actual_sha[ESPNOW_OTA_SHA256_LEN];
-        if (verify_partition_sha256(st->target_part, st->expected_size, actual_sha) != ESP_OK ||
+        esp_err_t sha_err = verify_partition_sha256(st->target_part, st->expected_size, actual_sha);
+        int64_t sha_ms = (esp_timer_get_time() - t_sha0) / 1000LL;
+        if (sha_err != ESP_OK ||
             !espnow_ota_sha256_equal(actual_sha, st->expected_sha256) ||
             !espnow_ota_sha256_equal(c->sha256, st->expected_sha256)) {
             ESP_LOGE(TAG, "OTA SHA-256 verification failed -> keeping active boot slot");
             memset(st, 0, sizeof(*st));
             ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_REJECT;
             ack_out->err_code = (uint8_t)ESPNOW_OTA_ERR_HASH;
-            *send_ack_out = true;
+            if (send_ack_out) *send_ack_out = true;
             return;
         }
         esp_err_t serr = esp_ota_set_boot_partition(st->target_part);
@@ -300,33 +359,57 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
             memset(st, 0, sizeof(*st));
             ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_REJECT;
             ack_out->err_code = (uint8_t)ESPNOW_OTA_ERR_FLASH;
-            *send_ack_out = true;
+            if (send_ack_out) *send_ack_out = true;
             return;
         }
         uint32_t final_seq = st->expected_seq;
-        ESP_LOGI(TAG, "OTA COMMIT verified OK -> boot partition switched to '%s' (rebooting)", st->target_part->label);
+        ESP_LOGI(TAG, "OTA COMMIT verified OK (sha256=%lldms) -> boot partition switched to '%s' (rebooting)", (long long)sha_ms, st->target_part->label);
         memset(st, 0, sizeof(*st));
         ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_OK;
         ack_out->seq = final_seq;
         ack_out->next_offset = c->image_size;
-        *send_ack_out = true;
-        *reboot_requested_out = true;
+        if (send_ack_out) *send_ack_out = true;
+        if (reboot_requested_out) *reboot_requested_out = true;
         return;
     }
 
     if (msg_type == (uint8_t)ESPNOW_OTA_MSG_ABORT) {
         abort_rx(st, ack_out, ESPNOW_OTA_ERR_STATE, st->expected_seq);
-        *send_ack_out = true;
+        if (send_ack_out) *send_ack_out = true;
     }
 }
 
-
 void ota_mgr_tx_on_ack(ota_mgr_tx_state_t *st, const uint8_t *data, int len) {
-    if (!st || !data || len < (int)sizeof(espnow_ota_ack_pkt_t)) return;
-    const espnow_ota_ack_pkt_t *ack = (const espnow_ota_ack_pkt_t *)data;
-    if (ack->magic != ESPNOW_OTA_MAGIC || ack->msg_type != (uint8_t)ESPNOW_OTA_MSG_ACK) return;
-    st->last_ack = *ack;
-    st->got_ack = true;
+    if (!st || !data || len < (int)offsetof(espnow_ota_ack_pkt_t, sack_mask)) return;
+    espnow_ota_ack_pkt_t ack = {0};
+    size_t copy_len = ((size_t)len < sizeof(ack)) ? (size_t)len : sizeof(ack);
+    memcpy(&ack, data, copy_len);
+    if (ack.magic != ESPNOW_OTA_MAGIC || ack.msg_type != (uint8_t)ESPNOW_OTA_MSG_ACK) return;
+
+    portENTER_CRITICAL(&s_tx_ack_mux);
+    /* Preserve REJECT or RETRY or any advancing next_offset without losing newer progress */
+    bool replace = !st->got_ack ||
+                   ack.status == (uint8_t)ESPNOW_OTA_STATUS_REJECT ||
+                   (st->last_ack.status != (uint8_t)ESPNOW_OTA_STATUS_REJECT &&
+                    (ack.next_offset >= st->last_ack.next_offset ||
+                     ack.status == (uint8_t)ESPNOW_OTA_STATUS_RETRY));
+    if (replace) {
+        st->last_ack = ack;
+        st->got_ack = true;
+    }
+    portEXIT_CRITICAL(&s_tx_ack_mux);
+}
+
+static bool pop_pending_ack(ota_mgr_tx_state_t *st, espnow_ota_ack_pkt_t *out) {
+    bool got = false;
+    portENTER_CRITICAL(&s_tx_ack_mux);
+    if (st->got_ack) {
+        *out = st->last_ack;
+        st->got_ack = false;
+        got = true;
+    }
+    portEXIT_CRITICAL(&s_tx_ack_mux);
+    return got;
 }
 
 void ota_mgr_tx_request_abort(ota_mgr_tx_state_t *st) {
@@ -334,14 +417,20 @@ void ota_mgr_tx_request_abort(ota_mgr_tx_state_t *st) {
     st->abort_requested = true;
 }
 
+static void tx_cleanup_window(ota_mgr_tx_state_t *st) {
+    if (st && st->win) {
+        free(st->win);
+        st->win = NULL;
+    }
+}
+
 static esp_err_t wait_for_ota_ack(ota_mgr_tx_state_t *st, uint32_t expected_seq,
-                                   uint32_t timeout_ms, espnow_ota_ack_pkt_t *out) {
+                                  uint32_t timeout_ms, espnow_ota_ack_pkt_t *out) {
     uint32_t waited = 0U;
     while (waited < timeout_ms) {
         if (st->abort_requested) return ESP_ERR_INVALID_STATE;
-        if (st->got_ack) {
-            espnow_ota_ack_pkt_t a = st->last_ack;
-            st->got_ack = false;
+        espnow_ota_ack_pkt_t a;
+        if (pop_pending_ack(st, &a)) {
             if (a.seq == expected_seq ||
                 a.status == (uint8_t)ESPNOW_OTA_STATUS_REJECT ||
                 a.status == (uint8_t)ESPNOW_OTA_STATUS_RETRY) {
@@ -355,33 +444,72 @@ static esp_err_t wait_for_ota_ack(ota_mgr_tx_state_t *st, uint32_t expected_seq,
     return ESP_ERR_TIMEOUT;
 }
 
-esp_err_t ota_mgr_tx_begin(ota_mgr_tx_state_t *st,
-                           const uint8_t peer_mac[6],
-                           uint16_t target_chip_id,
-                           uint32_t image_size,
-                           uint16_t chunk_size,
-                           const uint8_t sha256[ESPNOW_OTA_SHA256_LEN],
-                           const char *version_label) {
+static esp_err_t send_slot_wire(ota_mgr_tx_state_t *st, espnow_ota_tx_slot_t *slot) {
+    s_tx_pkt.magic = ESPNOW_OTA_MAGIC;
+    s_tx_pkt.msg_type = (uint8_t)ESPNOW_OTA_MSG_DATA;
+    s_tx_pkt.reserved = 0U;
+    s_tx_pkt.payload_len = slot->payload_len;
+    s_tx_pkt.seq = slot->seq;
+    s_tx_pkt.offset = slot->offset;
+    s_tx_pkt.crc32 = slot->crc32;
+    memcpy(s_tx_pkt.payload, slot->payload, slot->payload_len);
+    size_t wire_len = offsetof(espnow_ota_data_pkt_t, payload) + slot->payload_len;
+
+    for (int tries = 0; tries < 10; tries++) {
+        esp_err_t serr = esp_now_send(st->peer_mac, (const uint8_t *)&s_tx_pkt, wire_len);
+        if (serr == ESP_OK) {
+            slot->last_tx_us = esp_timer_get_time();
+            return ESP_OK;
+        }
+        if (serr == ESP_ERR_ESPNOW_NO_MEM) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        ESP_LOGW(TAG, "OTA TX chunk %" PRIu32 " esp_now_send err=%s", slot->seq, esp_err_to_name(serr));
+        return serr;
+    }
+    return ESP_ERR_ESPNOW_NO_MEM;
+}
+
+esp_err_t ota_mgr_tx_begin_ex(ota_mgr_tx_state_t *st,
+                              const uint8_t peer_mac[6],
+                              uint16_t target_chip_id,
+                              uint32_t image_size,
+                              uint16_t chunk_size,
+                              uint8_t window_size,
+                              const uint8_t sha256[ESPNOW_OTA_SHA256_LEN],
+                              const char *version_label) {
     if (!st || !peer_mac || !sha256 || image_size == 0U ||
         chunk_size == 0U || chunk_size > ESPNOW_OTA_CHUNK_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
 
+    tx_cleanup_window(st);
     memset(st, 0, sizeof(*st));
+
+    uint8_t eff_win = espnow_ota_clamp_window(window_size);
+    st->win = (espnow_ota_tx_win_t *)calloc(1, sizeof(espnow_ota_tx_win_t));
+    if (!st->win) {
+        ESP_LOGE(TAG, "OTA TX window alloc failed (%u B)", (unsigned)sizeof(espnow_ota_tx_win_t));
+        return ESP_ERR_NO_MEM;
+    }
+    espnow_ota_tx_win_init(st->win, chunk_size, eff_win);
+
     st->active = true;
     memcpy(st->peer_mac, peer_mac, 6);
     st->chip_id = target_chip_id;
     st->chunk_size = chunk_size;
+    st->window_size = eff_win;
+    st->rx_free = ESPNOW_OTA_RX_RING_DEPTH;
     st->image_size = image_size;
     st->total_chunks = (image_size + (uint32_t)chunk_size - 1U) / (uint32_t)chunk_size;
-    st->sent_bytes = 0U;
-    st->next_seq = 0U;
     memcpy(st->sha256, sha256, ESPNOW_OTA_SHA256_LEN);
     snprintf(st->version, sizeof(st->version), "%s", version_label ? version_label : "espnow-ota");
 
     espnow_ota_begin_pkt_t begin = {
         .magic = ESPNOW_OTA_MAGIC,
         .msg_type = (uint8_t)ESPNOW_OTA_MSG_BEGIN,
+        .window_size = eff_win,
         .chip_id = st->chip_id,
         .chunk_size = st->chunk_size,
         .image_size = st->image_size,
@@ -391,22 +519,179 @@ esp_err_t ota_mgr_tx_begin(ota_mgr_tx_state_t *st,
     snprintf(begin.version, sizeof(begin.version), "%s", st->version);
 
     espnow_ota_ack_pkt_t ack = {0};
-    for (int attempt = 0; attempt < 5 && !st->abort_requested; attempt++) {
+    /* Allow up to 5 s per BEGIN attempt for RX 64 KB block pre-erase (3 attempts = 15 s max) */
+    for (int attempt = 0; attempt < 3 && !st->abort_requested; attempt++) {
+        portENTER_CRITICAL(&s_tx_ack_mux);
         st->got_ack = false;
+        portEXIT_CRITICAL(&s_tx_ack_mux);
         esp_now_send(peer_mac, (const uint8_t *)&begin, sizeof(begin));
-        if (wait_for_ota_ack(st, 0U, 500U, &ack) == ESP_OK) {
+        if (wait_for_ota_ack(st, 0U, 5000U, &ack) == ESP_OK) {
             if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_REJECT) {
                 ESP_LOGE(TAG, "OTA BEGIN rejected by peer: err=%s",
                          espnow_ota_err_name((espnow_ota_err_t)ack.err_code));
                 st->active = false;
+                tx_cleanup_window(st);
                 return ESP_ERR_INVALID_STATE;
             }
+            if (ack.rx_free > 0U) {
+                st->rx_free = ack.rx_free;
+                espnow_ota_tx_win_set_rx_free(st->win, ack.rx_free);
+            }
+            ESP_LOGI(TAG, "OTA TX BEGIN ok: size=%" PRIu32 " chunk=%u max_win=%u cwnd=%u rx_free=%u",
+                     st->image_size, (unsigned)st->chunk_size, (unsigned)st->window_size,
+                     (unsigned)st->win->cwnd, (unsigned)st->rx_free);
             return ESP_OK;
         }
     }
     ESP_LOGE(TAG, "OTA BEGIN timed out");
     st->active = false;
+    tx_cleanup_window(st);
     return ESP_ERR_TIMEOUT;
+}
+
+esp_err_t ota_mgr_tx_begin(ota_mgr_tx_state_t *st,
+                           const uint8_t peer_mac[6],
+                           uint16_t target_chip_id,
+                           uint32_t image_size,
+                           uint16_t chunk_size,
+                           const uint8_t sha256[ESPNOW_OTA_SHA256_LEN],
+                           const char *version_label) {
+    return ota_mgr_tx_begin_ex(st, peer_mac, target_chip_id, image_size,
+                               chunk_size, 1U, sha256, version_label);
+}
+
+esp_err_t ota_mgr_tx_poll(ota_mgr_tx_state_t *st,
+                          uint32_t *acked_seq_out,
+                          uint32_t *acked_off_out,
+                          bool *advanced_out) {
+    if (advanced_out) *advanced_out = false;
+    if (!st || !st->active || !st->win) return ESP_ERR_INVALID_STATE;
+    if (st->abort_requested) return ESP_ERR_INVALID_STATE;
+
+    bool got_nack = false;
+    espnow_ota_ack_pkt_t ack;
+    if (pop_pending_ack(st, &ack)) {
+        if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_REJECT) {
+            ESP_LOGE(TAG, "OTA TX rejected by peer: err=%s seq=%" PRIu32,
+                     espnow_ota_err_name((espnow_ota_err_t)ack.err_code), ack.seq);
+            st->active = false;
+            tx_cleanup_window(st);
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (ack.rx_free > 0U || ack.status == (uint8_t)ESPNOW_OTA_STATUS_RETRY) {
+            st->rx_free = ack.rx_free;
+            espnow_ota_tx_win_set_rx_free(st->win, ack.rx_free);
+        }
+        uint32_t retired = espnow_ota_tx_win_on_ack(st->win, ack.next_offset, ack.sack_mask);
+        if (retired > 0U) {
+            uint32_t prev_ack_seq = st->acked_seq;
+            st->acked_seq = st->win->base_seq;
+            st->acked_bytes = st->win->acked_bytes;
+            if (advanced_out) *advanced_out = true;
+            if (((prev_ack_seq >> 6) != (st->acked_seq >> 6)) || st->acked_bytes == st->image_size) {
+                ESP_LOGI(TAG, "OTA TX progress: %" PRIu32 "/%" PRIu32 " KB (chunk %" PRIu32 "/%" PRIu32 ", cwnd=%u, rtx=%" PRIu32 ")",
+                         st->acked_bytes / 1024U, st->image_size / 1024U,
+                         st->acked_seq, st->total_chunks, (unsigned)st->win->cwnd, st->retransmits);
+            }
+        }
+        if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_RETRY) {
+            got_nack = true;
+            ESP_LOGW(TAG, "OTA TX NACK err=%s rx_seq=%" PRIu32 " rx_off=%" PRIu32 " (in_flight=%" PRIu32 ")",
+                     espnow_ota_err_name((espnow_ota_err_t)ack.err_code),
+                     ack.seq, ack.next_offset, espnow_ota_tx_win_in_flight(st->win));
+        }
+    }
+
+    int64_t now_us = esp_timer_get_time();
+    if (got_nack) {
+        espnow_ota_tx_win_on_loss(st->win, now_us);
+    }
+    espnow_ota_tx_slot_t *retry_slot = espnow_ota_tx_win_next_retry(
+        st->win, now_us, OTA_TX_RTO_US, got_nack, OTA_TX_NACK_GAP_US);
+    if (retry_slot) {
+        if (!got_nack && (now_us - retry_slot->last_tx_us) >= OTA_TX_RTO_US) {
+            espnow_ota_tx_win_on_loss(st->win, now_us);
+        }
+        if (retry_slot->retries >= OTA_TX_MAX_RETRIES) {
+            ESP_LOGE(TAG, "OTA chunk %" PRIu32 " exceeded %u retries -> aborting",
+                     retry_slot->seq, (unsigned)OTA_TX_MAX_RETRIES);
+            ota_mgr_tx_abort(st);
+            return ESP_ERR_TIMEOUT;
+        }
+        retry_slot->retries++;
+        st->retransmits++;
+        ESP_LOGW(TAG, "OTA TX retransmit chunk %" PRIu32 " (%s, cwnd=%u, retry %u/%u)",
+                 retry_slot->seq, got_nack ? "NACK" : "RTO",
+                 (unsigned)st->win->cwnd, (unsigned)retry_slot->retries, (unsigned)OTA_TX_MAX_RETRIES);
+        (void)send_slot_wire(st, retry_slot);
+    }
+
+    if (acked_seq_out) *acked_seq_out = st->acked_seq;
+    if (acked_off_out) *acked_off_out = st->acked_bytes;
+    return ESP_OK;
+}
+
+esp_err_t ota_mgr_tx_send_pipelined(ota_mgr_tx_state_t *st,
+                                    uint32_t seq,
+                                    const uint8_t *payload,
+                                    uint16_t payload_len,
+                                    uint32_t crc32,
+                                    uint32_t *acked_seq_out,
+                                    uint32_t *acked_off_out,
+                                    bool *advanced_out) {
+    if (advanced_out) *advanced_out = false;
+    if (!st || !st->active || !st->win || !payload || payload_len == 0U || payload_len > st->chunk_size) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (seq != st->win->next_seq) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    bool any_adv = false;
+    while (!espnow_ota_tx_win_can_push(st->win)) {
+        bool adv = false;
+        esp_err_t perr = ota_mgr_tx_poll(st, acked_seq_out, acked_off_out, &adv);
+        if (perr != ESP_OK) return perr;
+        if (adv) any_adv = true;
+        if (!espnow_ota_tx_win_can_push(st->win)) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+    }
+
+    int64_t now_us = esp_timer_get_time();
+    espnow_ota_tx_slot_t *slot = espnow_ota_tx_win_push(
+        st->win, seq, payload, payload_len, crc32, now_us);
+    if (!slot) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    st->sent_bytes = st->win->pushed_bytes;
+    st->next_seq = st->win->next_seq;
+
+    esp_err_t serr = send_slot_wire(st, slot);
+    if (serr != ESP_OK && serr != ESP_ERR_ESPNOW_NO_MEM) {
+        return serr;
+    }
+
+    /* Quick non-blocking poll to harvest any already-arrived ACK */
+    bool adv2 = false;
+    esp_err_t perr = ota_mgr_tx_poll(st, acked_seq_out, acked_off_out, &adv2);
+    if (perr != ESP_OK) return perr;
+    if (advanced_out) *advanced_out = any_adv || adv2;
+    return ESP_OK;
+}
+
+esp_err_t ota_mgr_tx_flush(ota_mgr_tx_state_t *st,
+                           uint32_t *acked_seq_out,
+                           uint32_t *acked_off_out) {
+    if (!st || !st->active || !st->win) return ESP_ERR_INVALID_STATE;
+    while (espnow_ota_tx_win_in_flight(st->win) > 0U) {
+        esp_err_t perr = ota_mgr_tx_poll(st, acked_seq_out, acked_off_out, NULL);
+        if (perr != ESP_OK) return perr;
+        if (espnow_ota_tx_win_in_flight(st->win) > 0U) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+    }
+    return ESP_OK;
 }
 
 esp_err_t ota_mgr_tx_send_chunk(ota_mgr_tx_state_t *st,
@@ -414,68 +699,32 @@ esp_err_t ota_mgr_tx_send_chunk(ota_mgr_tx_state_t *st,
                                 const uint8_t *payload,
                                 uint16_t payload_len,
                                 uint32_t *next_offset_out) {
-    if (!st || !st->active || !payload || payload_len == 0U || payload_len > st->chunk_size) {
+    if (!st || !st->active || !st->win || !payload || payload_len == 0U || payload_len > st->chunk_size) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (seq != st->next_seq) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    s_tx_pkt.magic = ESPNOW_OTA_MAGIC;
-    s_tx_pkt.msg_type = (uint8_t)ESPNOW_OTA_MSG_DATA;
-    s_tx_pkt.reserved = 0U;
-    s_tx_pkt.payload_len = payload_len;
-    s_tx_pkt.seq = seq;
-    s_tx_pkt.offset = st->sent_bytes;
-    s_tx_pkt.crc32 = espnow_ota_crc32(payload, payload_len);
-    memcpy(s_tx_pkt.payload, payload, payload_len);
-    size_t wire_len = offsetof(espnow_ota_data_pkt_t, payload) + payload_len;
-
-    espnow_ota_ack_pkt_t ack = {0};
-    for (int retry = 0; retry < 8 && !st->abort_requested; retry++) {
-        st->got_ack = false;
-        esp_err_t serr = esp_now_send(st->peer_mac, (const uint8_t *)&s_tx_pkt, wire_len);
-        if (serr != ESP_OK) {
-            ESP_LOGW(TAG, "OTA TX chunk %" PRIu32 " esp_now_send err=%s (retry %d/8)",
-                     seq, esp_err_to_name(serr), retry + 1);
-            vTaskDelay(pdMS_TO_TICKS(15));
-            continue;
-        }
-        esp_err_t werr = wait_for_ota_ack(st, seq, 350U, &ack);
-        if (werr == ESP_OK) {
-            if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_REJECT) {
-                ESP_LOGE(TAG, "OTA chunk %" PRIu32 " rejected: %s",
-                         seq, espnow_ota_err_name((espnow_ota_err_t)ack.err_code));
-                st->active = false;
-                return ESP_ERR_INVALID_STATE;
-            }
-            if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_OK &&
-                ack.next_offset >= st->sent_bytes + payload_len) {
-                st->sent_bytes += payload_len;
-                st->next_seq++;
-                if ((st->next_seq & 0x3FU) == 0U || st->sent_bytes == st->image_size) {
-                    ESP_LOGI(TAG, "OTA TX progress: %" PRIu32 "/%" PRIu32 " KB (chunk %" PRIu32 "/%" PRIu32 ")",
-                             st->sent_bytes / 1024U, st->image_size / 1024U,
-                             st->next_seq, st->total_chunks);
-                }
-                if (next_offset_out) *next_offset_out = st->sent_bytes;
-                return ESP_OK;
-            }
-            ESP_LOGW(TAG, "OTA TX chunk %" PRIu32 " NACK status=%u err=%s rx_seq=%" PRIu32 " rx_off=%" PRIu32 " (retry %d/8)",
-                     seq, (unsigned)ack.status, espnow_ota_err_name((espnow_ota_err_t)ack.err_code),
-                     ack.seq, ack.next_offset, retry + 1);
-        } else {
-            ESP_LOGW(TAG, "OTA TX chunk %" PRIu32 " ACK timeout (retry %d/8)", seq, retry + 1);
-        }
-    }
-    ESP_LOGE(TAG, "OTA chunk %" PRIu32 " failed after 8 retries", seq);
-    return ESP_ERR_TIMEOUT;
+    uint32_t crc = espnow_ota_crc32(payload, payload_len);
+    esp_err_t err = ota_mgr_tx_send_pipelined(st, seq, payload, payload_len, crc, NULL, NULL, NULL);
+    if (err != ESP_OK) return err;
+    err = ota_mgr_tx_flush(st, NULL, next_offset_out);
+    return err;
 }
 
 esp_err_t ota_mgr_tx_commit(ota_mgr_tx_state_t *st) {
-    if (!st || !st->active || st->sent_bytes != st->image_size) {
+    if (!st || !st->active || !st->win) {
         return ESP_ERR_INVALID_STATE;
     }
+    esp_err_t ferr = ota_mgr_tx_flush(st, NULL, NULL);
+    if (ferr != ESP_OK) {
+        ota_mgr_tx_abort(st);
+        return ferr;
+    }
+    if (st->acked_bytes != st->image_size) {
+        ESP_LOGE(TAG, "OTA COMMIT size mismatch: acked=%" PRIu32 " expected=%" PRIu32,
+                 st->acked_bytes, st->image_size);
+        ota_mgr_tx_abort(st);
+        return ESP_ERR_INVALID_STATE;
+    }
+
     espnow_ota_commit_pkt_t commit = {
         .magic = ESPNOW_OTA_MAGIC,
         .msg_type = (uint8_t)ESPNOW_OTA_MSG_COMMIT,
@@ -484,13 +733,17 @@ esp_err_t ota_mgr_tx_commit(ota_mgr_tx_state_t *st) {
     memcpy(commit.sha256, st->sha256, ESPNOW_OTA_SHA256_LEN);
 
     espnow_ota_ack_pkt_t ack = {0};
+    uint32_t final_seq = st->next_seq;
     for (int attempt = 0; attempt < 5; attempt++) {
+        portENTER_CRITICAL(&s_tx_ack_mux);
         st->got_ack = false;
+        portEXIT_CRITICAL(&s_tx_ack_mux);
         esp_now_send(st->peer_mac, (const uint8_t *)&commit, sizeof(commit));
-        if (wait_for_ota_ack(st, st->next_seq, 2500U, &ack) == ESP_OK) {
+        if (wait_for_ota_ack(st, final_seq, 2500U, &ack) == ESP_OK) {
             st->active = false;
+            tx_cleanup_window(st);
             if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_OK) {
-                ESP_LOGI(TAG, "OTA COMMIT verified by peer");
+                ESP_LOGI(TAG, "OTA COMMIT verified by peer (rtx=%" PRIu32 ")", st->retransmits);
                 return ESP_OK;
             }
             ESP_LOGE(TAG, "OTA COMMIT rejected by peer: %s",
@@ -499,6 +752,7 @@ esp_err_t ota_mgr_tx_commit(ota_mgr_tx_state_t *st) {
         }
     }
     st->active = false;
+    tx_cleanup_window(st);
     return ESP_ERR_TIMEOUT;
 }
 
@@ -513,6 +767,7 @@ void ota_mgr_tx_abort(ota_mgr_tx_state_t *st) {
         esp_now_send(st->peer_mac, (const uint8_t *)&abort_pkt, sizeof(abort_pkt));
         st->active = false;
     }
+    tx_cleanup_window(st);
 }
 
 esp_err_t ota_mgr_tx_send_running_image(ota_mgr_tx_state_t *st,
@@ -528,12 +783,13 @@ esp_err_t ota_mgr_tx_send_running_image(ota_mgr_tx_state_t *st,
         return ESP_FAIL;
     }
 
-    esp_err_t err = ota_mgr_tx_begin(st, peer_mac, detect_local_chip_id(),
-                                     img_size, (uint16_t)ESPNOW_OTA_CHUNK_MAX,
-                                     sha, version_label ? version_label : "running");
+    esp_err_t err = ota_mgr_tx_begin_ex(st, peer_mac, detect_local_chip_id(),
+                                        img_size, (uint16_t)ESPNOW_OTA_CHUNK_MAX,
+                                        (uint8_t)ESPNOW_OTA_WIN_DEFAULT,
+                                        sha, version_label ? version_label : "running");
     if (err != ESP_OK) return err;
 
-    uint8_t chunk[ESPNOW_OTA_CHUNK_MAX];
+    static uint8_t chunk[ESPNOW_OTA_CHUNK_MAX];
     while (st->sent_bytes < img_size && !st->abort_requested) {
         uint16_t n = (img_size - st->sent_bytes > st->chunk_size)
                          ? st->chunk_size
@@ -542,14 +798,11 @@ esp_err_t ota_mgr_tx_send_running_image(ota_mgr_tx_state_t *st,
             ota_mgr_tx_abort(st);
             return ESP_FAIL;
         }
-        err = ota_mgr_tx_send_chunk(st, st->next_seq, chunk, n, NULL);
+        uint32_t crc = espnow_ota_crc32(chunk, n);
+        err = ota_mgr_tx_send_pipelined(st, st->next_seq, chunk, n, crc, NULL, NULL, NULL);
         if (err != ESP_OK) {
             ota_mgr_tx_abort(st);
             return err;
-        }
-        if ((st->next_seq & 0x3FU) == 0U || st->sent_bytes == img_size) {
-            ESP_LOGI(TAG, "OTA TX progress: %" PRIu32 "/%" PRIu32 " KB",
-                     st->sent_bytes / 1024U, img_size / 1024U);
         }
     }
 

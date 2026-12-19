@@ -16,6 +16,13 @@ uint32_t espnow_ota_crc32(const uint8_t *data, size_t len) {
     return ~crc;
 }
 
+uint32_t espnow_ota_aligned_erase_size(uint32_t image_size) {
+    if (image_size == 0U || image_size > (UINT32_MAX - (ESPNOW_OTA_FLASH_SEC_SZ - 1U))) {
+        return 0U;
+    }
+    return (image_size + (ESPNOW_OTA_FLASH_SEC_SZ - 1U)) & ~(ESPNOW_OTA_FLASH_SEC_SZ - 1U);
+}
+
 espnow_ota_err_t espnow_ota_validate_begin(const espnow_ota_begin_pkt_t *pkt,
                                            uint32_t partition_size,
                                            uint16_t local_chip_id) {
@@ -23,7 +30,8 @@ espnow_ota_err_t espnow_ota_validate_begin(const espnow_ota_begin_pkt_t *pkt,
     if (pkt->magic != ESPNOW_OTA_MAGIC || pkt->msg_type != (uint8_t)ESPNOW_OTA_MSG_BEGIN) {
         return ESPNOW_OTA_ERR_MAGIC;
     }
-    if (pkt->image_size == 0U || partition_size == 0U || pkt->image_size > partition_size) {
+    uint32_t erase_sz = espnow_ota_aligned_erase_size(pkt->image_size);
+    if (erase_sz == 0U || partition_size == 0U || erase_sz > partition_size) {
         return ESPNOW_OTA_ERR_SIZE;
     }
     if (pkt->chunk_size == 0U || pkt->chunk_size > ESPNOW_OTA_CHUNK_MAX) {
@@ -142,6 +150,12 @@ const char *espnow_ota_err_name(espnow_ota_err_t err) {
     }
 }
 
+uint8_t espnow_ota_clamp_window(uint32_t requested) {
+    if (requested == 0U) return (uint8_t)ESPNOW_OTA_WIN_DEFAULT;
+    if (requested > ESPNOW_OTA_WIN_MAX) return (uint8_t)ESPNOW_OTA_WIN_MAX;
+    return (uint8_t)requested;
+}
+
 void espnow_ota_rx_ring_init(espnow_ota_rx_ring_t *r) {
     if (!r) return;
     memset(r, 0, sizeof(*r));
@@ -173,4 +187,155 @@ bool espnow_ota_rx_ring_pop(espnow_ota_rx_ring_t *r, espnow_ota_rx_item_t *out) 
     r->head = (uint8_t)((r->head + 1U) % ESPNOW_OTA_RX_RING_DEPTH);
     r->count--;
     return true;
+}
+
+uint16_t espnow_ota_rx_ring_free(const espnow_ota_rx_ring_t *r) {
+    if (!r || r->count >= ESPNOW_OTA_RX_RING_DEPTH) return 0U;
+    return (uint16_t)(ESPNOW_OTA_RX_RING_DEPTH - r->count);
+}
+
+void espnow_ota_tx_win_init(espnow_ota_tx_win_t *w, uint16_t chunk_size, uint8_t win_size) {
+    if (!w) return;
+    memset(w, 0, sizeof(*w));
+    w->chunk_size = (chunk_size == 0U || chunk_size > ESPNOW_OTA_CHUNK_MAX)
+                        ? (uint16_t)ESPNOW_OTA_CHUNK_MAX
+                        : chunk_size;
+    w->win_size = espnow_ota_clamp_window(win_size);
+    /* Start conservatively at min(ESPNOW_OTA_WIN_DEFAULT, win_size); AIMD grows on clean ACKs */
+    w->cwnd = (w->win_size < ESPNOW_OTA_WIN_DEFAULT) ? w->win_size : (uint8_t)ESPNOW_OTA_WIN_DEFAULT;
+    w->ssthresh = w->win_size;
+    w->rx_free = (uint16_t)ESPNOW_OTA_RX_RING_DEPTH;
+}
+
+void espnow_ota_tx_win_set_rx_free(espnow_ota_tx_win_t *w, uint16_t rx_free) {
+    if (!w) return;
+    w->rx_free = rx_free;
+}
+
+uint32_t espnow_ota_tx_win_eff_window(const espnow_ota_tx_win_t *w) {
+    if (!w) return 0U;
+    uint32_t lim = (w->cwnd < w->win_size) ? (uint32_t)w->cwnd : (uint32_t)w->win_size;
+    if (lim == 0U) lim = 1U;
+    /* Respect peer RX ring free slots while keeping >=1 probe slot to avoid deadlock */
+    uint32_t peer_lim = (w->rx_free > 0U) ? (uint32_t)w->rx_free : 1U;
+    return (peer_lim < lim) ? peer_lim : lim;
+}
+
+void espnow_ota_tx_win_on_loss(espnow_ota_tx_win_t *w, int64_t now_us) {
+    if (!w) return;
+    w->last_loss_us = now_us;
+    w->clean_acks = 0U;
+    /* At most one multiplicative decrease per loss recovery epoch */
+    if (w->base_seq >= w->loss_recover_seq) {
+        uint8_t half = (uint8_t)(w->cwnd / 2U);
+        if (half < 1U) half = 1U;
+        w->ssthresh = half;
+        w->cwnd = half;
+        w->loss_recover_seq = w->next_seq;
+    }
+}
+
+uint32_t espnow_ota_tx_win_in_flight(const espnow_ota_tx_win_t *w) {
+    if (!w || w->next_seq < w->base_seq) return 0U;
+    return w->next_seq - w->base_seq;
+}
+
+bool espnow_ota_tx_win_can_push(const espnow_ota_tx_win_t *w) {
+    if (!w) return false;
+    return espnow_ota_tx_win_in_flight(w) < espnow_ota_tx_win_eff_window(w);
+}
+
+espnow_ota_tx_slot_t *espnow_ota_tx_win_push(espnow_ota_tx_win_t *w,
+                                             uint32_t seq,
+                                             const uint8_t *payload,
+                                             uint16_t payload_len,
+                                             uint32_t crc32,
+                                             int64_t now_us) {
+    if (!w || !payload || payload_len == 0U || payload_len > w->chunk_size) {
+        return NULL;
+    }
+    if (seq != w->next_seq || !espnow_ota_tx_win_can_push(w)) {
+        return NULL;
+    }
+    espnow_ota_tx_slot_t *slot = &w->slots[seq % ESPNOW_OTA_WIN_MAX];
+    slot->occupied = true;
+    slot->acked = false;
+    slot->retries = 0U;
+    slot->payload_len = payload_len;
+    slot->seq = seq;
+    slot->offset = w->pushed_bytes;
+    slot->crc32 = crc32;
+    slot->last_tx_us = now_us;
+    memcpy(slot->payload, payload, payload_len);
+    w->pushed_bytes += (uint32_t)payload_len;
+    w->next_seq++;
+    return slot;
+}
+
+uint32_t espnow_ota_tx_win_on_ack(espnow_ota_tx_win_t *w,
+                                  uint32_t next_offset,
+                                  uint16_t sack_mask) {
+    if (!w) return 0U;
+    uint32_t retired = 0U;
+    while (w->base_seq < w->next_seq) {
+        espnow_ota_tx_slot_t *slot = &w->slots[w->base_seq % ESPNOW_OTA_WIN_MAX];
+        if (!slot->occupied) break;
+        if ((slot->offset + (uint32_t)slot->payload_len) <= next_offset) {
+            slot->occupied = false;
+            slot->acked = true;
+            w->base_seq++;
+            retired++;
+        } else {
+            break;
+        }
+    }
+    if (next_offset > w->acked_bytes) {
+        w->acked_bytes = next_offset;
+    }
+    /* AIMD additive increase: grow cwnd by +1 after 4 full clean windows outside recovery */
+    if (retired > 0U && w->base_seq >= w->loss_recover_seq && w->cwnd < w->win_size) {
+        uint32_t acc = (uint32_t)w->clean_acks + retired;
+        uint32_t thresh = (uint32_t)w->cwnd * 4U;
+        if (thresh < 4U) thresh = 4U;
+        if (acc >= thresh) {
+            w->cwnd++;
+            w->clean_acks = 0U;
+        } else {
+            w->clean_acks = (uint16_t)acc;
+        }
+    }
+    /* Apply optional SACK bitmap for slots strictly beyond base_seq */
+    if (sack_mask != 0U) {
+        for (uint32_t i = 0U; i < 16U; i++) {
+            if ((sack_mask & (uint16_t)(1U << i)) == 0U) continue;
+            uint32_t s = w->base_seq + 1U + i;
+            if (s >= w->next_seq) break;
+            espnow_ota_tx_slot_t *slot = &w->slots[s % ESPNOW_OTA_WIN_MAX];
+            if (slot->occupied && slot->seq == s) {
+                slot->acked = true;
+            }
+        }
+    }
+    return retired;
+}
+
+espnow_ota_tx_slot_t *espnow_ota_tx_win_next_retry(espnow_ota_tx_win_t *w,
+                                                   int64_t now_us,
+                                                   int64_t rto_us,
+                                                   bool force_immediate,
+                                                   int64_t min_gap_us) {
+    if (!w) return NULL;
+    for (uint32_t s = w->base_seq; s < w->next_seq; s++) {
+        espnow_ota_tx_slot_t *slot = &w->slots[s % ESPNOW_OTA_WIN_MAX];
+        if (!slot->occupied || slot->acked) continue;
+        int64_t age = now_us - slot->last_tx_us;
+        /* Slots sent before a loss event were discarded by in-order RX: fast-retransmit after min_gap_us */
+        bool stale_post_loss = (w->last_loss_us > 0LL) && (slot->last_tx_us < w->last_loss_us);
+        if (force_immediate || stale_post_loss) {
+            if (age >= min_gap_us) return slot;
+        } else {
+            if (age >= rto_us) return slot;
+        }
+    }
+    return NULL;
 }

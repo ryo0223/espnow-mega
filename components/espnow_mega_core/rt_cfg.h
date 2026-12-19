@@ -59,6 +59,7 @@ typedef enum {
     RT_CFG_CMD_OTA_PUSH   = 17, /* "ota push <size> <chip_id> <sha256_hex>" */
     RT_CFG_CMD_OTA_CHUNK  = 18, /* "ota chunk <seq> <base64>" */
     RT_CFG_CMD_OTA_COMMIT = 19, /* "ota commit" */
+    RT_CFG_CMD_OTA_BPUSH  = 20, /* "ota bpush <size> <chip_id> <sha256_hex> [win]" */
 } rt_cfg_cmd_type_t;
 
 typedef struct {
@@ -68,7 +69,8 @@ typedef struct {
     uint8_t           mac[6];      /* Valid when type == RT_CFG_CMD_PEER_SET */
     char              mac_str[18]; /* Normalized lowercase "aa:bb:cc:dd:ee:ff" */
     uint32_t          ota_size;    /* Valid when type == RT_CFG_CMD_OTA_PUSH */
-    uint16_t          ota_chip_id; /* Valid when type == RT_CFG_CMD_OTA_PUSH */
+    uint16_t          ota_chip_id; /* Valid when type == RT_CFG_CMD_OTA_PUSH / BPUSH */
+    uint8_t           ota_window;  /* Valid when type == RT_CFG_CMD_OTA_BPUSH (0=default) */
     uint32_t          ota_seq;     /* Valid when type == RT_CFG_CMD_OTA_CHUNK */
     uint8_t           ota_sha256[32]; /* Valid when type == RT_CFG_CMD_OTA_PUSH */
     const char       *ota_b64;     /* Pointer into input line for RT_CFG_CMD_OTA_CHUNK */
@@ -117,6 +119,22 @@ void rt_cfg_console_set_ota_hooks(rt_cfg_ota_send_cb_t send_cb, void (*abort_cb)
 void rt_cfg_console_set_ota_push_hooks(rt_cfg_ota_push_begin_cb_t begin_cb,
                                        rt_cfg_ota_push_chunk_cb_t chunk_cb,
                                        rt_cfg_ota_push_commit_cb_t commit_cb);
+
+/* Pipelined binary host-push hooks (`ota bpush` + "OTB1" frames). */
+typedef esp_err_t (*rt_cfg_ota_bpush_begin_cb_t)(uint32_t image_size, uint16_t chip_id,
+                                                  const uint8_t sha256[32], uint8_t req_win,
+                                                  uint16_t *chunk_size_out, uint8_t *eff_win_out);
+typedef esp_err_t (*rt_cfg_ota_bpush_chunk_cb_t)(uint32_t seq, const uint8_t *payload,
+                                                  uint16_t len, uint32_t crc32,
+                                                  uint32_t *acked_seq_out, uint32_t *acked_off_out,
+                                                  bool *advanced_out);
+typedef esp_err_t (*rt_cfg_ota_bpush_poll_cb_t)(uint32_t *acked_seq_out, uint32_t *acked_off_out,
+                                                 bool *advanced_out);
+typedef esp_err_t (*rt_cfg_ota_bpush_commit_cb_t)(void);
+void rt_cfg_console_set_ota_bpush_hooks(rt_cfg_ota_bpush_begin_cb_t begin_cb,
+                                        rt_cfg_ota_bpush_chunk_cb_t chunk_cb,
+                                        rt_cfg_ota_bpush_poll_cb_t poll_cb,
+                                        rt_cfg_ota_bpush_commit_cb_t commit_cb);
 void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch);
 #endif
 

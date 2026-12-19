@@ -17,8 +17,8 @@ extern "C" {
 #endif
 
 /*
- * Dual-partition ESP-NOW OTA receiver & rollback manager (bench first; reusable
- * by video/still).
+ * Dual-partition ESP-NOW OTA receiver & pipelined TX manager (bench first;
+ * reusable by video/still).
  *
  * Fail-safe contract:
  * - Writes strictly to esp_ota_get_next_update_partition(NULL).
@@ -36,20 +36,37 @@ typedef struct {
     esp_ota_handle_t         handle;
     const esp_partition_t   *target_part;
     uint16_t                 local_chip_id;
+    uint8_t                  peer_win_size;
     uint32_t                 expected_size;
     uint32_t                 written_bytes;
     uint32_t                 expected_seq;
     uint32_t                 total_chunks;
+    uint16_t                 wbuf_len;
     uint8_t                  expected_sha256[ESPNOW_OTA_SHA256_LEN];
 } ota_mgr_rx_state_t;
 
-void ota_mgr_init_boot_health(void);
+void      ota_mgr_init_boot_health(void);
 esp_err_t ota_mgr_confirm_boot_health(void);
 esp_err_t ota_mgr_rollback_now(void);
-void ota_mgr_log_partition_status(const char *tag);
-void ota_mgr_rx_abort(ota_mgr_rx_state_t *st);
+void      ota_mgr_log_partition_status(const char *tag);
+void      ota_mgr_rx_abort(ota_mgr_rx_state_t *st);
 
-/* Reliable ESP-NOW OTA TX streamer state (reads active/running partition or buffer). */
+/*
+ * Handle incoming OTA control/data packet from worker task; fills `ack_out`.
+ * `coalesce_ok_out` (optional) is set to true for normal in-order mid-stream DATA chunks
+ * so the worker task can coalesce ACKs across bursts while still ACKing immediately on
+ * BEGIN, COMMIT, ABORT, errors, duplicates, out-of-order, or the final chunk.
+ */
+void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
+                          const uint8_t *peer_mac,
+                          const uint8_t *data,
+                          int len,
+                          espnow_ota_ack_pkt_t *ack_out,
+                          bool *send_ack_out,
+                          bool *reboot_requested_out,
+                          bool *coalesce_ok_out);
+
+/* Reliable pipelined ESP-NOW OTA TX state (window buffer heap-allocated while active). */
 typedef struct {
     volatile bool          active;
     volatile bool          abort_requested;
@@ -58,18 +75,34 @@ typedef struct {
     uint8_t                peer_mac[6];
     uint16_t               chip_id;
     uint16_t               chunk_size;
+    uint8_t                window_size;
+    uint16_t               rx_free;
     uint32_t               image_size;
     uint32_t               total_chunks;
     uint32_t               sent_bytes;
     uint32_t               next_seq;
+    uint32_t               acked_bytes;
+    uint32_t               acked_seq;
+    uint32_t               retransmits;
     uint8_t                sha256[ESPNOW_OTA_SHA256_LEN];
     char                   version[ESPNOW_OTA_VER_LEN];
+    espnow_ota_tx_win_t   *win;
 } ota_mgr_tx_state_t;
 
 void ota_mgr_tx_on_ack(ota_mgr_tx_state_t *st, const uint8_t *data, int len);
 void ota_mgr_tx_request_abort(ota_mgr_tx_state_t *st);
 
-/* Step-by-step TX primitives (shared by same-chip 'ota send' and cross-chip host 'ota push'). */
+/* Pipelined TX primitives (shared by same-chip 'ota send' and cross-chip 'ota bpush'). */
+esp_err_t ota_mgr_tx_begin_ex(ota_mgr_tx_state_t *st,
+                              const uint8_t peer_mac[6],
+                              uint16_t target_chip_id,
+                              uint32_t image_size,
+                              uint16_t chunk_size,
+                              uint8_t window_size,
+                              const uint8_t sha256[ESPNOW_OTA_SHA256_LEN],
+                              const char *version_label);
+
+/* Legacy stop-and-wait BEGIN (window_size = 1). */
 esp_err_t ota_mgr_tx_begin(ota_mgr_tx_state_t *st,
                            const uint8_t peer_mac[6],
                            uint16_t target_chip_id,
@@ -77,27 +110,42 @@ esp_err_t ota_mgr_tx_begin(ota_mgr_tx_state_t *st,
                            uint16_t chunk_size,
                            const uint8_t sha256[ESPNOW_OTA_SHA256_LEN],
                            const char *version_label);
+
+/* Non-blocking poll: drains pending RF ACKs, handles NACKs & RTO retransmits. */
+esp_err_t ota_mgr_tx_poll(ota_mgr_tx_state_t *st,
+                          uint32_t *acked_seq_out,
+                          uint32_t *acked_off_out,
+                          bool *advanced_out);
+
+/* Pipelined send: waits only if window is full, then enqueues & transmits immediately. */
+esp_err_t ota_mgr_tx_send_pipelined(ota_mgr_tx_state_t *st,
+                                    uint32_t seq,
+                                    const uint8_t *payload,
+                                    uint16_t payload_len,
+                                    uint32_t crc32,
+                                    uint32_t *acked_seq_out,
+                                    uint32_t *acked_off_out,
+                                    bool *advanced_out);
+
+/* Wait until all in-flight chunks in the TX window are acknowledged. */
+esp_err_t ota_mgr_tx_flush(ota_mgr_tx_state_t *st,
+                           uint32_t *acked_seq_out,
+                           uint32_t *acked_off_out);
+
+/* Legacy stop-and-wait single-chunk send (used by base64 'ota chunk'). */
 esp_err_t ota_mgr_tx_send_chunk(ota_mgr_tx_state_t *st,
                                 uint32_t seq,
                                 const uint8_t *payload,
                                 uint16_t payload_len,
                                 uint32_t *next_offset_out);
-esp_err_t ota_mgr_tx_commit(ota_mgr_tx_state_t *st);
-void ota_mgr_tx_abort(ota_mgr_tx_state_t *st);
 
-/* Same-chip convenience helper: sends this node's running partition to peer_mac. */
+esp_err_t ota_mgr_tx_commit(ota_mgr_tx_state_t *st);
+void      ota_mgr_tx_abort(ota_mgr_tx_state_t *st);
+
+/* Same-chip convenience helper: sends this node's running partition using pipelined OTA. */
 esp_err_t ota_mgr_tx_send_running_image(ota_mgr_tx_state_t *st,
                                         const uint8_t peer_mac[6],
                                         const char *version_label);
-
-/* Handle incoming OTA control/data packet from ESP-NOW RX callback; fills `ack_out`. */
-void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
-                          const uint8_t *peer_mac,
-                          const uint8_t *data,
-                          int len,
-                          espnow_ota_ack_pkt_t *ack_out,
-                          bool *send_ack_out,
-                          bool *reboot_requested_out);
 
 #ifdef __cplusplus
 }

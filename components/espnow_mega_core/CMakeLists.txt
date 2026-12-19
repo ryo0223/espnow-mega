@@ -12,5 +12,5 @@ idf_component_register(
         "ota_proto.c"
         "ota_mgr.c"
     INCLUDE_DIRS "."
-    REQUIRES esp_wifi log nvs_flash hal app_update esp_partition mbedtls
+    REQUIRES esp_wifi log nvs_flash hal app_update esp_partition mbedtls esp_timer
 )

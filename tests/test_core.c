@@ -2433,7 +2433,15 @@ static void test_ota_proto(void) {
         .total_chunks = 3,
     };
     memcpy(b.sha256, sha, sizeof(sha));
+    assert(espnow_ota_aligned_erase_size(0U) == 0U);
+    assert(espnow_ota_aligned_erase_size(1U) == 4096U);
+    assert(espnow_ota_aligned_erase_size(4096U) == 4096U);
+    assert(espnow_ota_aligned_erase_size(786512U) == 790528U); /* 12*64KB + 1*4KB */
+    assert(espnow_ota_aligned_erase_size(0xFFFFFFFFU) == 0U);
+
     assert(espnow_ota_validate_begin(&b, 0x1E0000U, 5) == ESPNOW_OTA_ERR_NONE);
+    assert(espnow_ota_validate_begin(&b, 4096U, 5) == ESPNOW_OTA_ERR_NONE);
+    assert(espnow_ota_validate_begin(&b, 2500U, 5) == ESPNOW_OTA_ERR_SIZE); /* < 4KB aligned erase */
     assert(espnow_ota_validate_begin(&b, 2000U, 5) == ESPNOW_OTA_ERR_SIZE);
     assert(espnow_ota_validate_begin(&b, 0x1E0000U, 3) == ESPNOW_OTA_ERR_CHIP);
     b.total_chunks = 2;
@@ -2483,32 +2491,150 @@ static void test_ota_proto(void) {
     assert(rt_cfg_parse_line("ota push 0 9 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").type == RT_CFG_CMD_INVALID);
     assert(rt_cfg_parse_line("ota chunk abc SGVsbG8=").type == RT_CFG_CMD_INVALID);
 
-    /* 7. OTA RX ring buffer: FIFO ordering, wrap-around, full-queue rejection without overwrite */
+    /* 7. OTA RX ring buffer: FIFO ordering, wrap-around, ring_free, full-queue rejection */
     espnow_ota_rx_ring_t ring;
     espnow_ota_rx_ring_init(&ring);
+    assert(espnow_ota_rx_ring_free(&ring) == ESPNOW_OTA_RX_RING_DEPTH);
     uint8_t mac[6] = { 0x10, 0xbd, 0xa3, 0xa0, 0xc4, 0x48 };
     espnow_ota_rx_item_t out;
     assert(!espnow_ota_rx_ring_pop(&ring, &out));
     for (uint8_t i = 0; i < ESPNOW_OTA_RX_RING_DEPTH; i++) {
         uint8_t pkt[4] = { i, 0xAA, 0xBB, 0xCC };
         assert(espnow_ota_rx_ring_push(&ring, mac, pkt, sizeof(pkt)));
+        assert(espnow_ota_rx_ring_free(&ring) == (uint16_t)(ESPNOW_OTA_RX_RING_DEPTH - (i + 1U)));
     }
     /* Pushing into full ring must fail and increment dropped without overwriting slot 0 */
     uint8_t extra[4] = { 0xFF, 0x11, 0x22, 0x33 };
     assert(!espnow_ota_rx_ring_push(&ring, mac, extra, sizeof(extra)));
     assert(ring.dropped == 1U && ring.count == ESPNOW_OTA_RX_RING_DEPTH);
+    assert(espnow_ota_rx_ring_free(&ring) == 0U);
     /* Pop 2, push 2 to exercise wrap-around */
     assert(espnow_ota_rx_ring_pop(&ring, &out) && out.len == 4 && out.data[0] == 0);
     assert(espnow_ota_rx_ring_pop(&ring, &out) && out.len == 4 && out.data[0] == 1);
-    uint8_t p4[4] = { 4, 1, 2, 3 };
-    uint8_t p5[4] = { 5, 1, 2, 3 };
-    assert(espnow_ota_rx_ring_push(&ring, mac, p4, sizeof(p4)));
-    assert(espnow_ota_rx_ring_push(&ring, mac, p5, sizeof(p5)));
-    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.data[0] == 2);
-    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.data[0] == 3);
-    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.data[0] == 4);
-    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.data[0] == 5);
+    assert(espnow_ota_rx_ring_free(&ring) == 2U);
+    uint8_t pw0[4] = { 100, 1, 2, 3 };
+    uint8_t pw1[4] = { 101, 1, 2, 3 };
+    assert(espnow_ota_rx_ring_push(&ring, mac, pw0, sizeof(pw0)));
+    assert(espnow_ota_rx_ring_push(&ring, mac, pw1, sizeof(pw1)));
+    assert(espnow_ota_rx_ring_free(&ring) == 0U);
+    for (uint8_t i = 2; i < ESPNOW_OTA_RX_RING_DEPTH; i++) {
+        assert(espnow_ota_rx_ring_pop(&ring, &out) && out.data[0] == i);
+    }
+    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.data[0] == 100);
+    assert(espnow_ota_rx_ring_pop(&ring, &out) && out.data[0] == 101);
     assert(!espnow_ota_rx_ring_pop(&ring, &out) && ring.count == 0U);
+    assert(espnow_ota_rx_ring_free(&ring) == ESPNOW_OTA_RX_RING_DEPTH);
+
+    /* 8. Console parser: ota bpush (default window, explicit window, invalid args) */
+    oc = rt_cfg_parse_line("ota bpush 786512 9 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    assert(oc.type == RT_CFG_CMD_OTA_BPUSH && oc.ota_size == 786512 && oc.ota_chip_id == 9 &&
+           oc.ota_window == 0 && oc.ota_sha256[0] == 0x01);
+    oc = rt_cfg_parse_line("OTA BPUSH 786512 13 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 12");
+    assert(oc.type == RT_CFG_CMD_OTA_BPUSH && oc.ota_size == 786512 && oc.ota_chip_id == 13 &&
+           oc.ota_window == 12);
+    assert(rt_cfg_parse_line("ota bpush 0 9 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 8").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("ota bpush 1000 9 badsha 8").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("ota bpush 1000 9 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 300").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("ota bpush 1000 9 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef abc").type == RT_CFG_CMD_INVALID);
+
+    /* 9. Sliding-window TX tracker: clamp, AIMD cwnd, cumulative ACK, SACK, rx_free, RTO/NACK */
+    assert(ESPNOW_OTA_WIN_DEFAULT == 4U);
+    assert(espnow_ota_clamp_window(0) == 4U);
+    assert(espnow_ota_clamp_window(1) == 1U);
+    assert(espnow_ota_clamp_window(8) == 8U);
+    assert(espnow_ota_clamp_window(16) == 16U);
+    assert(espnow_ota_clamp_window(99) == ESPNOW_OTA_WIN_MAX);
+
+    espnow_ota_tx_win_t win;
+    espnow_ota_tx_win_init(&win, 1440, 8); /* ceiling=8, AIMD starts conservatively at cwnd=4 */
+    assert(win.chunk_size == 1440 && win.win_size == 8 && win.cwnd == 4);
+    assert(espnow_ota_tx_win_in_flight(&win) == 0U && espnow_ota_tx_win_can_push(&win));
+    assert(espnow_ota_tx_win_eff_window(&win) == 4U);
+
+    uint8_t dummy[1440];
+    memset(dummy, 0xA5, sizeof(dummy));
+    uint32_t dcrc = espnow_ota_crc32(dummy, sizeof(dummy));
+
+    /* Push 4 chunks (seq 0..3) at t = 1000..4000 us */
+    for (uint32_t s = 0; s < 4; s++) {
+        espnow_ota_tx_slot_t *sl = espnow_ota_tx_win_push(&win, s, dummy, 1440, dcrc, (int64_t)(s + 1U) * 1000LL);
+        assert(sl != NULL && sl->seq == s && sl->offset == s * 1440U);
+    }
+    assert(espnow_ota_tx_win_in_flight(&win) == 4U && !espnow_ota_tx_win_can_push(&win));
+    /* Full window rejects push; wrong seq rejects push */
+    assert(espnow_ota_tx_win_push(&win, 4, dummy, 1440, dcrc, 5000LL) == NULL);
+
+    /* Cumulative ACK for chunks 0 & 1 (next_offset = 2880) + SACK for chunk 3 (bit 0 = base+1 = seq 3) */
+    uint32_t ret = espnow_ota_tx_win_on_ack(&win, 2880U, 0x0001U);
+    assert(ret == 2U && win.base_seq == 2U && win.acked_bytes == 2880U);
+    assert(espnow_ota_tx_win_in_flight(&win) == 2U && espnow_ota_tx_win_can_push(&win));
+    assert(!win.slots[2 % ESPNOW_OTA_WIN_MAX].acked);
+    assert(win.slots[3 % ESPNOW_OTA_WIN_MAX].acked);
+
+    /* RTO selection: before RTO returns NULL; at RTO returns seq 2 (not SACKed seq 3) */
+    assert(espnow_ota_tx_win_next_retry(&win, 100000LL, 250000LL, false, 15000LL) == NULL);
+    espnow_ota_tx_slot_t *rslot = espnow_ota_tx_win_next_retry(&win, 260000LL, 250000LL, false, 15000LL);
+    assert(rslot != NULL && rslot->seq == 2U);
+    /* Force immediate (NACK) respects min_gap_us */
+    rslot->last_tx_us = 260000LL;
+    assert(espnow_ota_tx_win_next_retry(&win, 265000LL, 250000LL, true, 15000LL) == NULL);
+    rslot = espnow_ota_tx_win_next_retry(&win, 280000LL, 250000LL, true, 15000LL);
+    assert(rslot != NULL && rslot->seq == 2U);
+
+    /* rx_free flow control: throttles effective window below win_size, never deadlocks at 0 */
+    espnow_ota_tx_win_set_rx_free(&win, 2U);
+    assert(espnow_ota_tx_win_eff_window(&win) == 2U);
+    assert(!espnow_ota_tx_win_can_push(&win)); /* 2 in flight, eff_window == 2 */
+    espnow_ota_tx_win_set_rx_free(&win, 0U);
+    assert(espnow_ota_tx_win_eff_window(&win) == 1U);
+    assert(!espnow_ota_tx_win_can_push(&win)); /* 2 in flight, eff_window == 1 */
+    /* Retire remaining 2 chunks -> 0 in flight, even with rx_free==0 allows 1 probe */
+    ret = espnow_ota_tx_win_on_ack(&win, 5760U, 0U);
+    assert(ret == 2U && win.base_seq == 4U && espnow_ota_tx_win_in_flight(&win) == 0U);
+    assert(espnow_ota_tx_win_can_push(&win));
+    espnow_ota_tx_win_set_rx_free(&win, ESPNOW_OTA_RX_RING_DEPTH);
+    assert(espnow_ota_tx_win_eff_window(&win) == 4U);
+    /* Wrong seq (skipping seq 4) rejected */
+    assert(espnow_ota_tx_win_push(&win, 5, dummy, 512, dcrc, 300000LL) == NULL);
+    assert(espnow_ota_tx_win_push(&win, 4, dummy, 512, dcrc, 300000LL) != NULL);
+
+    /* 10. AIMD additive increase (+1 after 4*cwnd clean chunks) & multiplicative decrease (once/epoch) */
+    espnow_ota_tx_win_t aw;
+    espnow_ota_tx_win_init(&aw, 1440, 8);
+    assert(aw.cwnd == 4U);
+    uint32_t seq = 0U;
+    uint32_t off = 0U;
+    for (int i = 0; i < 16; i++) {
+        assert(espnow_ota_tx_win_push(&aw, seq, dummy, 1440, dcrc, (int64_t)(seq + 1U) * 1000LL) != NULL);
+        seq++;
+        off += 1440U;
+        assert(espnow_ota_tx_win_on_ack(&aw, off, 0U) == 1U);
+    }
+    assert(aw.cwnd == 5U); /* Grew 4 -> 5 after 16 (4*4) clean chunks */
+
+    /* Push 4 chunks (seq 16..19), trigger loss -> cwnd halves 5 -> 2 once, second loss in same epoch ignored */
+    for (int i = 0; i < 4; i++) {
+        assert(espnow_ota_tx_win_push(&aw, seq, dummy, 1440, dcrc, 100000LL + i * 1000LL) != NULL);
+        seq++;
+    }
+    espnow_ota_tx_win_on_loss(&aw, 120000LL);
+    assert(aw.cwnd == 2U && aw.loss_recover_seq == 20U);
+    espnow_ota_tx_win_on_loss(&aw, 121000LL); /* Same recovery epoch: must NOT halve again */
+    assert(aw.cwnd == 2U);
+    /* Post-loss slot 16 is immediately eligible for fast retransmit after min_gap_us (not 250ms RTO) */
+    espnow_ota_tx_slot_t *fr = espnow_ota_tx_win_next_retry(&aw, 125000LL, 250000LL, false, 15000LL);
+    assert(fr != NULL && fr->seq == 16U);
+    /* Retiring all 4 exits recovery; 8 (4*2) clean chunks then grow cwnd 2 -> 3 */
+    assert(espnow_ota_tx_win_on_ack(&aw, off + 4U * 1440U, 0U) == 4U);
+    off += 4U * 1440U;
+    assert(aw.base_seq == 20U && aw.cwnd == 2U);
+    for (int i = 0; i < 8; i++) {
+        assert(espnow_ota_tx_win_push(&aw, seq, dummy, 1440, dcrc, 200000LL + i * 1000LL) != NULL);
+        seq++;
+        off += 1440U;
+        assert(espnow_ota_tx_win_on_ack(&aw, off, 0U) == 1U);
+    }
+    assert(aw.cwnd == 3U);
 }
 
 int main(void) {
