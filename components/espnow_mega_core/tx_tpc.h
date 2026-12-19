@@ -20,57 +20,116 @@ extern "C" {
 #endif
 
 /* Quarter-dBm (0.25 dBm/step) power constants */
-#define TX_TPC_ABS_MIN_QDBM       40 /* 10.0 dBm absolute floor */
-#define TX_TPC_NEAR_MIN_QDBM      52 /* 13.0 dBm near-range floor */
-#define TX_TPC_NEAR_MID_QDBM      56 /* 14.0 dBm near-range nominal */
-#define TX_TPC_NEAR_MAX_QDBM      60 /* 15.0 dBm near-range ceiling */
-#define TX_TPC_DEFAULT_MAX_QDBM   78 /* 19.5 dBm TELEC ceiling */
+#define TX_TPC_ABS_MIN_QDBM          40 /* 10.0 dBm absolute floor */
+#define TX_TPC_NEAR_MIN_QDBM         52 /* 13.0 dBm near-range floor */
+#define TX_TPC_NEAR_MID_QDBM         56 /* 14.0 dBm near-range nominal */
+#define TX_TPC_NEAR_MAX_QDBM         60 /* 15.0 dBm near-range ceiling */
+#define TX_TPC_DEFAULT_MAX_QDBM      78 /* 19.5 dBm TELEC ceiling */
 
 /*
- * Hysteretic RSSI thresholds (calibrated on peer-reported data-frame RSSI):
- * - 1 m ceramic-antenna links at 19.5 dBm typically measure -44..-51 dBm.
- * - Entry (> -52 dBm) reduces both ends into 13-15 dBm (max 6.5 dB step).
- * - Restore (<= -64 dBm for 2 consecutive updates, or <= -70 dBm immediately)
- *   gives 12 dB hysteresis (> 6.5 dB max step) so neither post-reduction RSSI
- *   nor single-packet multipath fades cause oscillation.
+ * Two-tier RSSI + goodput-gated reversible TPC thresholds:
+ * - Desk saturation (> -35 dBm): unambiguously near-field RX saturation on any
+ *   2.4 GHz radio; reduces immediately without waiting for a goodput probe.
+ * - Ambiguous strong-RSSI zone (-52 < RSSI <= -35 dBm): overlaps 1 m ceramic
+ *   overpower (-44..-51 dBm, where reducing power boosts throughput +40..70%)
+ *   AND 5 m high-gain u.FL (-42..-52 dBm, where reducing power hurts MCS5L+).
+ *   In this zone, TPC measures baseline goodput at max power, launches a brief
+ *   2-epoch reversible probe into 13-15 dBm, and keeps reduced power ONLY if
+ *   goodput improves by >= 5%; otherwise reverts to max power with exponential
+ *   backoff (30 -> 60 -> 120 epochs) and early unlock on +6 dB RSSI rise.
+ * - Restore: <= -64 dBm for 2 updates (or <= -70 dBm immediately), or goodput
+ *   regression (< 0.80x baseline) inside the -56..-63 dBm deadband.
  */
+#define TX_TPC_SAT_RSSI_DBM          (-35)
 #define TX_TPC_REDUCE_RSSI_DBM       (-52)
+#define TX_TPC_DEADBAND_CHECK_DBM    (-56)
 #define TX_TPC_RESTORE_RSSI_DBM      (-64)
 #define TX_TPC_FAST_RESTORE_RSSI_DBM (-70)
 #define TX_TPC_RESTORE_HOLD_COUNT    2U
+#define TX_TPC_BASE_EPOCHS_REQ       4U    /* 2.0 s stable baseline so startup/MCS changes don't confound probe */
+#define TX_TPC_BASE_STABLE_LOW       0.70f /* Restart baseline if goodput swings > -30% / +35% */
+#define TX_TPC_BASE_STABLE_HIGH      1.35f
+#define TX_TPC_PROBE_EPOCHS_REQ      2U
+#define TX_TPC_PROBE_GAIN_RATIO      1.05f
+#define TX_TPC_REDUCED_REGRESS_RATIO 0.80f
+#define TX_TPC_STEP_FURTHER_RSSI_DBM (-44) /* Only step below 15 dBm if post-reduction RSSI stays >= -44 dBm */
+#define TX_TPC_PROBE_BASE_COOLDOWN   30U /* 15s -> 30s (60) -> 60s (120) at 500 ms epoch */
+#define TX_TPC_PROBE_MAX_STAGE       2U
+#define TX_TPC_PROBE_UNLOCK_DB       6
+
+/*
+ * Coupled 64-QAM rate+power PA-EVM backoff probe (hardware- and placement-agnostic):
+ * - Clean-PA boards run 64-QAM at full max_pwr with zero backoff.
+ * - Only when a 64-QAM rung regresses at low PER (< 10%) despite >= 8 dB thermal
+ *   SNR margin above its min_snr_db does TX arm a relative -4.0 dB (16 qdBm) backoff
+ *   probe for the next 64-QAM attempt.
+ * - If 64-QAM holds at backed-off power, lock backoff for 64-QAM rungs (releasing
+ *   immediately on MCS0..4 or if thermal margin falls < +4 dB).
+ * - If 64-QAM still fails at backed-off power, abort and back off 30 -> 60 -> 120 ep.
+ */
+#define TX_TPC_64QAM_BACKOFF_QDBM        16    /* Relative -4.0 dB PA backoff from max_pwr */
+#define TX_TPC_64QAM_TRIGGER_MARGIN_DB   8     /* Pre-backoff eff_snr >= min_snr + 8 dB -> EVM-limited */
+#define TX_TPC_64QAM_ARM_MARGIN_DB       4     /* Pre-backoff eff_snr >= min_snr + 4 dB -> safe to cut 4 dB */
+#define TX_TPC_64QAM_RELEASE_MARGIN_DB   0     /* Post-backoff eff_snr < min_snr -> thermal-limited (4 dB hyst) */
+#define TX_TPC_64QAM_RELEASE_EPOCHS      2U    /* Debounce 2 consecutive low-SNR epochs before releasing LOCKED */
+#define TX_TPC_64QAM_MAX_PER_PCT         10.0f /* Low-PER hidden HW-retry signature */
+#define TX_TPC_64QAM_BASE_COOLDOWN       30U   /* 30 -> 60 -> 120 epochs on failed probe */
+#define TX_TPC_64QAM_MAX_STAGE           2U
+
+typedef enum {
+    TX_TPC_64QAM_IDLE    = 0,
+    TX_TPC_64QAM_ARMED   = 1,
+    TX_TPC_64QAM_PROBING = 2,
+    TX_TPC_64QAM_LOCKED  = 3,
+} tx_tpc_64qam_state_t;
+
+typedef enum {
+    TX_TPC_MODE_MAX     = 0,
+    TX_TPC_MODE_PROBING = 1,
+    TX_TPC_MODE_REDUCED = 2,
+} tx_tpc_mode_t;
 
 typedef struct {
-    int8_t  max_pwr_qdbm;
-    int8_t  cur_pwr_qdbm;
-    int8_t  last_rssi_dbm;
-    int16_t rssi_ewma_q4;   /* Smoothed peer RSSI in 1/16 dBm (alpha = 1/4) */
-    uint8_t weak_count;     /* Consecutive weak-RSSI updates while reduced */
-    bool    rssi_valid;
-    bool    enabled;
-    bool    reduced;
-    bool    hw_applied;
+    int8_t        max_pwr_qdbm;
+    int8_t        peer_pwr_qdbm;  /* Latest RX-coordinated target power (follower) */
+    int8_t        cur_pwr_qdbm;
+    int8_t        last_rssi_dbm;
+    int16_t       rssi_ewma_q4;   /* Smoothed peer RSSI in 1/16 dBm (alpha = 1/4) */
+    uint8_t       weak_count;     /* Consecutive weak-RSSI updates while reduced */
+    uint8_t       degrade_count;  /* Consecutive goodput-degraded epochs while reduced */
+    uint8_t       base_epochs;    /* Consecutive baseline epochs at max power in probe zone */
+    uint8_t       probe_epochs;   /* Epochs elapsed in current reversible probe */
+    uint8_t       probe_stage;    /* Exponential backoff stage (0..2) after failed probes */
+    uint16_t      probe_cooldown; /* Remaining epochs before next reversible probe */
+    int8_t        fail_rssi_dbm;  /* Smoothed RSSI when last probe reverted */
+    float         base_mbps;      /* Baseline goodput (Mbps) measured at max power */
+    tx_tpc_mode_t mode;
+    bool          rssi_valid;
+    bool          enabled;
+    tx_tpc_64qam_state_t qam64_state;    /* Coupled 64-QAM PA-backoff probe state */
+    uint16_t             qam64_cooldown; /* Backoff epochs after failed 64-QAM power probe */
+    uint8_t              qam64_stage;    /* Exponential backoff stage (0..2) */
+    uint8_t              qam64_low_snr_cnt; /* Consecutive thermal-limited epochs in LOCKED */
+    bool                 is_64qam;       /* Active TX modulation is 64-QAM (MCS5..7) */
+    bool                 reduced;        /* True when cur_pwr_qdbm < max_pwr_qdbm */
+    bool          hw_applied;
 } tx_tpc_state_t;
 
 /* Initialize TPC state. `max_pwr_qdbm` is clamped to [40, 78] (10.0..19.5 dBm). */
 void   tx_tpc_init(tx_tpc_state_t *st, int8_t max_pwr_qdbm, bool enabled);
 
 /*
- * Coordinator update (RX side measuring TX data-frame RSSI):
- * - Smooths `peer_rssi_dbm` with EWMA (alpha = 1/4) to reject single-packet fades.
- * - If disabled: holds `max_pwr_qdbm` and sets `reduced = false`.
- * - If smoothed RSSI > -52 dBm: enters/holds reduced state in 13-15 dBm (52..60 qdBm),
- *   clamped to `max_pwr_qdbm`.
- * - If reduced and smoothed RSSI <= -64 dBm for 2 consecutive updates (or <= -70 dBm
- *   immediately): restores `max_pwr_qdbm`.
- * - Otherwise (deadband -64..-52 dBm): holds current power without oscillation.
+ * Coordinator update with RX goodput telemetry (Mbps; pass 0.0f when idle/handshake).
  * Returns the new TX power in quarter-dBm; sets `*changed = true` if power changed.
  */
+int8_t tx_tpc_update_ex(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
+                        float goodput_mbps, bool *changed);
+
+/* Backward-compatible RSSI-only wrapper (equivalent to goodput_mbps == 0.0f). */
 int8_t tx_tpc_update(tx_tpc_state_t *st, int8_t peer_rssi_dbm, bool *changed);
 
 /*
  * Follower sync (TX side adopting peer-coordinated `target_pwr_qdbm` from RX):
- * - Guarantees TX and RX stay synchronized even if control frames are lost or
- *   ACK RSSI differs from data-frame RSSI.
  * - If `target_pwr_qdbm` is within [40, 78], adopts it clamped to `max_pwr_qdbm`
  *   (when enabled). If `target_pwr_qdbm <= 0` (legacy peer), falls back to
  *   `tx_tpc_update(st, peer_rssi_dbm, changed)`.
@@ -79,6 +138,14 @@ int8_t tx_tpc_update(tx_tpc_state_t *st, int8_t peer_rssi_dbm, bool *changed);
 int8_t tx_tpc_sync_target(tx_tpc_state_t *st, int8_t target_pwr_qdbm,
                           int8_t peer_rssi_dbm, bool *changed);
 
+/*
+ * Coupled 64-QAM rate+power probe step (TX follower, called every rate_ctrl epoch):
+ * Observes (prev_rung -> new_rung, eff_snr_db, per_pct) and probes/locks a relative
+ * -4.0 dB PA backoff only when 64-QAM regresses despite ample thermal SNR margin.
+ */
+int8_t tx_tpc_on_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
+                           int eff_snr_db, float per_pct, bool *changed);
+
 /* Reset state back to `max_pwr_qdbm` (e.g. on link drop / rendezvous return). */
 int8_t tx_tpc_reset(tx_tpc_state_t *st, bool *changed);
 
@@ -86,21 +153,25 @@ int8_t tx_tpc_reset(tx_tpc_state_t *st, bool *changed);
 int8_t tx_tpc_current(const tx_tpc_state_t *st);
 int8_t tx_tpc_smoothed_rssi(const tx_tpc_state_t *st);
 bool   tx_tpc_is_reduced(const tx_tpc_state_t *st);
+bool   tx_tpc_is_probing(const tx_tpc_state_t *st);
 
 #ifdef ESP_PLATFORM
-/*
- * Coordinator apply (RX side): update TPC from `peer_rssi_dbm`, apply
- * `esp_wifi_set_max_tx_power()` when changed or not yet applied, and log.
- */
+/* Coordinator apply with RX goodput telemetry (Mbps; 0.0f if idle/handshake). */
+bool   tx_tpc_apply_ex(tx_tpc_state_t *st, int8_t peer_rssi_dbm, float goodput_mbps,
+                       const char *log_tag, const char *role);
+
+/* RSSI-only coordinator apply wrapper (for handshake / idle). */
 bool   tx_tpc_apply(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
                     const char *log_tag, const char *role);
 
-/*
- * Follower apply (TX side): adopt RX-coordinated `target_pwr_qdbm`, apply
- * `esp_wifi_set_max_tx_power()` when changed or not yet applied, and log.
- */
+/* Follower apply (TX side): adopt RX-coordinated `target_pwr_qdbm`. */
 bool   tx_tpc_apply_target(tx_tpc_state_t *st, int8_t target_pwr_qdbm,
                            int8_t peer_rssi_dbm, const char *log_tag, const char *role);
+
+/* Apply coupled 64-QAM rate+power probe step on TX every rate_ctrl epoch. */
+bool   tx_tpc_apply_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
+                              int eff_snr_db, float per_pct,
+                              const char *log_tag, const char *role);
 
 /* Restore max TX power on link reset and apply to Wi-Fi hardware. */
 bool   tx_tpc_apply_reset(tx_tpc_state_t *st, const char *log_tag, const char *role);

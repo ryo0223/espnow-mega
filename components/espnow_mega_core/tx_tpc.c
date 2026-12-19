@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tx_tpc.h"
+#include "rate_ctrl.h"
 
 #include <string.h>
 
@@ -45,60 +46,227 @@ static int8_t near_range_target_qdbm(int16_t rssi_q4, int8_t max_pwr_qdbm) {
     return target;
 }
 
+static void enter_max_mode(tx_tpc_state_t *st) {
+    st->mode = TX_TPC_MODE_MAX;
+    st->reduced = false;
+    st->cur_pwr_qdbm = st->max_pwr_qdbm;
+    st->weak_count = 0U;
+    st->degrade_count = 0U;
+    st->base_epochs = 0U;
+    st->probe_epochs = 0U;
+}
+
 void tx_tpc_init(tx_tpc_state_t *st, int8_t max_pwr_qdbm, bool enabled) {
     if (!st) return;
     memset(st, 0, sizeof(*st));
     st->max_pwr_qdbm  = clamp_qdbm(max_pwr_qdbm, TX_TPC_ABS_MIN_QDBM, TX_TPC_DEFAULT_MAX_QDBM);
+    st->peer_pwr_qdbm = st->max_pwr_qdbm;
     st->cur_pwr_qdbm  = st->max_pwr_qdbm;
     st->last_rssi_dbm = -127;
     st->rssi_ewma_q4  = (int16_t)(-127 * 16);
-    st->weak_count    = 0U;
+    st->fail_rssi_dbm = -127;
+    st->mode          = TX_TPC_MODE_MAX;
     st->rssi_valid    = false;
     st->enabled       = enabled;
     st->reduced       = false;
     st->hw_applied    = false;
 }
 
-int8_t tx_tpc_update(tx_tpc_state_t *st, int8_t peer_rssi_dbm, bool *changed) {
+int8_t tx_tpc_update_ex(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
+                        float goodput_mbps, bool *changed) {
     if (changed) *changed = false;
     if (!st) return TX_TPC_DEFAULT_MAX_QDBM;
 
     update_rssi_ewma(st, peer_rssi_dbm);
     int8_t prev_pwr = st->cur_pwr_qdbm;
+    int8_t smoothed = tx_tpc_smoothed_rssi(st);
 
     if (!st->enabled) {
-        st->reduced = false;
-        st->weak_count = 0U;
-        st->cur_pwr_qdbm = st->max_pwr_qdbm;
+        enter_max_mode(st);
+        st->probe_cooldown = 0U;
+        st->probe_stage = 0U;
         if (changed) *changed = (st->cur_pwr_qdbm != prev_pwr);
         return st->cur_pwr_qdbm;
     }
 
-    if (st->rssi_ewma_q4 > (TX_TPC_REDUCE_RSSI_DBM * 16)) {
-        int8_t target = near_range_target_qdbm(st->rssi_ewma_q4, st->max_pwr_qdbm);
-        st->weak_count = 0U;
-        if (!st->reduced) {
+    bool desk_sat = (st->rssi_ewma_q4 > (TX_TPC_SAT_RSSI_DBM * 16));
+
+    if (st->mode == TX_TPC_MODE_MAX) {
+        if (desk_sat) {
+            /* Unambiguous near-field RX saturation (> -35 dBm): reduce immediately */
+            int8_t target = near_range_target_qdbm(st->rssi_ewma_q4, st->max_pwr_qdbm);
+            st->mode = TX_TPC_MODE_REDUCED;
             st->reduced = true;
             st->cur_pwr_qdbm = target;
-        } else if (target < st->cur_pwr_qdbm) {
-            /* Step further down within 13-15 dBm if peer moved even closer */
-            st->cur_pwr_qdbm = target;
-        }
-    } else if (st->reduced && st->rssi_ewma_q4 <= (TX_TPC_RESTORE_RSSI_DBM * 16)) {
-        if (st->weak_count < 255U) {
-            st->weak_count++;
-        }
-        bool fast_restore = (st->rssi_ewma_q4 <= (TX_TPC_FAST_RESTORE_RSSI_DBM * 16));
-        if (fast_restore || st->weak_count >= TX_TPC_RESTORE_HOLD_COUNT) {
-            st->reduced = false;
+            st->probe_cooldown = 0U;
+            st->probe_stage = 0U;
+            st->base_epochs = 0U;
             st->weak_count = 0U;
-            st->cur_pwr_qdbm = st->max_pwr_qdbm;
+            st->degrade_count = 0U;
+        } else if (st->rssi_ewma_q4 > (TX_TPC_REDUCE_RSSI_DBM * 16)) {
+            /* Ambiguous strong-RSSI zone (-52..-35 dBm): require goodput-verified reversible probe */
+            if (st->probe_cooldown > 0U) {
+                if (st->fail_rssi_dbm > -120 && smoothed >= (st->fail_rssi_dbm + TX_TPC_PROBE_UNLOCK_DB)) {
+                    st->probe_cooldown = 0U;
+                    st->probe_stage = 0U;
+                } else {
+                    st->probe_cooldown--;
+                }
+            }
+            if (st->probe_cooldown == 0U && goodput_mbps > 0.5f) {
+                if (st->base_epochs == 0U) {
+                    st->base_mbps = goodput_mbps;
+                    st->base_epochs = 1U;
+                } else if (goodput_mbps < st->base_mbps * TX_TPC_BASE_STABLE_LOW ||
+                           goodput_mbps > st->base_mbps * TX_TPC_BASE_STABLE_HIGH) {
+                    /* Active startup / MCS transition: reset baseline instead of confounding probe */
+                    st->base_mbps = goodput_mbps;
+                    st->base_epochs = 1U;
+                } else {
+                    st->base_mbps = 0.5f * st->base_mbps + 0.5f * goodput_mbps;
+                    st->base_epochs++;
+                }
+                if (st->base_epochs >= TX_TPC_BASE_EPOCHS_REQ) {
+                    /* Start ambiguous-zone probe gently at 15.0 dBm (never jump straight to 14/13 dBm) */
+                    int8_t target = (TX_TPC_NEAR_MAX_QDBM < st->max_pwr_qdbm)
+                                        ? TX_TPC_NEAR_MAX_QDBM : st->max_pwr_qdbm;
+                    st->base_epochs = 0U;
+                    if (target < st->max_pwr_qdbm) {
+                        st->mode = TX_TPC_MODE_PROBING;
+                        st->reduced = true;
+                        st->cur_pwr_qdbm = target;
+                        st->probe_epochs = 0U;
+                    }
+                }
+            } else if (goodput_mbps <= 0.5f) {
+                st->base_epochs = 0U;
+            }
+        } else {
+            st->base_epochs = 0U;
+            if (st->probe_cooldown > 0U) {
+                st->probe_cooldown--;
+            }
         }
-    } else {
-        /* Inside hysteresis deadband (-64..-52 dBm) or already at max power */
-        st->weak_count = 0U;
+    } else if (st->mode == TX_TPC_MODE_PROBING) {
+        if (desk_sat) {
+            st->mode = TX_TPC_MODE_REDUCED;
+            st->reduced = true;
+            st->cur_pwr_qdbm = near_range_target_qdbm(st->rssi_ewma_q4, st->max_pwr_qdbm);
+            st->probe_stage = 0U;
+            st->probe_cooldown = 0U;
+            st->weak_count = 0U;
+            st->degrade_count = 0U;
+        } else {
+            st->probe_epochs++;
+            if (st->probe_epochs >= TX_TPC_PROBE_EPOCHS_REQ) {
+                bool probe_won = (goodput_mbps > 0.5f) && (st->base_mbps > 0.5f) &&
+                                 (goodput_mbps >= st->base_mbps * TX_TPC_PROBE_GAIN_RATIO);
+                if (probe_won) {
+                    st->mode = TX_TPC_MODE_REDUCED;
+                    st->reduced = true;
+                    if (goodput_mbps * 0.85f > st->base_mbps) {
+                        st->base_mbps = goodput_mbps * 0.85f;
+                    }
+                    st->probe_stage = 0U;
+                    st->probe_cooldown = 0U;
+                    st->weak_count = 0U;
+                    st->degrade_count = 0U;
+                } else {
+                    enter_max_mode(st);
+                    st->fail_rssi_dbm = smoothed;
+                    st->probe_cooldown = (uint16_t)(TX_TPC_PROBE_BASE_COOLDOWN << st->probe_stage);
+                    if (st->probe_stage < TX_TPC_PROBE_MAX_STAGE) {
+                        st->probe_stage++;
+                    }
+                }
+            }
+        }
+    } else { /* TX_TPC_MODE_REDUCED */
+        if (st->rssi_ewma_q4 >= (TX_TPC_STEP_FURTHER_RSSI_DBM * 16)) {
+            /* Only step further down (< 15 dBm) if post-reduction RSSI is still >= -44 dBm */
+            int8_t target = near_range_target_qdbm(st->rssi_ewma_q4, st->max_pwr_qdbm);
+            st->weak_count = 0U;
+            st->degrade_count = 0U;
+            if (target < st->cur_pwr_qdbm) {
+                st->cur_pwr_qdbm = target;
+            }
+        } else if (st->rssi_ewma_q4 > (TX_TPC_REDUCE_RSSI_DBM * 16)) {
+            st->weak_count = 0U;
+            st->degrade_count = 0U;
+        } else if (st->rssi_ewma_q4 <= (TX_TPC_RESTORE_RSSI_DBM * 16)) {
+            if (st->weak_count < 255U) {
+                st->weak_count++;
+            }
+            bool fast_restore = (st->rssi_ewma_q4 <= (TX_TPC_FAST_RESTORE_RSSI_DBM * 16));
+            if (fast_restore || st->weak_count >= TX_TPC_RESTORE_HOLD_COUNT) {
+                enter_max_mode(st);
+            }
+        } else {
+            /* Deadband (-64..-52 dBm): hold power unless goodput regresses at weaker edge (<= -56 dBm) */
+            st->weak_count = 0U;
+            if (st->rssi_ewma_q4 <= (TX_TPC_DEADBAND_CHECK_DBM * 16) &&
+                goodput_mbps > 0.5f && st->base_mbps > 0.5f &&
+                goodput_mbps < st->base_mbps * TX_TPC_REDUCED_REGRESS_RATIO) {
+                if (st->degrade_count < 255U) {
+                    st->degrade_count++;
+                }
+                if (st->degrade_count >= TX_TPC_RESTORE_HOLD_COUNT) {
+                    enter_max_mode(st);
+                    st->fail_rssi_dbm = smoothed;
+                    st->probe_cooldown = TX_TPC_PROBE_BASE_COOLDOWN;
+                }
+            } else {
+                st->degrade_count = 0U;
+            }
+        }
     }
 
+    if (changed) *changed = (st->cur_pwr_qdbm != prev_pwr);
+    return st->cur_pwr_qdbm;
+}
+
+int8_t tx_tpc_update(tx_tpc_state_t *st, int8_t peer_rssi_dbm, bool *changed) {
+    return tx_tpc_update_ex(st, peer_rssi_dbm, 0.0f, changed);
+}
+
+static int8_t qam64_backoff_target(const tx_tpc_state_t *st) {
+    int32_t target = (int32_t)st->max_pwr_qdbm - (int32_t)TX_TPC_64QAM_BACKOFF_QDBM;
+    if (target < TX_TPC_ABS_MIN_QDBM) target = TX_TPC_ABS_MIN_QDBM;
+    if (target > st->max_pwr_qdbm) target = st->max_pwr_qdbm;
+    return (int8_t)target;
+}
+
+static int8_t recompute_follower_pwr(tx_tpc_state_t *st, bool *changed) {
+    int8_t prev_pwr = st->cur_pwr_qdbm;
+    if (!st->enabled) {
+        st->qam64_state = TX_TPC_64QAM_IDLE;
+        st->qam64_cooldown = 0U;
+        st->qam64_stage = 0U;
+        st->qam64_low_snr_cnt = 0U;
+        enter_max_mode(st);
+        if (changed) *changed = (st->cur_pwr_qdbm != prev_pwr);
+        return st->cur_pwr_qdbm;
+    }
+
+    int8_t eff = clamp_qdbm(st->peer_pwr_qdbm, TX_TPC_ABS_MIN_QDBM, st->max_pwr_qdbm);
+    bool apply_64qam = st->is_64qam &&
+                       (st->qam64_state == TX_TPC_64QAM_PROBING ||
+                        st->qam64_state == TX_TPC_64QAM_LOCKED);
+    if (apply_64qam) {
+        int8_t cap = qam64_backoff_target(st);
+        if (eff > cap) {
+            eff = cap;
+        }
+    }
+    st->cur_pwr_qdbm = eff;
+    st->reduced = (eff < st->max_pwr_qdbm);
+    if (apply_64qam && st->qam64_state == TX_TPC_64QAM_PROBING && st->reduced) {
+        st->mode = TX_TPC_MODE_PROBING;
+    } else {
+        st->mode = st->reduced ? TX_TPC_MODE_REDUCED : TX_TPC_MODE_MAX;
+    }
+    st->weak_count = 0U;
+    st->degrade_count = 0U;
     if (changed) *changed = (st->cur_pwr_qdbm != prev_pwr);
     return st->cur_pwr_qdbm;
 }
@@ -110,27 +278,97 @@ int8_t tx_tpc_sync_target(tx_tpc_state_t *st, int8_t target_pwr_qdbm,
 
     if (!st->enabled) {
         update_rssi_ewma(st, peer_rssi_dbm);
-        int8_t prev_pwr = st->cur_pwr_qdbm;
-        st->reduced = false;
-        st->weak_count = 0U;
-        st->cur_pwr_qdbm = st->max_pwr_qdbm;
-        if (changed) *changed = (st->cur_pwr_qdbm != prev_pwr);
-        return st->cur_pwr_qdbm;
+        return recompute_follower_pwr(st, changed);
     }
 
     if (target_pwr_qdbm < TX_TPC_ABS_MIN_QDBM || target_pwr_qdbm > TX_TPC_DEFAULT_MAX_QDBM) {
-        /* Legacy or uninitialized peer target: fall back to local RSSI-based TPC */
-        return tx_tpc_update(st, peer_rssi_dbm, changed);
+        /* Legacy or uninitialized peer target: fall back to RSSI-only TPC */
+        int8_t prev_pwr = st->cur_pwr_qdbm;
+        int8_t r = tx_tpc_update(st, peer_rssi_dbm, NULL);
+        st->peer_pwr_qdbm = r;
+        int8_t eff = recompute_follower_pwr(st, NULL);
+        if (changed) *changed = (eff != prev_pwr);
+        return eff;
     }
 
     update_rssi_ewma(st, peer_rssi_dbm);
-    int8_t prev_pwr = st->cur_pwr_qdbm;
-    int8_t clamped = clamp_qdbm(target_pwr_qdbm, TX_TPC_ABS_MIN_QDBM, st->max_pwr_qdbm);
-    st->cur_pwr_qdbm = clamped;
-    st->reduced = (clamped < st->max_pwr_qdbm);
-    st->weak_count = 0U;
-    if (changed) *changed = (st->cur_pwr_qdbm != prev_pwr);
-    return st->cur_pwr_qdbm;
+    st->peer_pwr_qdbm = clamp_qdbm(target_pwr_qdbm, TX_TPC_ABS_MIN_QDBM, st->max_pwr_qdbm);
+    return recompute_follower_pwr(st, changed);
+}
+
+int8_t tx_tpc_on_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
+                           int eff_snr_db, float per_pct, bool *changed) {
+    if (changed) *changed = false;
+    if (!st) return TX_TPC_DEFAULT_MAX_QDBM;
+
+    bool prev_64 = rate_ctrl_rung_is_64qam(prev_rung);
+    bool new_64  = rate_ctrl_rung_is_64qam(new_rung);
+    st->is_64qam = new_64;
+
+    if (!st->enabled) {
+        return recompute_follower_pwr(st, changed);
+    }
+
+    int prev_min_snr = (prev_rung >= 0 && prev_rung < RATE_CTRL_LADDER_LEN)
+                           ? g_rate_ladder_meta[prev_rung].min_snr_db : 0;
+    int new_min_snr  = (new_rung >= 0 && new_rung < RATE_CTRL_LADDER_LEN)
+                           ? g_rate_ladder_meta[new_rung].min_snr_db : 0;
+
+    if (st->qam64_state == TX_TPC_64QAM_IDLE && st->qam64_cooldown > 0U) {
+        st->qam64_cooldown--;
+    }
+
+    bool stepped_down = (new_rung < prev_rung);
+    int8_t backoff_pwr = qam64_backoff_target(st);
+
+    if (st->qam64_state == TX_TPC_64QAM_PROBING) {
+        if (prev_64 && stepped_down) {
+            /* Coupled backoff probe still regressed -> PA EVM wasn't the fix; abort + backoff */
+            st->qam64_state = TX_TPC_64QAM_IDLE;
+            st->qam64_cooldown = (uint16_t)(TX_TPC_64QAM_BASE_COOLDOWN << st->qam64_stage);
+            if (st->qam64_stage < TX_TPC_64QAM_MAX_STAGE) {
+                st->qam64_stage++;
+            }
+        } else if (new_64) {
+            /* 64-QAM held cleanly at backed-off power -> lock backoff for 64-QAM rungs */
+            st->qam64_state = TX_TPC_64QAM_LOCKED;
+            st->qam64_stage = 0U;
+            st->qam64_cooldown = 0U;
+            st->qam64_low_snr_cnt = 0U;
+        } else {
+            st->qam64_state = TX_TPC_64QAM_ARMED;
+        }
+    } else if (st->qam64_state == TX_TPC_64QAM_IDLE) {
+        if (prev_64 && stepped_down &&
+            st->qam64_cooldown == 0U &&
+            st->cur_pwr_qdbm > backoff_pwr &&
+            per_pct < TX_TPC_64QAM_MAX_PER_PCT &&
+            eff_snr_db >= (prev_min_snr + TX_TPC_64QAM_TRIGGER_MARGIN_DB)) {
+            st->qam64_state = new_64 ? TX_TPC_64QAM_PROBING : TX_TPC_64QAM_ARMED;
+        }
+    } else if (st->qam64_state == TX_TPC_64QAM_ARMED) {
+        if (new_64) {
+            if (eff_snr_db >= (new_min_snr + TX_TPC_64QAM_ARM_MARGIN_DB)) {
+                st->qam64_state = TX_TPC_64QAM_PROBING;
+            } else {
+                st->qam64_state = TX_TPC_64QAM_IDLE;
+            }
+        }
+    } else { /* TX_TPC_64QAM_LOCKED */
+        if (new_64 && eff_snr_db < (new_min_snr + TX_TPC_64QAM_RELEASE_MARGIN_DB)) {
+            if (st->qam64_low_snr_cnt < 255U) {
+                st->qam64_low_snr_cnt++;
+            }
+            if (st->qam64_low_snr_cnt >= TX_TPC_64QAM_RELEASE_EPOCHS) {
+                st->qam64_state = TX_TPC_64QAM_IDLE;
+                st->qam64_low_snr_cnt = 0U;
+            }
+        } else {
+            st->qam64_low_snr_cnt = 0U;
+        }
+    }
+
+    return recompute_follower_pwr(st, changed);
 }
 
 int8_t tx_tpc_reset(tx_tpc_state_t *st, bool *changed) {
@@ -138,10 +376,18 @@ int8_t tx_tpc_reset(tx_tpc_state_t *st, bool *changed) {
     if (!st) return TX_TPC_DEFAULT_MAX_QDBM;
 
     int8_t prev_pwr = st->cur_pwr_qdbm;
-    st->reduced = false;
-    st->weak_count = 0U;
+    enter_max_mode(st);
+    st->peer_pwr_qdbm = st->max_pwr_qdbm;
+    st->is_64qam = false;
+    st->qam64_state = TX_TPC_64QAM_IDLE;
+    st->qam64_cooldown = 0U;
+    st->qam64_stage = 0U;
+    st->qam64_low_snr_cnt = 0U;
+    st->probe_cooldown = 0U;
+    st->probe_stage = 0U;
+    st->fail_rssi_dbm = -127;
+    st->base_mbps = 0.0f;
     st->rssi_valid = false;
-    st->cur_pwr_qdbm = st->max_pwr_qdbm;
     if (changed) *changed = (st->cur_pwr_qdbm != prev_pwr);
     return st->cur_pwr_qdbm;
 }
@@ -160,9 +406,24 @@ bool tx_tpc_is_reduced(const tx_tpc_state_t *st) {
     return st ? st->reduced : false;
 }
 
+bool tx_tpc_is_probing(const tx_tpc_state_t *st) {
+    return st ? (st->mode == TX_TPC_MODE_PROBING) : false;
+}
+
 #ifdef ESP_PLATFORM
+static const char *mode_name(const tx_tpc_state_t *st) {
+    if (!st) return "MAX";
+    switch (st->mode) {
+        case TX_TPC_MODE_PROBING: return "PROBE_REDUCED";
+        case TX_TPC_MODE_REDUCED: return "NEAR_REDUCED";
+        case TX_TPC_MODE_MAX:
+        default:                  return "MAX";
+    }
+}
+
 static bool apply_hw_and_log(tx_tpc_state_t *st, int8_t prev_pwr, bool changed,
-                             int8_t peer_rssi_dbm, const char *log_tag, const char *role) {
+                             int8_t peer_rssi_dbm, float goodput_mbps,
+                             const char *log_tag, const char *role) {
     const char *tag = log_tag ? log_tag : "tx_tpc";
     const char *who = role ? role : "NODE";
     int8_t new_pwr = st->cur_pwr_qdbm;
@@ -177,27 +438,31 @@ static bool apply_hw_and_log(tx_tpc_state_t *st, int8_t prev_pwr, bool changed,
             ESP_LOGI(tag, "TPC [%s]: disabled (Kconfig), tx_pwr=%.2f dBm (raw=%d)",
                      who, new_pwr / 4.0f, (int)new_pwr);
         } else if (changed) {
-            ESP_LOGI(tag, "TPC [%s]: rssi=%d dBm (ewma=%d) -> tx_pwr %.2f -> %.2f dBm (raw=%d, %s)",
-                     who, (int)peer_rssi_dbm, (int)tx_tpc_smoothed_rssi(st),
-                     prev_pwr / 4.0f, new_pwr / 4.0f,
-                     (int)new_pwr, st->reduced ? "NEAR_REDUCED" : "MAX_RESTORED");
+            ESP_LOGI(tag, "TPC [%s]: rssi=%d dBm (ewma=%d) gp=%.2fM -> tx_pwr %.2f -> %.2f dBm (raw=%d, %s)",
+                     who, (int)peer_rssi_dbm, (int)tx_tpc_smoothed_rssi(st), goodput_mbps,
+                     prev_pwr / 4.0f, new_pwr / 4.0f, (int)new_pwr, mode_name(st));
         } else {
             ESP_LOGI(tag, "TPC [%s]: init rssi=%d dBm (ewma=%d) -> tx_pwr=%.2f dBm (raw=%d, %s)",
                      who, (int)peer_rssi_dbm, (int)tx_tpc_smoothed_rssi(st),
-                     new_pwr / 4.0f, (int)new_pwr, st->reduced ? "NEAR_REDUCED" : "MAX");
+                     new_pwr / 4.0f, (int)new_pwr, mode_name(st));
         }
         return true;
     }
     return false;
 }
 
-bool tx_tpc_apply(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
-                  const char *log_tag, const char *role) {
+bool tx_tpc_apply_ex(tx_tpc_state_t *st, int8_t peer_rssi_dbm, float goodput_mbps,
+                     const char *log_tag, const char *role) {
     if (!st) return false;
     int8_t prev_pwr = st->cur_pwr_qdbm;
     bool changed = false;
-    tx_tpc_update(st, peer_rssi_dbm, &changed);
-    return apply_hw_and_log(st, prev_pwr, changed, peer_rssi_dbm, log_tag, role);
+    tx_tpc_update_ex(st, peer_rssi_dbm, goodput_mbps, &changed);
+    return apply_hw_and_log(st, prev_pwr, changed, peer_rssi_dbm, goodput_mbps, log_tag, role);
+}
+
+bool tx_tpc_apply(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
+                  const char *log_tag, const char *role) {
+    return tx_tpc_apply_ex(st, peer_rssi_dbm, 0.0f, log_tag, role);
 }
 
 bool tx_tpc_apply_target(tx_tpc_state_t *st, int8_t target_pwr_qdbm,
@@ -206,7 +471,17 @@ bool tx_tpc_apply_target(tx_tpc_state_t *st, int8_t target_pwr_qdbm,
     int8_t prev_pwr = st->cur_pwr_qdbm;
     bool changed = false;
     tx_tpc_sync_target(st, target_pwr_qdbm, peer_rssi_dbm, &changed);
-    return apply_hw_and_log(st, prev_pwr, changed, peer_rssi_dbm, log_tag, role);
+    return apply_hw_and_log(st, prev_pwr, changed, peer_rssi_dbm, 0.0f, log_tag, role);
+}
+
+bool tx_tpc_apply_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
+                            int eff_snr_db, float per_pct,
+                            const char *log_tag, const char *role) {
+    if (!st) return false;
+    int8_t prev_pwr = st->cur_pwr_qdbm;
+    bool changed = false;
+    tx_tpc_on_rate_step(st, prev_rung, new_rung, eff_snr_db, per_pct, &changed);
+    return apply_hw_and_log(st, prev_pwr, changed, st->last_rssi_dbm, 0.0f, log_tag, role);
 }
 
 bool tx_tpc_apply_reset(tx_tpc_state_t *st, const char *log_tag, const char *role) {
