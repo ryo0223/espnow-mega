@@ -67,6 +67,7 @@ extern const rate_ctrl_rung_meta_t g_rate_ladder_meta[RATE_CTRL_LADDER_LEN];
 
 int      rate_ctrl_choose_initial_rung(int snr_db, bool allow_ht40);
 bool     rate_ctrl_rung_is_ht40(int rung);
+bool     rate_ctrl_rung_is_64qam(int rung);
 
 /*
  * Rung-scaled TX inflight watermarks:
