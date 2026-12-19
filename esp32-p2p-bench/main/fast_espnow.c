@@ -5,6 +5,9 @@
 #include "tx_probe_acct.h"
 #include "hw_debug_stats.h"
 #include "chan_select.h"
+#include "bench_fec.h"
+#include "vid_pacing.h"
+#include "tx_tpc.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -17,6 +20,7 @@
 #include "esp_now.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_rom_sys.h"
 #include "soc/soc_caps.h"
 #include "driver/gpio.h"
 
@@ -34,15 +38,19 @@ typedef struct {
 } phy_rung_t;
 
 static const phy_rung_t s_phy_ladder[RATE_CTRL_LADDER_LEN] = {
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS0_LGI }, /* 0: HT20 MCS0 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS1_LGI }, /* 1: HT20 MCS1 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS2_LGI }, /* 2: HT20 MCS2 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS3_LGI }, /* 3: HT20 MCS3 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS4_LGI }, /* 4: HT20 MCS4 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS5_LGI }, /* 5: HT20 MCS5 */
-    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS7_SGI }, /* 6: HT20 MCS7S */
-    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS5_LGI }, /* 7: HT40 MCS5 */
-    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS7_SGI }, /* 8: HT40 MCS7S */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS0_LGI }, /*  0: HT20 MCS0L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS1_LGI }, /*  1: HT20 MCS1L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS2_LGI }, /*  2: HT20 MCS2L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS3_LGI }, /*  3: HT20 MCS3L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS4_LGI }, /*  4: HT20 MCS4L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS5_LGI }, /*  5: HT20 MCS5L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS6_LGI }, /*  6: HT20 MCS6L */
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS7_LGI }, /*  7: HT20 MCS7L */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS4_LGI }, /*  8: HT40 MCS4L */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS5_LGI }, /*  9: HT40 MCS5L */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS6_LGI }, /* 10: HT40 MCS6L */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS7_LGI }, /* 11: HT40 MCS7L */
+    { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS7_SGI }, /* 12: HT40 MCS7S */
 };
 
 static const char *chip_model_name(uint8_t m) {
@@ -84,7 +92,7 @@ static fast_espnow_caps_t get_local_caps(void) {
         c.max_mtu = ESP_NOW_MAX_DATA_LEN;
     }
 
-    c.cap_flags = FAST_CAP_HT40 | FAST_CAP_LR;
+    c.cap_flags = FAST_CAP_HT40 | FAST_CAP_LR | FAST_CAP_FEC;
 #if CONFIG_BENCH_RTT_PROBE
     c.cap_flags |= FAST_CAP_RTT_PROBE;
 #endif
@@ -97,14 +105,7 @@ static fast_espnow_caps_t get_local_caps(void) {
     return c;
 }
 
-static int8_t compute_target_tx_pwr(int8_t cur_tx_pwr_qdbm, int8_t rx_rssi_dbm) {
-    /* RSSI-feedback damped TPC (802.11k-inspired) targeting -35 dBm RX RSSI within TELEC cap */
-    int delta_db = -35 - (int)rx_rssi_dbm;
-    int target = (int)cur_tx_pwr_qdbm + (delta_db * 2);
-    if (target < 40) target = 40; /* min 10 dBm */
-    if (target > CONFIG_BENCH_MAX_TX_POWER_QDBM) target = CONFIG_BENCH_MAX_TX_POWER_QDBM;
-    return (int8_t)target;
-}
+/* TPC is provided by shared-core tx_tpc.{h,c} (gated by CONFIG_ESPNOW_MEGA_TPC). */
 
 static void set_peer_rate_only(const uint8_t mac[6], wifi_phy_mode_t mode, wifi_phy_rate_t rate) {
     esp_now_rate_config_t rc = {
@@ -136,20 +137,9 @@ static void add_or_update_peer(const uint8_t mac[6], uint8_t ch, wifi_phy_mode_t
 }
 
 /* ============================================================================
- * NAN-STYLE DUAL-END CHANNEL SCAN (scores [Ch1+, Ch6+, Ch6-, Ch11-])
+ * NAN-STYLE DUAL-END CHANNEL SCAN (JP 6 cands: [Ch1+, Ch6+, Ch6-, Ch11-, Ch12-, Ch13-])
  * ============================================================================ */
 #if CONFIG_FIXED_CHANNEL == 0
-typedef struct {
-    uint8_t            ch;
-    wifi_second_chan_t sec;
-} ch_cand_t;
-
-static const ch_cand_t s_ch_cands[4] = {
-    {  1, WIFI_SECOND_CHAN_ABOVE },
-    {  6, WIFI_SECOND_CHAN_ABOVE },
-    {  6, WIFI_SECOND_CHAN_BELOW },
-    { 11, WIFI_SECOND_CHAN_BELOW },
-};
 
 static portMUX_TYPE       s_airtime_mux    = portMUX_INITIALIZER_UNLOCKED;
 static chan_airtime_acc_t s_airtime_acc;
@@ -188,9 +178,9 @@ static void airtime_promisc_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     portEXIT_CRITICAL(&s_airtime_mux);
 }
 
-static void scan_channel_scores(uint16_t out_scores[4]) {
-    memset(out_scores, 0, sizeof(uint16_t) * 4);
-    chan_airtime_summary_t sums[4];
+static void scan_channel_scores(uint16_t out_scores[CHAN_SELECT_NUM_CANDS]) {
+    memset(out_scores, 0, sizeof(uint16_t) * CHAN_SELECT_NUM_CANDS);
+    chan_airtime_summary_t sums[CHAN_SELECT_NUM_CANDS];
     memset(sums, 0, sizeof(sums));
 
     wifi_promiscuous_filter_t filt = {
@@ -206,38 +196,47 @@ static void scan_channel_scores(uint16_t out_scores[4]) {
         return;
     }
 
+    chan_airtime_summary_t pass_sums[CHAN_SELECT_NUM_CANDS][CHAN_AIRTIME_SCAN_PASSES];
+    memset(pass_sums, 0, sizeof(pass_sums));
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
-    for (size_t c = 0; c < 4; c++) {
-        esp_wifi_set_channel(s_ch_cands[c].ch, s_ch_cands[c].sec);
-        int64_t t0 = esp_timer_get_time();
-        portENTER_CRITICAL(&s_airtime_mux);
-        chan_airtime_init(&s_airtime_acc, t0);
-        s_airtime_active = true;
-        portEXIT_CRITICAL(&s_airtime_mux);
+    for (size_t pass = 0; pass < CHAN_AIRTIME_SCAN_PASSES; pass++) {
+        for (size_t c = 0; c < CHAN_SELECT_NUM_CANDS; c++) {
+            esp_wifi_set_channel(g_chan_cands[c].ch, (wifi_second_chan_t)g_chan_cands[c].sec);
+            int64_t t0 = esp_timer_get_time();
+            portENTER_CRITICAL(&s_airtime_mux);
+            chan_airtime_init(&s_airtime_acc, t0);
+            s_airtime_active = true;
+            portEXIT_CRITICAL(&s_airtime_mux);
 
-        vTaskDelay(pdMS_TO_TICKS(CHAN_AIRTIME_DWELL_MS));
+            vTaskDelay(pdMS_TO_TICKS(CHAN_AIRTIME_DWELL_MS));
 
-        chan_airtime_acc_t snap;
-        int64_t t1 = esp_timer_get_time();
-        portENTER_CRITICAL(&s_airtime_mux);
-        s_airtime_active = false;
-        snap = s_airtime_acc;
-        portEXIT_CRITICAL(&s_airtime_mux);
+            chan_airtime_acc_t snap;
+            int64_t t1 = esp_timer_get_time();
+            portENTER_CRITICAL(&s_airtime_mux);
+            s_airtime_active = false;
+            snap = s_airtime_acc;
+            portEXIT_CRITICAL(&s_airtime_mux);
 
-        uint64_t dwell_us = (t1 > t0) ? (uint64_t)(t1 - t0) : ((uint64_t)CHAN_AIRTIME_DWELL_MS * 1000ULL);
-        sums[c] = chan_airtime_finalize(&snap, dwell_us);
+            uint64_t dwell_us = (t1 > t0) ? (uint64_t)(t1 - t0) : ((uint64_t)CHAN_AIRTIME_DWELL_MS * 1000ULL);
+            pass_sums[c][pass] = chan_airtime_finalize(&snap, dwell_us);
+        }
+    }
+    for (size_t c = 0; c < CHAN_SELECT_NUM_CANDS; c++) {
+        sums[c] = chan_airtime_combine_passes(pass_sums[c], CHAN_AIRTIME_SCAN_PASSES);
         out_scores[c] = sums[c].score;
     }
 
     esp_wifi_set_promiscuous(false);
     esp_wifi_set_promiscuous_rx_cb(NULL);
 
-    ESP_LOGI(TAG, "Airtime scan (%ums/ch): Ch1+=%u(%.1f%%/bss%.1f%%,%luf) Ch6+=%u(%.1f%%/bss%.1f%%,%luf) Ch6-=%u(%.1f%%/bss%.1f%%,%luf) Ch11-=%u(%.1f%%/bss%.1f%%,%luf)",
-             (unsigned)CHAN_AIRTIME_DWELL_MS,
+    ESP_LOGI(TAG, "Airtime scan (%ux%ums/ch): Ch1+=%u(%.1f%%/bss%.1f%%,%luf) Ch6+=%u(%.1f%%/bss%.1f%%,%luf) Ch6-=%u(%.1f%%/bss%.1f%%,%luf) Ch11-=%u(%.1f%%/bss%.1f%%,%luf) Ch12-=%u(%.1f%%/bss%.1f%%,%luf) Ch13-=%u(%.1f%%/bss%.1f%%,%luf)",
+             (unsigned)CHAN_AIRTIME_SCAN_PASSES, (unsigned)CHAN_AIRTIME_DWELL_MS,
              sums[0].score, sums[0].promisc_busy_pm / 10.0f, sums[0].bss_load_pm / 10.0f, (unsigned long)sums[0].frame_count,
              sums[1].score, sums[1].promisc_busy_pm / 10.0f, sums[1].bss_load_pm / 10.0f, (unsigned long)sums[1].frame_count,
              sums[2].score, sums[2].promisc_busy_pm / 10.0f, sums[2].bss_load_pm / 10.0f, (unsigned long)sums[2].frame_count,
-             sums[3].score, sums[3].promisc_busy_pm / 10.0f, sums[3].bss_load_pm / 10.0f, (unsigned long)sums[3].frame_count);
+             sums[3].score, sums[3].promisc_busy_pm / 10.0f, sums[3].bss_load_pm / 10.0f, (unsigned long)sums[3].frame_count,
+             sums[4].score, sums[4].promisc_busy_pm / 10.0f, sums[4].bss_load_pm / 10.0f, (unsigned long)sums[4].frame_count,
+             sums[5].score, sums[5].promisc_busy_pm / 10.0f, sums[5].bss_load_pm / 10.0f, (unsigned long)sums[5].frame_count);
 }
 #endif /* CONFIG_FIXED_CHANNEL == 0 */
 
@@ -256,20 +255,28 @@ typedef struct {
     bool              ch_mismatch;
     uint8_t           tx_req_ch;
     int8_t            target_tx_pwr;
+    tx_tpc_state_t    tpc;
     volatile int64_t  last_rx_us;
     volatile uint64_t rx_bytes;
     volatile uint32_t rx_pkts;
     volatile uint32_t rx_drops;
+    volatile uint32_t rx_fec_recov;
+    bench_fec_rx_t   *fec_rx;
     uint32_t          expected_seq;
     volatile int      last_rssi;
     volatile int      last_nf;
     volatile uint32_t last_cwb;
     volatile uint8_t  max_burst_drop;
-    uint16_t          local_ch_scores[4];
+    uint16_t          local_ch_scores[CHAN_SELECT_NUM_CANDS];
     fast_espnow_caps_t peer_caps;
     TaskHandle_t      ctrl_task;
     atomic_bool       pending_pong;
     fast_rtt_pkt_t    pong_pkt;
+    volatile bool     pending_ch_switch;
+    uint8_t           switch_ch;
+    wifi_second_chan_t switch_sec;
+    uint8_t           switch_bw;
+    uint8_t           switch_rung;
 } rx_state_t;
 
 static rx_state_t s_rx = {0};
@@ -277,6 +284,31 @@ static portMUX_TYPE s_rx_pong_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     int64_t now = esp_timer_get_time();
+    if (len > (int)sizeof(bench_fec_hdr_t) && s_rx.fec_rx != NULL) {
+        uint32_t magic = 0;
+        memcpy(&magic, data, sizeof(magic));
+        if (magic == BENCH_FEC_MAGIC) {
+            bench_fec_rx_ev_t ev;
+            if (bench_fec_rx_on_pkt(s_rx.fec_rx, data, (size_t)len, &ev)) {
+                s_rx.rx_bytes     += ev.data_bytes_delivered;
+                s_rx.rx_pkts      += ev.data_pkts_delivered;
+                s_rx.rx_fec_recov += ev.fec_recovered;
+                s_rx.rx_drops     += ev.unrecovered_drops;
+                if (ev.max_burst_drop > s_rx.max_burst_drop) {
+                    s_rx.max_burst_drop = ev.max_burst_drop;
+                }
+                s_rx.last_rx_us = now;
+                if (info && info->rx_ctrl) {
+                    s_rx.last_rssi = info->rx_ctrl->rssi;
+                    s_rx.last_nf   = info->rx_ctrl->noise_floor;
+#if !SOC_WIFI_HE_SUPPORT
+                    s_rx.last_cwb  = info->rx_ctrl->cwb;
+#endif
+                }
+            }
+            return;
+        }
+    }
     if (len >= (int)sizeof(fast_data_hdr_t)) {
         const fast_data_hdr_t *dh = (const fast_data_hdr_t *)data;
         if (dh->magic == FAST_ESPNOW_DATA_MAGIC) {
@@ -333,9 +365,16 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             uint32_t common_caps = local.cap_flags & cp->caps.cap_flags;
             bool allow_ht40 = (common_caps & FAST_CAP_HT40) != 0;
 
-            uint16_t tx_scores[4];
+            uint16_t tx_scores[CHAN_SELECT_NUM_CANDS];
             memcpy(tx_scores, cp->ch_scores, sizeof(tx_scores));
+#if defined(CONFIG_BENCH_FIXED_RUNG) && (CONFIG_BENCH_FIXED_RUNG >= 0)
+            int init_rung = CONFIG_BENCH_FIXED_RUNG;
+            if (!allow_ht40 && init_rung > RATE_CTRL_MAX_HT20_RUNG) {
+                init_rung = RATE_CTRL_MAX_HT20_RUNG;
+            }
+#else
             int init_rung = rate_ctrl_choose_initial_rung(snr, allow_ht40);
+#endif
             bool use_ht40 = rate_ctrl_rung_is_ht40(init_rung);
             chan_select_result_t ch_res = chan_select_resolve(
                 (uint8_t)CONFIG_FIXED_CHANNEL, cp->primary_ch,
@@ -350,11 +389,24 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             s_rx.ch_src        = ch_res.source;
             s_rx.ch_mismatch   = ch_res.fixed_mismatch;
             s_rx.tx_req_ch     = cp->primary_ch;
-            s_rx.target_tx_pwr = compute_target_tx_pwr(cp->tx_pwr_qdbm, rssi);
+            tx_tpc_init(&s_rx.tpc, CONFIG_BENCH_MAX_TX_POWER_QDBM, TX_TPC_DEFAULT_ENABLED);
+            s_rx.target_tx_pwr = tx_tpc_update(&s_rx.tpc, rssi, NULL);
             s_rx.last_rssi     = rssi;
             s_rx.last_nf       = nf;
             s_rx.last_rx_us    = now;
             s_rx.pending_hop   = true;
+        } else if (cp->magic == FAST_ESPNOW_CTRL_MAGIC && cp->msg_type == FAST_MSG_CH_SWITCH &&
+                   s_rx.linked && info && memcmp(info->src_addr, s_rx.peer_mac, 6) == 0 &&
+                   chan_select_is_valid_jp(cp->primary_ch)) {
+            s_rx.switch_ch         = cp->primary_ch;
+            s_rx.switch_sec        = (wifi_second_chan_t)cp->second_ch;
+            s_rx.switch_bw         = cp->agreed_bw;
+            s_rx.switch_rung       = cp->agreed_rung;
+            s_rx.last_rx_us        = now;
+            s_rx.pending_ch_switch = true;
+            if (s_rx.ctrl_task) {
+                xTaskNotifyGive(s_rx.ctrl_task);
+            }
         }
     }
 }
@@ -378,6 +430,9 @@ static void rx_ctrl_task(void *arg) {
     uint64_t last_bytes = 0;
     uint32_t last_pkts = 0;
     uint32_t last_drops = 0;
+    uint32_t last_recov = 0;
+    uint32_t last_fb_drops = 0;
+    uint32_t last_fb_recov = 0;
     int64_t  last_fb_us = esp_timer_get_time();
     int64_t  last_log_us = last_fb_us;
 
@@ -400,6 +455,7 @@ static void rx_ctrl_task(void *arg) {
                 .agreed_bw     = s_rx.agreed_bw,
                 .caps          = local,
             };
+            memcpy(ack.ch_scores, s_rx.local_ch_scores, sizeof(ack.ch_scores));
             esp_now_send(s_rx.peer_mac, (const uint8_t *)&ack, sizeof(ack));
             vTaskDelay(pdMS_TO_TICKS(35)); /* let ACK finish transmitting before channel hop */
 
@@ -411,9 +467,16 @@ static void rx_ctrl_task(void *arg) {
             s_rx.rx_pkts = 0;
             s_rx.rx_bytes = 0;
             s_rx.rx_drops = 0;
+            s_rx.rx_fec_recov = 0;
+            if (s_rx.fec_rx) bench_fec_rx_reset(s_rx.fec_rx);
             last_bytes = 0;
             last_pkts = 0;
             last_drops = 0;
+            last_recov = 0;
+            last_fb_drops = 0;
+            last_fb_recov = 0;
+            tx_tpc_apply(&s_rx.tpc, (int8_t)s_rx.last_rssi, TAG, "RX");
+            s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
             s_rx.linked = true;
             s_rx.last_rx_us = esp_timer_get_time();
 
@@ -429,23 +492,45 @@ static void rx_ctrl_task(void *arg) {
                      g_rate_ladder_meta[s_rx.agreed_rung].name, s_rx.target_tx_pwr / 4.0f);
         }
 
+        if (s_rx.pending_ch_switch) {
+            s_rx.pending_ch_switch = false;
+            s_rx.agreed_ch   = s_rx.switch_ch;
+            s_rx.agreed_sec  = s_rx.switch_sec;
+            s_rx.agreed_bw   = s_rx.switch_bw;
+            s_rx.agreed_rung = s_rx.switch_rung;
+            esp_wifi_set_bandwidth(WIFI_IF_STA, (wifi_bandwidth_t)s_rx.agreed_bw);
+            esp_wifi_set_channel(s_rx.agreed_ch, s_rx.agreed_sec);
+            add_or_update_peer(s_rx.peer_mac, s_rx.agreed_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            s_rx.last_rx_us = esp_timer_get_time();
+            ESP_LOGW(TAG, "RX runtime channel switch -> Ch %u (%s, sec=%u)",
+                     s_rx.agreed_ch, s_rx.agreed_bw == WIFI_BW_HT40 ? "HT40" : "HT20",
+                     (unsigned)s_rx.agreed_sec);
+        }
+
         int64_t now = esp_timer_get_time();
 
         /* 4-second watchdog: if peer disappears, return to Rendezvous Ch 11 */
         if (s_rx.linked && (now - s_rx.last_rx_us > 4000000)) {
             ESP_LOGW(TAG, "RX watchdog timeout (>4s silent) -> returning to Rendezvous Ch %d", FAST_ESPNOW_RENDEZVOUS_CH);
             s_rx.linked = false;
+            if (s_rx.fec_rx) bench_fec_rx_reset(s_rx.fec_rx);
             esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
             esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
+            tx_tpc_apply_reset(&s_rx.tpc, TAG, "RX");
         }
 
         /* Send 500 ms FEEDBACK packet back to TX */
         if (s_rx.linked && (now - last_fb_us >= 500000)) {
             uint64_t b = s_rx.rx_bytes;
             uint32_t d = s_rx.rx_drops;
+            uint32_t rc = s_rx.rx_fec_recov;
+            uint32_t dd = d - last_fb_drops;
+            uint32_t dr = rc - last_fb_recov;
+            last_fb_drops = d;
+            last_fb_recov = rc;
             double mbps = ((double)(b - last_bytes) * 8.0) / ((double)(now - last_fb_us));
-            int8_t cur_pwr = s_rx.target_tx_pwr;
-            s_rx.target_tx_pwr = compute_target_tx_pwr(cur_pwr, (int8_t)s_rx.last_rssi);
+            tx_tpc_apply(&s_rx.tpc, (int8_t)s_rx.last_rssi, TAG, "RX");
+            s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
 
             uint8_t mb = s_rx.max_burst_drop;
             s_rx.max_burst_drop = 0;
@@ -458,10 +543,11 @@ static void rx_ctrl_task(void *arg) {
                 .measured_rssi  = (int8_t)s_rx.last_rssi,
                 .noise_floor    = (int8_t)s_rx.last_nf,
                 .rx_mbps_x100   = (uint16_t)(mbps * 100.0),
-                .rx_drops       = (uint16_t)(d - last_drops),
+                .rx_drops       = (dd > 65535U) ? 65535U : (uint16_t)dd,
                 .caps           = local,
                 .max_burst_drop = mb,
                 .rec_fec_k      = rec_k,
+                .rx_fec_recov   = (dr > 65535U) ? 65535U : (uint16_t)dr,
             };
             esp_now_send(s_rx.peer_mac, (const uint8_t *)&fb, sizeof(fb));
             static uint32_t s_rx_hw_cnt = 0;
@@ -474,11 +560,13 @@ static void rx_ctrl_task(void *arg) {
             uint64_t b = s_rx.rx_bytes;
             uint32_t p = s_rx.rx_pkts;
             uint32_t d = s_rx.rx_drops;
+            uint32_t rc = s_rx.rx_fec_recov;
             double mbps = ((double)(b - last_bytes) * 8.0) / 1e6;
             if (s_rx.linked) {
-                ESP_LOGI(TAG, "RX [Ch %u %s]: %.2f Mbps | %lu pkt/s | drops=%lu | rssi=%d dBm | nf=%d dBm | cwb=%lu",
+                ESP_LOGI(TAG, "RX [Ch %u %s]: %.2f Mbps | %lu pkt/s | drops=%lu | fec_recov=%lu | rssi=%d dBm | nf=%d dBm | cwb=%lu",
                          s_rx.agreed_ch, s_rx.agreed_bw == WIFI_BW_HT40 ? "HT40" : "HT20",
                          mbps, (unsigned long)(p - last_pkts), (unsigned long)(d - last_drops),
+                         (unsigned long)(rc - last_recov),
                          s_rx.last_rssi, s_rx.last_nf, (unsigned long)s_rx.last_cwb);
             } else {
                 ESP_LOGI(TAG, "RX [WAIT]: Listening for HELLO on Rendezvous Ch %d...", FAST_ESPNOW_RENDEZVOUS_CH);
@@ -486,6 +574,7 @@ static void rx_ctrl_task(void *arg) {
             last_bytes = b;
             last_pkts = p;
             last_drops = d;
+            last_recov = rc;
             last_log_us = now;
         }
 
@@ -505,9 +594,22 @@ static void rx_ctrl_task(void *arg) {
 
 void fast_espnow_start_rx(void) {
     hw_debug_stats_init();
+    if (!s_rx.fec_rx) {
+        s_rx.fec_rx = calloc(1, sizeof(bench_fec_rx_t));
+        if (!s_rx.fec_rx) {
+            ESP_LOGW(TAG, "bench_fec_rx_t alloc failed; FEC RX disabled");
+        }
+    }
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
     esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
     ESP_ERROR_CHECK(esp_now_init());
+#ifdef CONFIG_BENCH_RETRY_COUNTER_ZERO
+    {
+        extern int esp_wifi_internal_set_retry_counter(unsigned char, unsigned char);
+        int rc = esp_wifi_internal_set_retry_counter(0, 0);
+        ESP_LOGW(TAG, "retry_counter(0,0) applied rc=%d (undocumented API)", rc);
+    }
+#endif
     ESP_ERROR_CHECK(esp_now_register_recv_cb(rx_espnow_cb));
     xTaskCreate(rx_ctrl_task, "fast_rx_ctrl", 4096, NULL, 6, NULL);
 }
@@ -542,6 +644,7 @@ typedef struct {
 static tx_state_t s_tx = {0};
 static portMUX_TYPE s_rtt_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_acct_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_fb_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     (void)info;
@@ -571,10 +674,13 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
         memcpy(&s_tx.ack_pkt, cp, len < (int)sizeof(s_tx.ack_pkt) ? len : (int)sizeof(s_tx.ack_pkt));
         s_tx.got_ack = true;
     } else if (cp->msg_type == FAST_MSG_FEEDBACK) {
+        int64_t now_fb = esp_timer_get_time();
+        portENTER_CRITICAL(&s_fb_mux);
         memset(&s_tx.fb_pkt, 0, sizeof(s_tx.fb_pkt));
         memcpy(&s_tx.fb_pkt, cp, len < (int)sizeof(s_tx.fb_pkt) ? len : (int)sizeof(s_tx.fb_pkt));
         s_tx.got_fb = true;
-        s_tx.last_fb_us = esp_timer_get_time();
+        s_tx.last_fb_us = now_fb;
+        portEXIT_CRITICAL(&s_fb_mux);
     }
 }
 
@@ -584,9 +690,13 @@ static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
      * unicast `s_tx.peer_mac`, giving deterministic 1:1 callback separation
      * without draining the data pipeline.
      */
+#if CONFIG_BENCH_TX_BROADCAST
+    bool is_probe = false;
+#else
     bool is_probe = (mac_addr != NULL) &&
                     (memcmp(mac_addr, s_bcast_mac, 6) == 0) &&
                     (memcmp(s_tx.peer_mac, s_bcast_mac, 6) != 0);
+#endif
     portENTER_CRITICAL(&s_acct_mux);
     tx_probe_acct_on_cb(&s_tx.acct, is_probe, status == ESP_NOW_SEND_SUCCESS);
     portEXIT_CRITICAL(&s_acct_mux);
@@ -618,6 +728,13 @@ static void tx_main_task(void *arg) {
         return;
     }
     memset(buf, 0xAA, ESP_NOW_MAX_DATA_LEN_V2);
+    bench_fec_tx_t *fec_tx = NULL;
+#if CONFIG_BENCH_FEC_M > 0
+    fec_tx = calloc(1, sizeof(bench_fec_tx_t));
+    if (!fec_tx) {
+        ESP_LOGW(TAG, "bench_fec_tx_t alloc failed; falling back to raw no-FEC");
+    }
+#endif
     uint32_t seq = 0;
 
     printf("CSV_HEADER,uptime_ms,ch,bw,mcs,goodput_mbps,ok,fail,per_pct,rtt_p50_us,rtt_p95_us,rtt_p99_us,rssi_dbm,snr_db,tx_pwr_dbm,action,probe_ok,probe_fail\n");
@@ -625,7 +742,7 @@ static void tx_main_task(void *arg) {
     while (1) {
         /* STEP 1: NAN-Style Auto Channel Scan (skipped when CONFIG_FIXED_CHANNEL > 0) */
         vTaskPrioritySet(NULL, 6);
-        uint16_t tx_ch_scores[4] = {0};
+        uint16_t tx_ch_scores[CHAN_SELECT_NUM_CANDS] = {0};
 #if CONFIG_FIXED_CHANNEL > 0
         ESP_LOGI(TAG, "TX fixed channel mode: requesting Ch %d (skipping active scan)", CONFIG_FIXED_CHANNEL);
 #else
@@ -661,20 +778,47 @@ static void tx_main_task(void *arg) {
         /* Initial HT20 sessions (e.g., SNR < 35 dB) intentionally cap max_rung = 6
          * because RX configures its radio for 20 MHz and cannot decode HT40 frames. */
         bool allow_ht40 = (ack.agreed_bw == WIFI_BW_HT40);
-        #if CONFIG_BENCH_RTT_PROBE
+#if CONFIG_BENCH_RTT_PROBE && !CONFIG_BENCH_TX_BROADCAST
         bool peer_rtt_probe = (ack.caps.cap_flags & FAST_CAP_RTT_PROBE) != 0;
 #else
         bool peer_rtt_probe = false;
+#endif
+#if CONFIG_BENCH_TX_BROADCAST
+        const uint8_t *data_dst_mac = s_bcast_mac;
+#else
+        const uint8_t *data_dst_mac = s_tx.peer_mac;
 #endif
         bool rtt_gating_active = peer_rtt_probe;
         int no_rtt_data_epochs = 0;
 
         rate_ctrl_state_t rc_state;
+#if defined(CONFIG_BENCH_FIXED_RUNG) && (CONFIG_BENCH_FIXED_RUNG >= 0)
+        int tx_init_rung = CONFIG_BENCH_FIXED_RUNG;
+        if (!allow_ht40 && tx_init_rung > RATE_CTRL_MAX_HT20_RUNG) {
+            tx_init_rung = RATE_CTRL_MAX_HT20_RUNG;
+        }
+        rate_ctrl_init(&rc_state, tx_init_rung, allow_ht40);
+#else
         rate_ctrl_init(&rc_state, ack.agreed_rung, allow_ht40);
+#endif
+#ifdef CONFIG_BENCH_MAX_RUNG
+        rate_ctrl_set_max_rung(&rc_state, CONFIG_BENCH_MAX_RUNG);
+#endif
         size_t mtu = (local.max_mtu < ack.caps.max_mtu) ? local.max_mtu : ack.caps.max_mtu;
-        int8_t tx_pwr = ack.tx_pwr_qdbm;
+#if defined(CONFIG_BENCH_TX_MTU) && (CONFIG_BENCH_TX_MTU > 0)
+        if (mtu > (size_t)CONFIG_BENCH_TX_MTU) {
+            mtu = (size_t)CONFIG_BENCH_TX_MTU;
+        }
+        if (mtu < sizeof(bench_fec_hdr_t) + 16U) {
+            mtu = sizeof(bench_fec_hdr_t) + 16U;
+        }
+#endif
+        tx_tpc_state_t tx_tpc;
+        tx_tpc_init(&tx_tpc, CONFIG_BENCH_MAX_TX_POWER_QDBM, TX_TPC_DEFAULT_ENABLED);
+        int8_t tx_pwr = tx_tpc_sync_target(&tx_tpc, ack.tx_pwr_qdbm, ack.measured_rssi, NULL);
         int8_t last_rssi = ack.measured_rssi;
-        int base_snr = (int)ack.measured_rssi - (int)(ack.noise_floor ? ack.noise_floor : -95);
+        int8_t last_nf = ack.noise_floor ? ack.noise_floor : -95;
+        int base_snr = (int)last_rssi - (int)last_nf;
 
         ESP_LOGI(TAG, "HANDSHAKE OK with %s (v%u, %uB, rtt_probe=%s): RX_RSSI=%d dBm -> Hop Ch %u (%s) | Rate=%s | TX_PWR=%.2f dBm",
                  chip_model_name(ack.caps.chip_model), ack.caps.espnow_ver, ack.caps.max_mtu,
@@ -692,17 +836,60 @@ static void tx_main_task(void *arg) {
         }
 
         vTaskDelay(pdMS_TO_TICKS(45));
+        uint8_t cur_ch = ack.primary_ch;
         wifi_bandwidth_t cur_bw = g_rate_ladder_meta[rc_state.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
         wifi_second_chan_t cur_sec = (cur_bw == WIFI_BW_HT40) ? (wifi_second_chan_t)ack.second_ch : WIFI_SECOND_CHAN_NONE;
         esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
-        esp_wifi_set_channel(ack.primary_ch, cur_sec);
-        esp_wifi_set_max_tx_power(tx_pwr);
-        add_or_update_peer(s_tx.peer_mac, ack.primary_ch,
+        esp_wifi_set_channel(cur_ch, cur_sec);
+        tx_tpc_apply_target(&tx_tpc, ack.tx_pwr_qdbm, last_rssi, TAG, "TX");
+        tx_pwr = tx_tpc_current(&tx_tpc);
+#if CONFIG_BENCH_TX_BROADCAST
+        add_or_update_peer(s_tx.peer_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+        add_or_update_peer(s_bcast_mac, cur_ch,
+                           s_phy_ladder[rc_state.rung].mode, s_phy_ladder[rc_state.rung].rate);
+        ESP_LOGI(TAG, "TX data mode: BROADCAST (no-ACK, RX-drop PER feedback)");
+#else
+        add_or_update_peer(s_tx.peer_mac, cur_ch,
                            s_phy_ladder[rc_state.rung].mode, s_phy_ladder[rc_state.rung].rate);
         if (peer_rtt_probe) {
             /* Dedicated broadcast peer at 6 Mbps (~56 us/frame) for zero-drain RTT probes */
-            add_or_update_peer(s_bcast_mac, ack.primary_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            add_or_update_peer(s_bcast_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
         }
+#endif
+        chan_retreat_state_t retreat;
+        bool retreat_en = false;
+#if CONFIG_BENCH_CHAN_RETREAT && (CONFIG_FIXED_CHANNEL == 0)
+        retreat_en = true;
+#endif
+        chan_retreat_init(&retreat, tx_ch_scores, ack.ch_scores,
+                          cur_ch, (chan_sec_t)cur_sec, allow_ht40, retreat_en,
+                          CHAN_RETREAT_DEFAULT_TRIGGER_EPOCHS,
+                          CHAN_RETREAT_DEFAULT_COOLDOWN_EPOCHS);
+
+        bool use_fec = false;
+        fec_adapt_state_t fec_adapt;
+        fec_adapt_init(&fec_adapt, CONFIG_BENCH_FEC_K, CONFIG_BENCH_FEC_M,
+                       CONFIG_BENCH_FEC_INTERLEAVE,
+#if CONFIG_BENCH_FEC_ADAPTIVE
+                       true
+#else
+                       false
+#endif
+        );
+#if CONFIG_BENCH_FEC_M > 0
+        if (fec_tx && (ack.caps.cap_flags & FAST_CAP_FEC) != 0 && mtu > sizeof(bench_fec_hdr_t)) {
+            use_fec = true;
+            bench_fec_tx_init(fec_tx, mtu - sizeof(bench_fec_hdr_t));
+            ESP_LOGI(TAG, "TX FEC enabled: RS(%u,%u) D=%u (adaptive=%s)",
+                     fec_adapt.fec_k, fec_adapt.fec_m, fec_adapt.interleave,
+#ifdef CONFIG_BENCH_FEC_ADAPTIVE
+                     "on"
+#else
+                     "off"
+#endif
+            );
+        }
+#endif
 
         /* STEP 4: Stream with Watermark + Adaptive MCS/BW + Zero-Drain Control RTT */
         vTaskPrioritySet(NULL, 20);
@@ -711,7 +898,25 @@ static void tx_main_task(void *arg) {
         ulTaskNotifyTake(pdTRUE, 0);
 
         int high_wm = 16, low_wm = 6;
+#if CONFIG_BENCH_TX_BROADCAST
+#ifdef CONFIG_BENCH_BCAST_HIGH_WM
+        const int bcast_hi_cap = CONFIG_BENCH_BCAST_HIGH_WM;
+#else
+        const int bcast_hi_cap = VID_PACING_BCAST_DEFAULT_HIGH_WM;
+#endif
+#ifdef CONFIG_BENCH_BCAST_PACE_US
+        const uint32_t bcast_base_pace_us = (uint32_t)CONFIG_BENCH_BCAST_PACE_US;
+#else
+        const uint32_t bcast_base_pace_us = VID_PACING_BCAST_DEFAULT_US;
+#endif
+        vid_pacing_bcast_watermarks(rc_state.rung, bcast_hi_cap, &high_wm, &low_wm);
+        uint32_t bcast_pace_us = vid_pacing_compute_bcast_us(
+            rc_state.rung, 0.0f, bcast_base_pace_us, g_rate_ladder_meta[rc_state.rung].pkt_us);
+        ESP_LOGI(TAG, "Broadcast pacing enabled: high_wm=%d low_wm=%d base_pace=%luus",
+                 high_wm, low_wm, (unsigned long)bcast_pace_us);
+#else
         rate_ctrl_watermarks(rc_state.rung, &high_wm, &low_wm);
+#endif
         s_tx.low_wm = low_wm;
 
         portENTER_CRITICAL(&s_acct_mux);
@@ -723,9 +928,21 @@ static void tx_main_task(void *arg) {
         latency_stats_reset(&s_tx.rtt_stats);
         portEXIT_CRITICAL(&s_rtt_mux);
 
+        portENTER_CRITICAL(&s_fb_mux);
         s_tx.got_fb = false;
+        portEXIT_CRITICAL(&s_fb_mux);
+        uint32_t epoch_rx_drops = 0;
+        uint32_t epoch_fec_recov = 0;
+        uint32_t epoch_send_err = 0;
+        uint32_t epoch_send_nomem = 0;
+        uint32_t epoch_send_other = 0;
+        esp_err_t epoch_last_err = ESP_OK;
+        bool epoch_got_fb = false;
         int pre_probe_olla_cdb = 0;
         int64_t epoch_us = esp_timer_get_time();
+#if CONFIG_BENCH_TX_BROADCAST
+        int64_t next_pace_us = epoch_us;
+#endif
         int64_t last_probe_us = epoch_us;
         uint32_t probe_nonce = 0;
         s_tx.last_fb_us = epoch_us;
@@ -733,22 +950,69 @@ static void tx_main_task(void *arg) {
         while (1) {
             int cur = atomic_load_explicit(&s_tx.inflight, memory_order_acquire);
             if (cur < high_wm) {
+#if CONFIG_BENCH_TX_BROADCAST
+                int batch = (bcast_pace_us > 0U) ? 1 : (high_wm - cur);
+#else
                 int batch = high_wm - cur;
+#endif
                 for (int b = 0; b < batch; b++) {
-                    int64_t now_us = esp_timer_get_time();
-                    fast_data_hdr_t *dh = (fast_data_hdr_t *)buf;
-                    dh->magic = FAST_ESPNOW_DATA_MAGIC;
-                    dh->seq = seq;
-                    dh->tx_ts_us = (uint32_t)now_us;
+#if CONFIG_BENCH_TX_BROADCAST
+                    if (bcast_pace_us > 0U) {
+                        int64_t now_p = esp_timer_get_time();
+                        if (now_p < next_pace_us) {
+                            int64_t wait_us = next_pace_us - now_p;
+                            if (wait_us > 1500) {
+                                vTaskDelay(pdMS_TO_TICKS((uint32_t)(wait_us / 1000)));
+                            } else if (wait_us > 20) {
+                                esp_rom_delay_us((uint32_t)wait_us);
+                            }
+                        }
+                    }
+#endif
+                    size_t send_len = mtu;
+                    if (use_fec) {
+                        bool is_par = false;
+                        if (!bench_fec_tx_next_pkt(fec_tx, buf, mtu, &send_len, &is_par)) {
+                            bench_fec_tx_prepare_group(fec_tx, fec_adapt.fec_k, fec_adapt.fec_m, fec_adapt.interleave);
+                            if (!bench_fec_tx_next_pkt(fec_tx, buf, mtu, &send_len, &is_par)) {
+                                break;
+                            }
+                        }
+                    } else {
+                        int64_t now_us = esp_timer_get_time();
+                        fast_data_hdr_t *dh = (fast_data_hdr_t *)buf;
+                        dh->magic = FAST_ESPNOW_DATA_MAGIC;
+                        dh->seq = seq;
+                        dh->tx_ts_us = (uint32_t)now_us;
+                    }
 
                     atomic_fetch_add_explicit(&s_tx.inflight, 1, memory_order_acq_rel);
 
-                    esp_err_t err = esp_now_send(s_tx.peer_mac, buf, mtu);
+                    esp_err_t err = esp_now_send(data_dst_mac, buf, send_len);
                     if (err != ESP_OK) {
                         atomic_fetch_sub_explicit(&s_tx.inflight, 1, memory_order_acq_rel);
+                        if (use_fec) {
+                            bench_fec_tx_rewind_pkt(fec_tx);
+                        }
+                        epoch_send_err++;
+                        if (err == ESP_ERR_ESPNOW_NO_MEM) {
+                            epoch_send_nomem++;
+                        } else {
+                            epoch_send_other++;
+                        }
+                        epoch_last_err = err;
                         taskYIELD();
                         break;
                     }
+#if CONFIG_BENCH_TX_BROADCAST
+                    if (bcast_pace_us > 0U) {
+                        int64_t sent_at = esp_timer_get_time();
+                        next_pace_us += (int64_t)bcast_pace_us;
+                        if (next_pace_us < sent_at - (int64_t)(bcast_pace_us * 2U)) {
+                            next_pace_us = sent_at;
+                        }
+                    }
+#endif
                     seq++;
                 }
             } else {
@@ -759,16 +1023,25 @@ static void tx_main_task(void *arg) {
                 atomic_store_explicit(&s_tx.waiting, false, memory_order_release);
             }
 
-            /* Apply live RX FEEDBACK (damped TPC + SNR context) */
+            /* Apply live RX FEEDBACK (damped TPC + SNR context + RX drop telemetry) */
+            bool have_fb = false;
+            fast_ctrl_pkt_t fb_copy;
+            portENTER_CRITICAL(&s_fb_mux);
             if (s_tx.got_fb) {
                 s_tx.got_fb = false;
-                last_rssi = s_tx.fb_pkt.measured_rssi;
-                base_snr = (int)last_rssi - (int)(s_tx.fb_pkt.noise_floor ? s_tx.fb_pkt.noise_floor : -95);
-                int8_t new_pwr = s_tx.fb_pkt.tx_pwr_qdbm;
-                if (abs((int)new_pwr - (int)tx_pwr) >= 4) {
-                    tx_pwr = new_pwr;
-                    esp_wifi_set_max_tx_power(tx_pwr);
-                }
+                fb_copy = s_tx.fb_pkt;
+                have_fb = true;
+            }
+            portEXIT_CRITICAL(&s_fb_mux);
+            if (have_fb) {
+                epoch_rx_drops += fb_copy.rx_drops;
+                epoch_fec_recov += fb_copy.rx_fec_recov;
+                epoch_got_fb = true;
+                last_rssi = fb_copy.measured_rssi;
+                last_nf = fb_copy.noise_floor ? fb_copy.noise_floor : -95;
+                base_snr = (int)last_rssi - (int)last_nf;
+                tx_tpc_apply_target(&tx_tpc, fb_copy.tx_pwr_qdbm, last_rssi, TAG, "TX");
+                tx_pwr = tx_tpc_current(&tx_tpc);
             }
 
             int64_t now = esp_timer_get_time();
@@ -806,9 +1079,14 @@ static void tx_main_task(void *arg) {
             now = esp_timer_get_time();
             if (now - epoch_us >= 500000) {
                 double dt = (double)(now - epoch_us) / 1e6;
+                size_t net_payload_b = mtu - sizeof(fast_data_hdr_t);
+                if (use_fec && (fec_adapt.fec_k + fec_adapt.fec_m) > 0U) {
+                    net_payload_b = ((mtu - sizeof(bench_fec_hdr_t)) * fec_adapt.fec_k) /
+                                    (size_t)(fec_adapt.fec_k + fec_adapt.fec_m);
+                }
                 portENTER_CRITICAL(&s_acct_mux);
                 tx_epoch_summary_t esum = tx_probe_acct_finish_epoch(
-                    &s_tx.acct, mtu - sizeof(fast_data_hdr_t), dt, 8);
+                    &s_tx.acct, net_payload_b, dt, 8);
                 int olla_cdb = (int)s_tx.acct.olla_cdb;
                 portEXIT_CRITICAL(&s_acct_mux);
 
@@ -842,10 +1120,44 @@ static void tx_main_task(void *arg) {
 
                 int prev_rung = rc_state.rung;
                 int eff_snr = base_snr + (olla_cdb / 100);
+                float eff_per = esum.per_pct;
+                double disp_mbps = esum.goodput_mbps;
+#if CONFIG_BENCH_TX_BROADCAST
+                float raw_drop_pct = 0.0f;
+                if (epoch_got_fb && esum.data_ok > 0U) {
+                    vid_bcast_metrics_t bm = vid_bcast_compute_metrics(
+                        esum.data_ok, epoch_rx_drops, epoch_fec_recov,
+                        use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U,
+                        esum.goodput_mbps);
+                    eff_per = bm.unrecov_drop_pct;
+                    raw_drop_pct = bm.raw_drop_pct;
+                    disp_mbps = bm.rx_goodput_mbps;
+                }
+#endif
+                uint16_t drops_u16 = (epoch_rx_drops > 65535U) ? 65535U : (uint16_t)epoch_rx_drops;
+                uint32_t recov_epoch = epoch_fec_recov;
+                epoch_rx_drops = 0;
+                epoch_fec_recov = 0;
+                epoch_got_fb = false;
+                if (use_fec) {
+                    fec_adapt_update(&fec_adapt, eff_per, drops_u16, recov_epoch,
+#if CONFIG_BENCH_FEC_ADAPTIVE
+                                     true
+#else
+                                     false
+#endif
+                    );
+                }
+#if defined(CONFIG_BENCH_FIXED_RUNG) && (CONFIG_BENCH_FIXED_RUNG >= 0)
+                (void)rtt_gating_active;
+                rate_ctrl_action_t act = RATE_ACT_HOLD;
+#else
                 uint32_t ctrl_rtt_ref = rtt_gating_active ? rate_ctrl_ctrl_rtt_ref_us(prev_rung) : 0U;
-                rate_ctrl_action_t act = rate_ctrl_step(&rc_state, eff_snr, esum.per_pct,
-                                                        esum.goodput_mbps,
+                float rc_gp_mbps = (esum.data_ok > 0U) ? (float)disp_mbps : 0.0f;
+                rate_ctrl_action_t act = rate_ctrl_step(&rc_state, eff_snr, eff_per,
+                                                        rc_gp_mbps,
                                                         pct.p95_us, pct.count, ctrl_rtt_ref);
+#endif
 
                 if (act != RATE_ACT_HOLD) {
                     if (act == RATE_ACT_SLOW_UP || act == RATE_ACT_BW_UP) {
@@ -856,44 +1168,137 @@ static void tx_main_task(void *arg) {
                         s_tx.acct.olla_cdb = pre_probe_olla_cdb;
                         portEXIT_CRITICAL(&s_acct_mux);
                     } else if (act == RATE_ACT_FAST_DOWN || act == RATE_ACT_BW_DOWN) {
+                        /* Release OLLA debt accumulated at the failed higher rung so the lower rung isn't starved */
                         portENTER_CRITICAL(&s_acct_mux);
-                        s_tx.acct.olla_cdb -= 100;
-                        if (s_tx.acct.olla_cdb < -1000) {
-                            s_tx.acct.olla_cdb = -1000;
+                        if (s_tx.acct.olla_cdb < -200) {
+                            s_tx.acct.olla_cdb = -200;
                         }
                         portEXIT_CRITICAL(&s_acct_mux);
                     }
                     int low_wm = 6;
+#if CONFIG_BENCH_TX_BROADCAST
+                    vid_pacing_bcast_watermarks(rc_state.rung, bcast_hi_cap, &high_wm, &low_wm);
+#else
                     rate_ctrl_watermarks(rc_state.rung, &high_wm, &low_wm);
+#endif
                     s_tx.low_wm = low_wm;
                     /* Update only TX rate config (avoid esp_now_mod_peer while frames are in-flight) */
-                    set_peer_rate_only(s_tx.peer_mac,
+                    set_peer_rate_only(data_dst_mac,
                                        s_phy_ladder[rc_state.rung].mode, s_phy_ladder[rc_state.rung].rate);
                 }
 
-                const char *bw_str = g_rate_ladder_meta[prev_rung].is_ht40 ? "HT40" : "HT20";
-                const char *act_str = rate_ctrl_action_name(act);
-                if (rc_state.rung != prev_rung) {
-                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | snr=%ddB | pwr=%.1fdBm | %s->%s",
-                             ack.primary_ch, g_rate_ladder_meta[prev_rung].name, esum.goodput_mbps,
-                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, esum.per_pct,
-                             (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
-                             (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
-                             (unsigned long)pct.count, eff_snr, tx_pwr / 4.0f, act_str,
-                             g_rate_ladder_meta[rc_state.rung].name);
-                } else {
-                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | snr=%ddB | pwr=%.1fdBm | %s",
-                             ack.primary_ch, g_rate_ladder_meta[prev_rung].name, esum.goodput_mbps,
-                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, esum.per_pct,
-                             (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
-                             (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
-                             (unsigned long)pct.count, eff_snr, tx_pwr / 4.0f, act_str);
+                /* Runtime channel retreat under sustained interference or CCA starvation */
+                uint8_t next_ch = 0;
+                chan_sec_t next_sec = CHAN_SEC_NONE;
+                chan_retreat_metrics_t rm = {
+                    .per_pct           = eff_per,
+                    .unrecovered_drops = drops_u16,
+                    .goodput_mbps      = (float)disp_mbps,
+                    .tx_ok_pkts        = esum.data_ok,
+                    .ctrl_rtt_p50_us   = rtt_gating_active ? pct.p50_us : 0U,
+                    .ctrl_rtt_ref_us   = rtt_gating_active ? rate_ctrl_ctrl_rtt_ref_us(rc_state.rung) : 0U,
+                    .ctrl_rtt_samples  = rtt_gating_active ? pct.count : 0U,
+                    .saturated         = true,
+                };
+                if (chan_retreat_update_metrics(&retreat, &rm, &next_ch, &next_sec)) {
+                    uint8_t old_ch = cur_ch;
+                    fast_ctrl_pkt_t sw = {
+                        .magic       = FAST_ESPNOW_CTRL_MAGIC,
+                        .msg_type    = FAST_MSG_CH_SWITCH,
+                        .primary_ch  = next_ch,
+                        .second_ch   = (uint8_t)next_sec,
+                        .agreed_rung = (uint8_t)rc_state.rung,
+                        .agreed_bw   = (uint8_t)cur_bw,
+                        .caps        = local,
+                    };
+                    for (int r = 0; r < 3; r++) {
+                        esp_now_send(s_tx.peer_mac, (const uint8_t *)&sw, sizeof(sw));
+                        vTaskDelay(pdMS_TO_TICKS(8));
+                    }
+                    cur_ch = next_ch;
+                    cur_sec = (wifi_second_chan_t)next_sec;
+                    esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
+                    esp_wifi_set_channel(cur_ch, cur_sec);
+#if CONFIG_BENCH_TX_BROADCAST
+                    add_or_update_peer(s_tx.peer_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+                    add_or_update_peer(s_bcast_mac, cur_ch,
+                                       s_phy_ladder[rc_state.rung].mode, s_phy_ladder[rc_state.rung].rate);
+#else
+                    add_or_update_peer(s_tx.peer_mac, cur_ch,
+                                       s_phy_ladder[rc_state.rung].mode, s_phy_ladder[rc_state.rung].rate);
+                    if (peer_rtt_probe) {
+                        add_or_update_peer(s_bcast_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+                    }
+#endif
+                    rate_ctrl_trigger_fast_ramp(&rc_state);
+                    ESP_LOGW(TAG, "TX runtime channel retreat (%s): Ch %u -> Ch %u (sec=%u, switch#%lu)",
+                             chan_retreat_reason_name(retreat.last_reason),
+                             old_ch, cur_ch, (unsigned)cur_sec, (unsigned long)retreat.switch_count);
                 }
 
+#if CONFIG_BENCH_TX_BROADCAST
+                bcast_pace_us = vid_pacing_compute_bcast_us(
+                    rc_state.rung, eff_per, bcast_base_pace_us, g_rate_ladder_meta[rc_state.rung].pkt_us);
+#endif
+                char send_err_str[64];
+                if (epoch_send_err == 0U) {
+                    snprintf(send_err_str, sizeof(send_err_str), "send_err=0");
+                } else {
+                    snprintf(send_err_str, sizeof(send_err_str), "send_err=%lu(nm=%lu,oth=%lu,0x%x)",
+                             (unsigned long)epoch_send_err, (unsigned long)epoch_send_nomem,
+                             (unsigned long)epoch_send_other, (unsigned int)epoch_last_err);
+                }
+                epoch_send_err = 0;
+                epoch_send_nomem = 0;
+                epoch_send_other = 0;
+                epoch_last_err = ESP_OK;
+
+                const char *bw_str = g_rate_ladder_meta[prev_rung].is_ht40 ? "HT40" : "HT20";
+                const char *act_str = rate_ctrl_action_name(act);
+#if CONFIG_BENCH_TX_BROADCAST
+                if (rc_state.rung != prev_rung) {
+                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | raw=%.1f%% pace=%luus %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s->%s",
+                             cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
+                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
+                             use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
+                             (unsigned long)recov_epoch, raw_drop_pct, (unsigned long)bcast_pace_us,
+                             send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str,
+                             g_rate_ladder_meta[rc_state.rung].name);
+                } else {
+                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | raw=%.1f%% pace=%luus %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s",
+                             cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
+                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
+                             use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
+                             (unsigned long)recov_epoch, raw_drop_pct, (unsigned long)bcast_pace_us,
+                             send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str);
+                }
+#else
+                if (rc_state.rung != prev_rung) {
+                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s->%s",
+                             cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
+                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
+                             use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
+                             (unsigned long)recov_epoch,
+                             (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
+                             (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
+                             (unsigned long)pct.count, send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str,
+                             g_rate_ladder_meta[rc_state.rung].name);
+                } else {
+                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s",
+                             cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
+                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
+                             use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
+                             (unsigned long)recov_epoch,
+                             (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
+                             (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
+                             (unsigned long)pct.count, send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str);
+                }
+#endif
+
                 printf("CSV,%lld,%u,%s,%s,%.3f,%lu,%lu,%.2f,%lu,%lu,%lu,%d,%d,%.2f,%s,%lu,%lu\n",
-                       (long long)(now / 1000), ack.primary_ch, bw_str,
-                       g_rate_ladder_meta[prev_rung].name, esum.goodput_mbps,
-                       (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, esum.per_pct,
+                       (long long)(now / 1000), cur_ch, bw_str,
+                       g_rate_ladder_meta[prev_rung].name, disp_mbps,
+                       (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
                        (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
                        (int)last_rssi, eff_snr, tx_pwr / 4.0f, act_str,
                        (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail);
@@ -908,6 +1313,13 @@ void fast_espnow_start_tx(const uint8_t peer_mac[6]) {
     memcpy(s_tx.peer_mac, peer_mac, 6);
     hw_debug_stats_init();
     ESP_ERROR_CHECK(esp_now_init());
+#ifdef CONFIG_BENCH_RETRY_COUNTER_ZERO
+    {
+        extern int esp_wifi_internal_set_retry_counter(unsigned char, unsigned char);
+        int rc = esp_wifi_internal_set_retry_counter(0, 0);
+        ESP_LOGW(TAG, "retry_counter(0,0) applied rc=%d (undocumented API)", rc);
+    }
+#endif
     ESP_ERROR_CHECK(esp_now_register_recv_cb(tx_recv_cb));
     ESP_ERROR_CHECK(esp_now_register_send_cb(tx_send_cb));
     xTaskCreate(tx_main_task, "fast_tx_main", 6144, NULL, 6, NULL);

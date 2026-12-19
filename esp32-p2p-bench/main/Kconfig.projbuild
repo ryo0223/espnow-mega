@@ -34,12 +34,54 @@ menu "P2P Benchmark Configuration"
         range 0 13
         default 0
         help
-            Set to 0 (default) to use NAN-style dual-end scan automatic channel
-            selection. Set to 1..13 (Japan TELEC 2.4 GHz range) to override auto
-            selection for reproducible A/B testing. For HT40, secondary channel
-            is deterministic: Ch 1..7 use ABOVE (+4), Ch 8..13 use BELOW (-4).
-            In mixed fixed/auto pairs, the fixed side takes precedence; if both
-            sides are fixed to different channels, RX (negotiator) wins.
+            0 = auto scan across JP Ch 1/6/11/12/13; 1..13 = pin fixed channel.
+
+    config BENCH_CHAN_RETREAT
+        bool "Enable runtime channel retreat under sustained interference"
+        default y
+        help
+            Automatically switch to the next cleanest scanned JP channel after
+            sustained severe interference (disabled when FIXED_CHANNEL != 0).
+
+    config BENCH_TX_BROADCAST
+        bool "Use ESP-NOW broadcast (no-ACK) for data frames (A/B test mode)"
+        default n
+        help
+            Send benchmark data frames to FF:FF:FF:FF:FF:FF without 802.11 ACK/retry
+            overhead (control packets remain unicast).
+
+    config BENCH_MAX_RUNG
+        int "Adaptive rate-control max rung cap (0..12, 12=no cap)"
+        range 0 12
+        default 12
+        help
+            Caps adaptive ladder top (9=HT40 MCS5L). Fixed-rung mode unaffected.
+
+    config BENCH_RETRY_COUNTER_ZERO
+        bool "Disable MAC retransmission via esp_wifi_internal_set_retry_counter(0,0) (undocumented, A/B only)"
+        default n
+        help
+            Undocumented libpp.a symbol; stops MAC retries after first ACK
+            timeout (ACK wait remains, CW does not expand). Global setting.
+
+    config BENCH_BCAST_HIGH_WM
+        int "Broadcast TX inflight high watermark (2..64, recommended 4..6)"
+        depends on BENCH_TX_BROADCAST
+        range 2 64
+        default 4
+        help
+            Caps TX inflight burst depth in broadcast (no-ACK) mode to prevent RX
+            Wi-Fi buffer and FEC slot overflows (unicast mode is unaffected).
+
+    config BENCH_BCAST_PACE_US
+        int "Broadcast TX base inter-packet pacing in us (0=off, 150..300 recommended)"
+        depends on BENCH_TX_BROADCAST
+        range 0 1000
+        default 220
+        help
+            Uniform inter-packet pacing interval in microseconds for broadcast mode
+            (scales x1.25 at >=2% loss, x1.5 at >=8% loss via shared vid_pacing).
+            Set 0 to disable broadcast pacing for A/B comparison.
 
     config XIAO_C6_RF_SWITCH
         bool "Enable Seeed XIAO ESP32-C6 external u.FL RF switch (GPIO3=0, GPIO14=1)"
@@ -74,4 +116,54 @@ menu "P2P Benchmark Configuration"
             Upper cap for TPC and boot TX power (78 = 19.5 dBm TELEC ceiling).
             Lowering to 64..68 (16..17 dBm) lets you A/B test whether 16-QAM/64-QAM
             PA EVM compression on small ceramic chip antennas limits MCS3+ at mid-range.
+
+    config BENCH_FEC_K
+        int "Stream FEC block size K (data packets per RS(K,M) block)"
+        range 4 12
+        default 8
+        help
+            Number of data packets protected by each Cauchy RS(K,M) block (4..12).
+            When BENCH_FEC_ADAPTIVE is enabled, K adapts between 12 (clean) and 8 (interference).
+
+    config BENCH_FEC_M
+        int "Stream FEC max parity packets M (0=off/raw, 1..4=Cauchy RS)"
+        range 0 4
+        default 2
+        help
+            Maximum parity packets per FEC block (0..4). Set to 0 for raw no-FEC
+            baseline benchmarks; with M=4 and interleave D=2, recovers up to 8
+            consecutive lost packets (ideal for broadcast+FEC A/B testing).
+
+    config BENCH_FEC_ADAPTIVE
+        bool "Enable adaptive FEC (auto-scales RS(K,M) and interleaving)"
+        default y
+        help
+            Automatically adjusts FEC from RS(12,1) D=1 on clean links up to
+            RS(8,4) D=2 under burst interference (bounded by BENCH_FEC_M and BENCH_FEC_INTERLEAVE).
+
+    config BENCH_FEC_INTERLEAVE
+        int "Stream FEC inter-block interleave depth (D, 1=off, 2=2-block)"
+        range 1 2
+        default 2
+        help
+            Interleaves packets across D consecutive FEC blocks to turn burst
+            interference losses into recoverable per-block erasures.
+
+    config BENCH_FIXED_RUNG
+        int "Pin fixed MCS/BW rung (-1=adaptive, 0..7=HT20 MCS0L..7L, 8..12=HT40 MCS4L..7S)"
+        range -1 12
+        default -1
+        help
+            -1 = normal adaptive rate control. Setting 0..12 pins a single MCS/BW
+            rung (bypassing rate_ctrl_step) for controlled 64-QAM / HT20 vs HT40
+            A/B measurements. Set the same value on TX and RX when pinning HT40.
+
+    config BENCH_TX_MTU
+        int "Maximum ESP-NOW TX frame size in bytes (256..1470, 1470=full v2.0 MTU)"
+        range 256 1470
+        default 1470
+        help
+            Caps the ESP-NOW data frame size (applies to both raw and streaming FEC
+            modes). Lowering to 700..1000 lets you A/B test whether shorter frames
+            reduce 64-QAM phase-drift or burst-interference PER at mid-range.
 endmenu

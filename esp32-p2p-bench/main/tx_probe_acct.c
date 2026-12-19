@@ -25,10 +25,10 @@ bool tx_probe_acct_on_cb(tx_probe_acct_t *st, bool is_probe, bool success) {
         }
     } else {
         st->data_fail++;
-        if (st->olla_cdb > -1000) {
-            st->olla_cdb -= 99;
-            if (st->olla_cdb < -1000) {
-                st->olla_cdb = -1000;
+        if (st->olla_cdb > -600) {
+            st->olla_cdb -= 19;
+            if (st->olla_cdb < -600) {
+                st->olla_cdb = -600;
             }
         }
     }
