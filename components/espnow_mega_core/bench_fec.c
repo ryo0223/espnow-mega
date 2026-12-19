@@ -9,6 +9,14 @@ void bench_fec_tx_init(bench_fec_tx_t *tx, size_t payload_len)
     if (payload_len == 0) payload_len = 1;
     if (payload_len > BENCH_FEC_MAX_PAYLOAD) payload_len = BENCH_FEC_MAX_PAYLOAD;
     tx->payload_len = payload_len;
+
+    /* Pre-fill deterministic per-slot benchmark payloads once (avoids 29 KB memset per group) */
+    for (uint8_t b = 0; b < BENCH_FEC_MAX_D; b++) {
+        for (uint8_t i = 0; i < FEC_RS_MAX_K; i++) {
+            uint8_t pat = (uint8_t)(0xA5U ^ (uint8_t)((b << 4) | i));
+            memset(tx->data[b][i], pat, tx->payload_len);
+        }
+    }
 }
 
 bool bench_fec_tx_prepare_group(bench_fec_tx_t *tx, uint8_t k, uint8_t m, uint8_t interleave)
@@ -26,12 +34,10 @@ bool bench_fec_tx_prepare_group(bench_fec_tx_t *tx, uint8_t k, uint8_t m, uint8_
     for (uint8_t b = 0; b < d; b++) {
         tx->grp_block_id[b] = tx->next_block_id++;
         tx->grp_base_seq[b] = tx->next_seq;
+        tx->next_seq += k;
         const uint8_t *data_ptrs[FEC_RS_MAX_K];
         uint8_t *parity_ptrs[FEC_RS_MAX_M];
         for (uint8_t i = 0; i < k; i++) {
-            uint32_t seq = tx->next_seq++;
-            uint8_t pat = (uint8_t)(0xA5U ^ (seq & 0xFFU));
-            memset(tx->data[b][i], pat, tx->payload_len);
             data_ptrs[i] = tx->data[b][i];
         }
         for (uint8_t p = 0; p < m; p++) {

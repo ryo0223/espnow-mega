@@ -86,12 +86,16 @@ typedef struct {
     uint8_t clean_epochs;    /* Consecutive clean epochs for slow step-down */
     uint8_t holdoff_epochs;  /* Holdoff epochs after step-up before stepping down */
     uint8_t fec_k;           /* Active data chunks per FEC block */
-    uint8_t fec_m;           /* Active parity chunks per FEC block */
+    uint8_t fec_m;           /* Active parity chunks per FEC block (0 when bypass active) */
     uint8_t interleave;      /* Active interleave depth (1 or 2) */
+    bool    allow_zero_m;    /* Allow M=0 bypass on clean links (unicast streaming; false for video/still/bcast) */
+    bool    bypass;          /* True when M=0 bypass is currently active */
 } fec_adapt_state_t;
 
 void fec_adapt_init(fec_adapt_state_t *st, uint8_t init_k, uint8_t max_m,
                     uint8_t max_interleave, bool adaptive);
+/* Enable/disable M=0 bypass mode (for unicast streaming; video/still/broadcast keep min_m=1). */
+void fec_adapt_set_allow_zero_m(fec_adapt_state_t *st, bool allow_zero_m);
 void fec_adapt_set_level(fec_adapt_state_t *st, uint8_t level);
 bool fec_adapt_update(fec_adapt_state_t *st, float per_pct,
                       uint32_t rx_drops, uint32_t fec_recovered,

@@ -46,6 +46,49 @@ static inline uint8_t gf_alpha_pow(size_t i) {
     return s_gf_exp[i % 255];
 }
 
+/* Word-wide (32-bit) XOR safe under strict aliasing and unaligned access (UBSan clean). */
+static inline void xor_buf(uint8_t *dst, const uint8_t *src, size_t len) {
+    size_t b = 0;
+    for (; b + 4U <= len; b += 4U) {
+        uint32_t d, s;
+        memcpy(&d, dst + b, 4U);
+        memcpy(&s, src + b, 4U);
+        d ^= s;
+        memcpy(dst + b, &d, 4U);
+    }
+    for (; b < len; b++) {
+        dst[b] ^= src[b];
+    }
+}
+
+/* Build 256-entry branchless GF(2^8) multiply table for a single scalar coefficient. */
+static void gf_build_mul_table(uint8_t coeff, uint8_t tbl[256]) {
+    tbl[0] = 0U;
+    if (coeff == 0U) {
+        memset(tbl, 0, 256U);
+        return;
+    }
+    int log_c = (int)s_gf_log[coeff];
+    for (int v = 1; v < 256; v++) {
+        tbl[v] = s_gf_exp[log_c + (int)s_gf_log[v]];
+    }
+}
+
+static void xor_mul_buf(uint8_t *dst, const uint8_t *src, uint8_t coeff, size_t len) {
+    if (coeff == 0U) {
+        return;
+    }
+    if (coeff == 1U) {
+        xor_buf(dst, src, len);
+        return;
+    }
+    uint8_t tbl[256];
+    gf_build_mul_table(coeff, tbl);
+    for (size_t b = 0; b < len; b++) {
+        dst[b] ^= tbl[src[b]];
+    }
+}
+
 /* Column-scaled Cauchy matrix in GF(2^8):
  *   x_r = 0x80 + r (r = 0..3), y_j = j (j = 0..15)
  *   C[0][j] = 1
@@ -75,16 +118,11 @@ void fec_rs2_encode(const uint8_t *const *data, size_t k, size_t len,
 
     for (size_t i = 0; i < k; i++) {
         const uint8_t *src = data[i];
-        uint8_t coeff = gf_alpha_pow(i);
         if (p0_out) {
-            for (size_t b = 0; b < len; b++) {
-                p0_out[b] ^= src[b];
-            }
+            xor_buf(p0_out, src, len);
         }
         if (p1_out) {
-            for (size_t b = 0; b < len; b++) {
-                p1_out[b] ^= gf_mul(coeff, src[b]);
-            }
+            xor_mul_buf(p1_out, src, gf_alpha_pow(i), len);
         }
     }
 }
@@ -208,20 +246,14 @@ void fec_rs_encode(const uint8_t *const *data, size_t k, size_t m, size_t len,
     for (size_t j = 0; j < k; j++) {
         const uint8_t *src = data[j];
         if (parity_out[0]) {
-            uint8_t *p0 = parity_out[0];
-            for (size_t b = 0; b < len; b++) {
-                p0[b] ^= src[b];
-            }
+            xor_buf(parity_out[0], src, len);
         }
         for (size_t r = 1; r < m; r++) {
             uint8_t *pr = parity_out[r];
             if (!pr) {
                 continue;
             }
-            uint8_t c = cauchy_coeff(r, j);
-            for (size_t b = 0; b < len; b++) {
-                pr[b] ^= gf_mul(c, src[b]);
-            }
+            xor_mul_buf(pr, src, cauchy_coeff(r, j), len);
         }
     }
 }
@@ -318,10 +350,7 @@ int fec_rs_decode(uint8_t *const *data, bool *present, size_t k, size_t m, size_
             if (!present[j]) {
                 continue;
             }
-            const uint8_t *src = data[j];
-            for (size_t b = 0; b < len; b++) {
-                dst[b] ^= src[b];
-            }
+            xor_buf(dst, data[j], len);
         }
         present[a] = true;
         return 1;
@@ -352,14 +381,9 @@ int fec_rs_decode(uint8_t *const *data, bool *present, size_t k, size_t m, size_
             uint8_t *dst = data[miss[row]];
             size_t pr = prow[row];
             if (pr == 0) {
-                for (size_t b = 0; b < len; b++) {
-                    dst[b] ^= src[b];
-                }
+                xor_buf(dst, src, len);
             } else {
-                uint8_t c = cauchy_coeff(pr, j);
-                for (size_t b = 0; b < len; b++) {
-                    dst[b] ^= gf_mul(c, src[b]);
-                }
+                xor_mul_buf(dst, src, cauchy_coeff(pr, j), len);
             }
         }
     }
@@ -406,8 +430,9 @@ static uint8_t fec_max_level_for_m(uint8_t max_m) {
 }
 
 static void fec_adapt_apply_level(fec_adapt_state_t *st) {
-    if (st->max_m == 0) {
+    if (st->max_m == 0 || (st->allow_zero_m && st->bypass)) {
         st->level = 0;
+        st->fec_k = s_fec_levels[0].k;
         st->fec_m = 0;
         st->interleave = 1;
         return;
@@ -449,10 +474,25 @@ void fec_adapt_init(fec_adapt_state_t *st, uint8_t init_k, uint8_t max_m,
     }
 }
 
+void fec_adapt_set_allow_zero_m(fec_adapt_state_t *st, bool allow_zero_m) {
+    if (!st) {
+        return;
+    }
+    st->allow_zero_m = allow_zero_m;
+    if (allow_zero_m && st->max_m > 0U && st->level == 0U) {
+        st->bypass = true;
+    } else if (!allow_zero_m) {
+        st->bypass = false;
+    }
+    st->clean_epochs = 0;
+    fec_adapt_apply_level(st);
+}
+
 void fec_adapt_set_level(fec_adapt_state_t *st, uint8_t level) {
     if (!st) {
         return;
     }
+    st->bypass = false;
     st->level = level;
     st->clean_epochs = 0;
     fec_adapt_apply_level(st);
@@ -470,13 +510,37 @@ bool fec_adapt_update(fec_adapt_state_t *st, float per_pct,
     uint8_t prev_d = st->interleave;
     uint8_t max_lvl = fec_max_level_for_m(st->max_m);
 
-    if (rx_drops >= 4U || per_pct >= 25.0f) {
+    /*
+     * Drop thresholds differ by loss granularity:
+     * - allow_zero_m == false (video/still/broadcast): rx_drops counts frame/photo drops
+     *   (or un-ACKed broadcast packets), so even 1 drop warrants immediate FEC step-up.
+     * - allow_zero_m == true (unicast packet streaming with 802.11 MAC ARQ): rx_drops counts
+     *   individual packets out of ~1000/epoch; paying 8.3-20% parity for 1-3 isolated drops
+     *   (~0.1-0.3% PER) is net-negative on goodput, so engage/escalate FEC only on burst or
+     *   elevated-PER loss (>= 8 drops or >= 5%/10% PER; severe >= 16 drops or >= 25% PER).
+     */
+    uint32_t mod_drops = st->allow_zero_m ? 8U : 1U;
+    uint32_t sev_drops = st->allow_zero_m ? 16U : 4U;
+
+    if (st->allow_zero_m && st->bypass) {
+        if (rx_drops >= sev_drops || per_pct >= 25.0f) {
+            st->bypass = false;
+            st->level = (max_lvl >= 1U) ? 1U : 0U;
+            st->clean_epochs = 0;
+            st->holdoff_epochs = 2;
+        } else if (rx_drops >= mod_drops || per_pct >= 5.0f) {
+            st->bypass = false;
+            st->level = 0U;
+            st->clean_epochs = 0;
+            st->holdoff_epochs = 2;
+        }
+    } else if (rx_drops >= sev_drops || per_pct >= 25.0f) {
         /* Severe burst loss: step up aggressively (+2 up to ceiling) */
         st->level = (uint8_t)((st->level + 2U <= max_lvl) ? (st->level + 2U) : max_lvl);
         st->clean_epochs = 0;
         st->holdoff_epochs = 2;
-    } else if (rx_drops >= 1U || per_pct >= 10.0f) {
-        /* Moderate loss or unrecovered drop: step up +1 (avoid jumping straight to 50% overhead) */
+    } else if (rx_drops >= mod_drops || per_pct >= 10.0f) {
+        /* Moderate loss or burst drops: step up +1 (avoid jumping straight to 50% overhead) */
         if (st->level < max_lvl) {
             st->level++;
         }
@@ -484,22 +548,33 @@ bool fec_adapt_update(fec_adapt_state_t *st, float per_pct,
         st->holdoff_epochs = 2;
     } else {
         /*
-         * rx_drops == 0 and per_pct < 10%:
-         * - At heavy levels (>= 2, RS(8,3)/RS(8,4), 37.5..50% overhead), step down if
-         *   few packets needed recovery (<= 4) and PER < 5%, avoiding permanent lock-in.
-         * - At light/mild levels (<= 1), step down to RS(12,1) when PER < 2% and rec == 0.
+         * Non-escalating epoch (rx_drops < mod_drops and per_pct < 10%):
+         * - Level >= 2 (RS(8,3)/RS(8,4), 37.5..50% overhead): step down when PER < 5% and rec <= 4.
+         * - Level 1 (RS(10,2), 20% overhead): step down to RS(12,1) when PER < 2% and rec <= 2
+         *   (isolated 1-2 recoveries per epoch are already covered by RS(12,1) pure-XOR parity).
+         * - Level 0 (RS(12,1), 8.3% overhead): step down to M=0 bypass when allow_zero_m is
+         *   enabled and PER < 2% with rx_drops == 0 and sparse recoveries (rec <= 3, ~<0.3% of
+         *   traffic where 8.3% FEC parity is strictly net-negative).
          */
-        bool can_step_down = (st->level >= 2U)
-            ? (per_pct < 5.0f && fec_recovered <= 4U)
-            : (per_pct < 2.0f && fec_recovered == 0U);
+        bool can_step_down = false;
+        if (st->level >= 2U) {
+            can_step_down = (rx_drops == 0U && per_pct < 5.0f && fec_recovered <= 4U);
+        } else if (st->level == 1U) {
+            can_step_down = (rx_drops == 0U && per_pct < 2.0f && fec_recovered <= 2U);
+        } else if (st->allow_zero_m) {
+            can_step_down = (rx_drops == 0U && per_pct < 2.0f && fec_recovered <= 3U);
+        }
+
         if (can_step_down) {
             if (st->holdoff_epochs > 0) {
                 st->holdoff_epochs--;
             } else {
                 st->clean_epochs++;
                 if (st->clean_epochs >= 3) {
-                    if (st->level > 0) {
+                    if (st->level > 0U) {
                         st->level--;
+                    } else if (st->allow_zero_m) {
+                        st->bypass = true;
                     }
                     st->clean_epochs = 0;
                 }
