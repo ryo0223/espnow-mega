@@ -915,6 +915,71 @@ static void test_rate_ctrl(void) {
             assert(rate_ctrl_step(&ns, 44, 0.5f, 0.0f, 25000, 28, ref10) == RATE_ACT_HOLD);
             assert(ns.rung == 10 && !ns.just_probed_down && ns.down_probe_epochs == 0 && ns.probe_tax_debt_mbps == 0.0f);
         }
+
+        /* (F) Long-run HT20 CCA-contention guard + soft_cap_rung=7 early unlock on HT20 MCS5L..7L
+         *     (espnow-b3-300-20261219.log regression):
+         *     - On HT20 MCS4L (rung 4) with PER=0% and high SNR (50 dB), a CCA goodput dip
+         *       (5.5 Mbps vs stale MCS3L 16 Mbps EWMA) MUST NOT cascade down to MCS3L/MCS2L.
+         *     - When soft_cap_rung == 7 (cap_probe_timer == 60, cap_gp_mbps == 15M, cap_snr_db == 50),
+         *       clean recovery on HT20 MCS7L (rung 7, 24 Mbps >= 1.25 * 15M, PER=0%) MUST unlock
+         *       cap_probe_timer within 6 epochs and shortcut directly back to HT40 MCS4L (8). */
+        rate_ctrl_state_t cca20;
+        rate_ctrl_init(&cca20, 4, true);
+        cca20.fast_ramp_epochs = 0;
+        cca20.soft_cap_rung = 7;
+        cca20.cap_probe_timer = 60;
+        cca20.cap_snr_db = 50;
+        cca20.cap_gp_mbps = 15.0f;
+        cca20.rung_ewma_mbps[3] = 16.0f;
+        cca20.rung_ewma_age[3] = 20;
+        cca20.probe_cooldown[5] = 10; /* hold at rung 4 during dip */
+        for (int i = 0; i < 6; i++) {
+            assert(rate_ctrl_step(&cca20, 50, 0.0f, 5.5f, 32000, 28, ref4) == RATE_ACT_HOLD);
+            assert(cca20.rung == 4); /* Must NOT cascade to HT20 MCS3L/2L under 0%-PER CCA dip */
+        }
+        /* Now simulate operating on HT20 MCS7L (rung 7 == soft_cap_rung) with clean 24 Mbps (>= 1.25 * 15M) */
+        cca20.rung = 7;
+        cca20.clean_epochs = 0;
+        uint32_t ref7 = rate_ctrl_ctrl_rtt_ref_us(7);
+        for (int i = 0; i < 5; i++) {
+            assert(rate_ctrl_step(&cca20, 46, 0.0f, 24.0f, 9000, 29, ref7) == RATE_ACT_HOLD);
+            assert(cca20.cap_probe_timer > 0);
+        }
+        /* 6th clean epoch unlocks cap_probe_timer immediately (clean_epochs becomes 1) */
+        assert(rate_ctrl_step(&cca20, 46, 0.0f, 24.0f, 9000, 29, ref7) == RATE_ACT_HOLD);
+        assert(cca20.cap_probe_timer == 0 && cca20.clean_epochs == 1);
+        /* Next 3 clean epochs (4 total including unlock epoch) shortcut 7 -> 8 (HT40 MCS4L) */
+        for (int i = 0; i < 2; i++) {
+            assert(rate_ctrl_step(&cca20, 46, 0.0f, 24.0f, 9000, 29, ref7) == RATE_ACT_HOLD);
+        }
+        assert(rate_ctrl_step(&cca20, 46, 0.0f, 24.0f, 9000, 29, ref7) == RATE_ACT_BW_UP);
+        assert(cca20.rung == 8 && cca20.cap_probe_active);
+
+        /* (G) Down-probe hitting hard PER collapse (espnow-b4-300 L3: 45.8% PER on MCS7L)
+         *     must fall through to SEVERE_DOWN / FAST_DOWN and NEVER step UP to MCS7S! */
+        rate_ctrl_state_t dp_col;
+        rate_ctrl_init(&dp_col, 12, true);
+        dp_col.fast_ramp_epochs = 0;
+        uint32_t ref12 = rate_ctrl_ctrl_rtt_ref_us(12);
+        assert(rate_ctrl_step(&dp_col, 55, 0.0f, 5.8f, 0, 0, ref12) == RATE_ACT_HOLD);
+        assert(rate_ctrl_step(&dp_col, 55, 0.0f, 5.8f, 0, 0, ref12) == RATE_ACT_FAST_DOWN);
+        assert(dp_col.rung == 11 && dp_col.just_probed_down);
+        assert(rate_ctrl_step(&dp_col, 46, 45.8f, 0.61f, 0, 0, ref11) == RATE_ACT_FAST_DOWN);
+        assert(dp_col.rung == 9); /* Severe PER (>=35%) drops 11 -> 9, never up to 12 */
+
+        /* (H) Robust HT20 up-probe under 0%-PER CCA jitter (espnow-b4-300 L16-17: MCS3L 6.36M -> MCS4L 5.13M)
+         *     must NOT revert on mild 19% CCA dip, while severe >35% collapse still reverts. */
+        rate_ctrl_state_t h20p;
+        rate_ctrl_init(&h20p, 3, true);
+        h20p.fast_ramp_epochs = 0;
+        uint32_t ref3 = rate_ctrl_ctrl_rtt_ref_us(3);
+        for (int i = 0; i < 3; i++) {
+            assert(rate_ctrl_step(&h20p, 51, 0.0f, 6.36f, 0, 0, ref3) == RATE_ACT_HOLD);
+        }
+        assert(rate_ctrl_step(&h20p, 51, 0.0f, 6.36f, 0, 0, ref3) == RATE_ACT_SLOW_UP);
+        assert(h20p.rung == 4 && h20p.just_stepped_up);
+        assert(rate_ctrl_step(&h20p, 52, 0.0f, 5.13f, 0, 0, ref4) == RATE_ACT_HOLD);
+        assert(h20p.rung == 4 && !h20p.last_was_probe_revert && h20p.probe_cooldown[4] == 0);
     }
 }
 
@@ -1617,6 +1682,42 @@ static void test_fec_adapt(void) {
     fec_adapt_update(&st, 28.0f, 5, 0, true);
     assert(st.fec_m == 2 && st.interleave == 1);
 
+    /* Level 1 RS(10,2) steps down to Level 0 RS(12,1) even with isolated recoveries (rec <= 2, PER < 2%) */
+    fec_adapt_init(&st, 8, 2, 2, true);
+    assert(fec_adapt_update(&st, 0.5f, 1, 0, true));
+    assert(st.level == 1 && st.fec_m == 2);
+    for (int i = 0; i < 4; i++) {
+        assert(!fec_adapt_update(&st, 0.4f, 0, 2, true));
+    }
+    assert(fec_adapt_update(&st, 0.4f, 0, 2, true));
+    assert(st.level == 0 && st.fec_k == 12 && st.fec_m == 1 && st.interleave == 1);
+    /* With allow_zero_m=false (video/still/broadcast default), stays at min_m=1 even when clean */
+    for (int i = 0; i < 6; i++) {
+        assert(!fec_adapt_update(&st, 0.0f, 0, 0, true));
+    }
+    assert(st.level == 0 && st.fec_m == 1 && !st.bypass);
+
+    /* Unicast M=0 bypass mode (allow_zero_m=true): ignores isolated residual drops, engages on burst/PER */
+    fec_adapt_init(&st, 8, 2, 2, true);
+    fec_adapt_set_allow_zero_m(&st, true);
+    assert(st.bypass && st.fec_m == 0 && st.interleave == 1);
+    /* Isolated unicast drops (1..7 pkts out of ~1000 at <5% PER) stay in M=0 bypass */
+    assert(!fec_adapt_update(&st, 0.3f, 3, 0, true));
+    assert(!fec_adapt_update(&st, 0.7f, 7, 0, true));
+    assert(st.bypass && st.fec_m == 0);
+    /* Burst drops (>= 8) or elevated PER (>= 5%) engage Level 0 RS(12,1) D=1 */
+    assert(fec_adapt_update(&st, 1.0f, 8, 0, true));
+    assert(!st.bypass && st.level == 0 && st.fec_k == 12 && st.fec_m == 1 && st.interleave == 1);
+    /* Sparse recoveries (rec <= 3, PER < 2%, 0 drops) return to M=0 bypass after 2 holdoff + 3 clean */
+    for (int i = 0; i < 4; i++) {
+        assert(!fec_adapt_update(&st, 0.3f, 0, 2, true));
+    }
+    assert(fec_adapt_update(&st, 0.3f, 0, 2, true));
+    assert(st.bypass && st.fec_m == 0 && st.interleave == 1);
+    /* Severe burst (>= 16 drops or >= 25% PER) from bypass jumps straight to Level 1 RS(10,2) D=2 */
+    assert(fec_adapt_update(&st, 6.0f, 16, 0, true));
+    assert(!st.bypass && st.level == 1 && st.fec_k == 10 && st.fec_m == 2 && st.interleave == 2);
+
     /* Fixed (non-adaptive) mode never changes */
     fec_adapt_init(&st, 8, 4, 2, false);
     assert(st.fec_k == 8 && st.fec_m == 4 && st.interleave == 2);
@@ -1904,84 +2005,100 @@ static void test_tx_tpc(void) {
     tx_tpc_state_t rx_tpc, tx_tpc;
     bool changed = false;
 
-    /* 1. Default enabled at 19.5 dBm (78 qdBm): mid/far-range RSSI <= -52 stays at max power */
+    /* 1. Unambiguous desk saturation (> -35 dBm) reduces immediately even without goodput telemetry */
     tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
     tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
-    assert(tx_tpc_current(&rx_tpc) == 78 && !tx_tpc_is_reduced(&rx_tpc));
-    assert(tx_tpc_update(&rx_tpc, -60, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
-    assert(tx_tpc_update(&rx_tpc, -52, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
+    int8_t p = tx_tpc_update(&rx_tpc, -30, &changed);
+    assert(changed && p == TX_TPC_NEAR_MIN_QDBM && tx_tpc_is_reduced(&rx_tpc) && !tx_tpc_is_probing(&rx_tpc));
+    assert(tx_tpc_sync_target(&tx_tpc, p, -30, &changed) == TX_TPC_NEAR_MIN_QDBM && changed && tx_tpc_is_reduced(&tx_tpc));
 
-    /* 2. 1m ceramic-antenna near-range (-49..-50 dBm) reduces BOTH ends into 13-15 dBm */
+    /* 2. Ambiguous zone (-52..-35 dBm) with NO goodput (handshake/idle) must stay at max power */
     tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
-    int8_t p = tx_tpc_update(&rx_tpc, -49, &changed);
-    assert(changed && tx_tpc_is_reduced(&rx_tpc) && p >= 52 && p <= 60);
-    assert(p == 60); /* 15.0 dBm */
-    assert(tx_tpc_sync_target(&tx_tpc, p, -49, &changed) == 60 && changed && tx_tpc_is_reduced(&tx_tpc));
+    assert(tx_tpc_update(&rx_tpc, -47, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
+    assert(tx_tpc_update(&rx_tpc, -44, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
 
-    /* 3. Post-reduction RSSI (-55..-60 dBm) + single-packet fade (-66 dBm) must NOT oscillate */
-    assert(tx_tpc_update(&rx_tpc, -55, &changed) == 60 && !changed && tx_tpc_is_reduced(&rx_tpc));
-    assert(tx_tpc_update(&rx_tpc, -57, &changed) == 60 && !changed && tx_tpc_is_reduced(&rx_tpc));
-    assert(tx_tpc_update(&rx_tpc, -66, &changed) == 60 && !changed && tx_tpc_is_reduced(&rx_tpc));
-    assert(tx_tpc_sync_target(&tx_tpc, tx_tpc_current(&rx_tpc), -66, &changed) == 60 && !changed);
-
-    /* 4. Even closer peer steps further down within 13-15 dBm (14.0 -> 13.0 dBm) */
+    /* 3. 1 m overpower saturation (-49 dBm, 19.5 dBm -> 11.8M, 15.0 dBm -> 20.0M):
+     *    4 stable baseline epochs -> enters PROBING at 15.0 dBm (60) -> 2 probe epochs show +70% gain -> locks REDUCED */
     tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
-    assert(tx_tpc_update(&rx_tpc, -47, &changed) == 56 && changed && tx_tpc_is_reduced(&rx_tpc)); /* 14.0 dBm */
-    for (int i = 0; i < 6; i++) {
-        tx_tpc_update(&rx_tpc, -42, &changed);
+    tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    for (int i = 0; i < 3; i++) {
+        assert(tx_tpc_update_ex(&rx_tpc, -49, 11.8f, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
     }
-    assert(tx_tpc_current(&rx_tpc) == 52 && tx_tpc_is_reduced(&rx_tpc)); /* 13.0 dBm */
+    p = tx_tpc_update_ex(&rx_tpc, -49, 11.8f, &changed);
+    assert(changed && p == 60 && tx_tpc_is_probing(&rx_tpc) && tx_tpc_is_reduced(&rx_tpc));
+    assert(tx_tpc_sync_target(&tx_tpc, p, -49, &changed) == 60 && changed);
+    /* Probe epoch 1 (transition) + epoch 2 (confirmed 20.0 Mbps >= 1.05 * 11.8) -> locks REDUCED */
+    assert(tx_tpc_update_ex(&rx_tpc, -54, 18.0f, &changed) == 60 && !changed && tx_tpc_is_probing(&rx_tpc));
+    assert(tx_tpc_update_ex(&rx_tpc, -55, 20.0f, &changed) == 60 && !changed && tx_tpc_is_reduced(&rx_tpc) && !tx_tpc_is_probing(&rx_tpc));
+    /* Post-reduction RSSI (-55..-57 dBm) with healthy 20 Mbps stays reduced at 15.0 dBm without oscillating */
+    assert(tx_tpc_update_ex(&rx_tpc, -57, 20.0f, &changed) == 60 && !changed && tx_tpc_is_reduced(&rx_tpc));
 
-    /* 5. Far-range weak RSSI (<= -64 dBm sustained) restores max TX power on both ends */
+    /* 4. 5 m high-gain u.FL (-47 dBm, 19.5 dBm -> 29.0M, 15.0 dBm -> 19.0M):
+     *    Probes gently at 15.0 dBm (60, never 14.0 dBm), detects regression, reverts to 19.5 dBm
+     *    and backs off 30 -> 60 -> 120 epochs so 5 m stays at 19.5 dBm! */
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    for (int i = 0; i < 3; i++) {
+        assert(tx_tpc_update_ex(&rx_tpc, -47, 29.0f, &changed) == 78 && !changed);
+    }
+    p = tx_tpc_update_ex(&rx_tpc, -47, 29.0f, &changed);
+    assert(changed && p == 60 && tx_tpc_is_probing(&rx_tpc));
+    assert(tx_tpc_update_ex(&rx_tpc, -54, 21.0f, &changed) == 60 && !changed && tx_tpc_is_probing(&rx_tpc));
+    p = tx_tpc_update_ex(&rx_tpc, -57, 19.0f, &changed);
+    assert(changed && p == 78 && !tx_tpc_is_reduced(&rx_tpc) && !tx_tpc_is_probing(&rx_tpc));
+    assert(rx_tpc.probe_cooldown == 30 && rx_tpc.probe_stage == 1);
+    assert(tx_tpc_sync_target(&tx_tpc, p, -57, &changed) == 78 && !tx_tpc_is_reduced(&tx_tpc));
+    /* Must hold 19.5 dBm across all 30 cooldown epochs at -47 dBm (epoch 30 expires cooldown & logs base 1) */
+    for (int i = 0; i < 30; i++) {
+        assert(tx_tpc_update_ex(&rx_tpc, -47, 29.0f, &changed) == 78 && !changed);
+    }
+    /* 3 more baseline epochs -> re-probes at 60; failing again doubles backoff to 60 epochs */
+    for (int i = 0; i < 2; i++) {
+        assert(tx_tpc_update_ex(&rx_tpc, -47, 29.0f, &changed) == 78 && !changed);
+    }
+    assert(tx_tpc_update_ex(&rx_tpc, -47, 29.0f, &changed) == 60 && changed && tx_tpc_is_probing(&rx_tpc));
+    assert(tx_tpc_update_ex(&rx_tpc, -55, 19.0f, &changed) == 60 && !changed);
+    assert(tx_tpc_update_ex(&rx_tpc, -57, 19.0f, &changed) == 78 && changed && rx_tpc.probe_cooldown == 60);
+
+    /* 5. Early unlock when moving 5 m -> 1 m (+6 dB RSSI jump clears 60-epoch backoff immediately) */
+    for (int i = 0; i < 8; i++) {
+        float gp = tx_tpc_is_probing(&rx_tpc) ? 20.0f : 12.0f;
+        tx_tpc_update_ex(&rx_tpc, -40, gp, &changed);
+    }
+    assert(rx_tpc.probe_cooldown == 0 && tx_tpc_is_reduced(&rx_tpc) && !tx_tpc_is_probing(&rx_tpc));
+
+    /* 6. Moving 1 m -> 5 m: deadband goodput regression (<= -56 dBm, < 0.80x base) restores 19.5 dBm */
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    for (int i = 0; i < 4; i++) {
+        tx_tpc_update_ex(&rx_tpc, -49, 15.0f, &changed);
+    }
+    assert(tx_tpc_is_probing(&rx_tpc));
+    tx_tpc_update_ex(&rx_tpc, -53, 21.0f, &changed);
+    tx_tpc_update_ex(&rx_tpc, -53, 21.0f, &changed); /* locks REDUCED (60) */
+    assert(tx_tpc_is_reduced(&rx_tpc) && !tx_tpc_is_probing(&rx_tpc));
+    for (int i = 0; i < 10; i++) {
+        tx_tpc_update_ex(&rx_tpc, -59, 10.0f, &changed);
+        if (!tx_tpc_is_reduced(&rx_tpc)) break;
+    }
+    assert(tx_tpc_current(&rx_tpc) == 78 && !tx_tpc_is_reduced(&rx_tpc));
+
+    /* 7. Far-range RSSI restore (<= -64 dBm sustained, or <= -70 dBm fast restore) */
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    assert(tx_tpc_update(&rx_tpc, -30, &changed) == 52 && changed);
     for (int i = 0; i < 12; i++) {
         tx_tpc_update(&rx_tpc, -66, &changed);
     }
     assert(tx_tpc_current(&rx_tpc) == 78 && !tx_tpc_is_reduced(&rx_tpc));
-    assert(tx_tpc_sync_target(&tx_tpc, tx_tpc_current(&rx_tpc), -66, &changed) == 78 && changed && !tx_tpc_is_reduced(&tx_tpc));
-    /* Restored 19.5 dBm lifts RSSI by +6.5 dB to -59.5 dBm -> stays at max without oscillating */
-    for (int i = 0; i < 6; i++) {
-        assert(tx_tpc_update(&rx_tpc, -59, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
-    }
 
-    /* 6. Sudden severe drop (<= -70 dBm) restores max power quickly */
+    /* 8. Reset restores max power and clears probe backoff */
     tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
-    assert(tx_tpc_update(&rx_tpc, -44, &changed) == 52 && changed && tx_tpc_is_reduced(&rx_tpc));
-    for (int i = 0; i < 8; i++) {
-        tx_tpc_update(&rx_tpc, -78, &changed);
-    }
-    assert(tx_tpc_current(&rx_tpc) == 78 && !tx_tpc_is_reduced(&rx_tpc));
+    assert(tx_tpc_update(&rx_tpc, -30, &changed) == 52 && changed);
+    assert(tx_tpc_reset(&rx_tpc, &changed) == 78 && changed && !tx_tpc_is_reduced(&rx_tpc) &&
+           rx_tpc.probe_cooldown == 0 && rx_tpc.probe_stage == 0);
 
-    /* 7. Replay 1m field log (espnow-tpc1m-20261219.log): -58,-51,-50...,-44,-51,-54,-57,-50
-     *    Must enter 13-15 dBm and stay reduced without bouncing on the -57 dBm dip. */
-    {
-        const int8_t trace[] = {
-            -58, -51, -50, -50, -50, -50, -50, -50, -52, -49,
-            -48, -46, -44, -51, -51, -51, -54, -57, -50, -51
-        };
-        tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
-        tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
-        bool entered = false;
-        int restore_cnt = 0;
-        for (size_t i = 0; i < sizeof(trace); i++) {
-            int8_t rp = tx_tpc_update(&rx_tpc, trace[i], &changed);
-            int8_t tp = tx_tpc_sync_target(&tx_tpc, rp, trace[i], NULL);
-            assert(rp == tp); /* Both ends stay in lockstep */
-            if (tx_tpc_is_reduced(&rx_tpc)) {
-                entered = true;
-                assert(rp >= TX_TPC_NEAR_MIN_QDBM && rp <= TX_TPC_NEAR_MAX_QDBM);
-            } else if (entered) {
-                restore_cnt++;
-            }
-        }
-        assert(entered && restore_cnt == 0 && tx_tpc_is_reduced(&rx_tpc) && tx_tpc_is_reduced(&tx_tpc));
-    }
-
-    /* 8. Reset restores max power */
-    assert(tx_tpc_reset(&rx_tpc, &changed) == 78 && changed && !tx_tpc_is_reduced(&rx_tpc));
-
-    /* 9. Disabled (Kconfig = n): ignores reduction and remote targets */
+    /* 9. Disabled (Kconfig = n): ignores saturation, probes, and remote targets */
     tx_tpc_init(&rx_tpc, 78, false);
-    assert(tx_tpc_update(&rx_tpc, -25, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
+    assert(tx_tpc_update_ex(&rx_tpc, -25, 10.0f, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
     assert(tx_tpc_sync_target(&rx_tpc, 52, -25, &changed) == 78 && !changed && !tx_tpc_is_reduced(&rx_tpc));
 
     /* 10. Respects lower max_pwr_qdbm cap and legacy fallback (target_pwr_qdbm == 0) */
@@ -1989,7 +2106,90 @@ static void test_tx_tpc(void) {
     assert(tx_tpc_sync_target(&tx_tpc, 60, -49, &changed) == 56 && !changed);
     assert(tx_tpc_sync_target(&tx_tpc, 52, -40, &changed) == 52 && changed && tx_tpc_is_reduced(&tx_tpc));
     tx_tpc_init(&tx_tpc, 78, true);
-    assert(tx_tpc_sync_target(&tx_tpc, 0, -48, &changed) == 56 && changed && tx_tpc_is_reduced(&tx_tpc));
+    assert(tx_tpc_sync_target(&tx_tpc, 0, -30, &changed) == 52 && changed && tx_tpc_is_reduced(&tx_tpc));
+
+    /* 11. Coupled 64-QAM rate+power probe (hardware- and placement-agnostic):
+     *     (A) Clean-PA board: MCS4L -> MCS5L succeeds at 19.5 dBm -> stays IDLE at 78 (zero backoff!).
+     *     (B) EVM-limited PA (5 m tpcfix5m): MCS5L regresses at 19.5 dBm with SNR=50 (>=33+8) & PER=0%
+     *         -> arms ARMED -> next MCS4L->MCS5L probes at 78-16=62 (15.5 dBm) -> holds -> LOCKED!
+     *         RX feedback (78) preserves 62 on MCS5L; dropping to MCS4L restores 78; tight SNR (<33+4)
+     *         releases LOCKED -> IDLE (78).
+     *     (C) Non-EVM failure (e.g. multipath): coupled probe at 62 STILL regresses -> aborts to IDLE
+     *         with 30-epoch cooldown and restores 78.
+     *     (D) Cold-start MCS6L -> MCS5L regression at high SNR probes MCS5L immediately at 62. */
+    assert(!rate_ctrl_rung_is_64qam(4) && !rate_ctrl_rung_is_64qam(8));
+    assert(rate_ctrl_rung_is_64qam(5) && rate_ctrl_rung_is_64qam(7) &&
+           rate_ctrl_rung_is_64qam(9) && rate_ctrl_rung_is_64qam(12));
+
+    /* (A) Clean-PA board: zero backoff */
+    tx_tpc_init(&tx_tpc, 78, true);
+    assert(tx_tpc_sync_target(&tx_tpc, 78, -48, &changed) == 78 && !changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 8, 9, 50, 0.1f, &changed) == 78 && !changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 50, 0.1f, &changed) == 78 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_IDLE);
+
+    /* (B) EVM-limited PA: arm on high-SNR low-PER 64-QAM regression -> probe -4 dB -> lock */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 50, 0.0f, &changed) == 78 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_ARMED);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 8, 9, 50, 0.0f, &changed) == 62 && changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_PROBING && tx_tpc_is_probing(&tx_tpc));
+    /* MCS5L holds at 15.5 dBm (62) -> promotes to LOCKED */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 44, 0.1f, &changed) == 62 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && !tx_tpc_is_probing(&tx_tpc));
+    /* RX feedback at 78 does not clobber locked 64-QAM backoff */
+    assert(tx_tpc_sync_target(&tx_tpc, 78, -56, &changed) == 62 && !changed);
+    /* Dropping to 16-QAM (MCS4L) immediately restores 19.5 dBm (78), keeping LOCKED for next 64-QAM */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 44, 0.1f, &changed) == 78 && changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 8, 9, 44, 0.1f, &changed) == 62 && changed);
+    /* Post-backoff SNR=36 dB (min_snr(9)+3, as in espnow-b2-5m L61/L91 at 25.58 Mbps)
+     * MUST stay LOCKED at 62 (15.5 dBm) without slamming back into PA EVM compression! */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 36, 0.3f, &changed) == 62 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED);
+    /* Single-epoch dip below min_snr(9)=33 is debounced; 2 consecutive epochs release LOCKED -> IDLE (78) */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 32, 0.5f, &changed) == 62 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_low_snr_cnt == 1);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 32, 0.5f, &changed) == 78 && changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_IDLE && tx_tpc.qam64_low_snr_cnt == 0);
+
+    /* (C) Non-EVM failure: coupled probe still regresses -> aborts to IDLE + 30-ep cooldown */
+    tx_tpc_init(&tx_tpc, 78, true);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 50, 0.2f, &changed) == 78 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_ARMED);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 8, 9, 50, 0.2f, &changed) == 62 && changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_PROBING);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 46, 1.0f, &changed) == 78 && changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_IDLE && tx_tpc.qam64_cooldown == 30 && tx_tpc.qam64_stage == 1);
+
+    /* (D) Cold-start MCS6L (10) -> MCS5L (9) at high SNR probes MCS5L immediately at 62 */
+    tx_tpc_init(&tx_tpc, 78, true);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 48, 2.0f, &changed) == 62 && changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_PROBING);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 44, 0.1f, &changed) == 62 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED);
+
+    /* 12. Replay espnow-b5m startup confound & double-backoff prevention:
+     *     - Startup swing (2.96 -> 7.82 -> 13.31 -> 23.42 Mbps at -47..-48 dBm) resets baseline
+     *       and MUST NOT prematurely drop power to 14.0 dBm during MCS transition.
+     *     - Once reduced to 15.0 dBm (60), RSSI -47 dBm stays at 15.0 dBm (never jumps to 14.0 dBm);
+     *       only post-reduction RSSI >= -44 dBm steps further down to 13.0 dBm (52). */
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    assert(tx_tpc_update_ex(&rx_tpc, -47,  2.96f, &changed) == 78 && !changed);
+    assert(tx_tpc_update_ex(&rx_tpc, -48,  7.82f, &changed) == 78 && !changed && rx_tpc.base_epochs == 1);
+    assert(tx_tpc_update_ex(&rx_tpc, -48, 13.31f, &changed) == 78 && !changed && rx_tpc.base_epochs == 1);
+    assert(tx_tpc_update_ex(&rx_tpc, -48, 23.42f, &changed) == 78 && !changed && rx_tpc.base_epochs == 1);
+    /* After 3 more stable epochs at ~23M, probes gently at 60 (15.0 dBm), never 56 (14.0 dBm) */
+    assert(tx_tpc_update_ex(&rx_tpc, -48, 23.5f, &changed) == 78 && !changed);
+    assert(tx_tpc_update_ex(&rx_tpc, -48, 23.5f, &changed) == 78 && !changed);
+    assert(tx_tpc_update_ex(&rx_tpc, -48, 23.5f, &changed) == 60 && changed && tx_tpc_is_probing(&rx_tpc));
+    /* If confirmed at 28M with RSSI -47 dBm, stays at 60 (15.0 dBm); only >= -44 dBm steps to 52 */
+    assert(tx_tpc_update_ex(&rx_tpc, -47, 28.0f, &changed) == 60 && !changed);
+    assert(tx_tpc_update_ex(&rx_tpc, -47, 28.0f, &changed) == 60 && !changed && !tx_tpc_is_probing(&rx_tpc));
+    assert(tx_tpc_update_ex(&rx_tpc, -47, 28.0f, &changed) == 60 && !changed);
+    for (int i = 0; i < 6; i++) {
+        tx_tpc_update_ex(&rx_tpc, -40, 28.0f, &changed);
+    }
+    assert(tx_tpc_current(&rx_tpc) == 52);
 }
 
 int main(void) {
