@@ -1,6 +1,6 @@
 # `fast_espnow` Verified Test & Benchmark Results
 
-> **Release Scope (`v0.0.2`):** Section 1 & Section 2 include verified **`v0.0.2` (2026-12-18)** same-time A/B benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling `v0.0.2` intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_BENCH_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`.
+> **Release Scope (`v0.0.3`):** Section 1 & Section 2 include verified **`v0.0.3` (2026-12-19)** and **`v0.0.2` (2026-12-18)** benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling `v0.0.2` intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_BENCH_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`.
 
 All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified Wi-Fi binary blobs or kernel patches) using:
 - **Seeed XIAO ESP32-C6** (`BASE MAC 10:bd:a3:xx:xx:xx`, `GPIO3=0` RF switch enable, `GPIO14=1` external u.FL antenna unless noted)
@@ -41,6 +41,20 @@ All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified 
 
 ---
 
+
+### `v0.0.3` Verified Benchmarks (2026-12-19, HW Debug Stats OFF)
+
+`esp32-p2p-bench` — C6 TX → S3 RX, 2.4 GHz JP Ch 13 (`1,470 B` ESP-NOW v2.0, `CONFIG_BENCH_HW_STATS_DEBUG=n`, full RF cal, shared `espnow_mega_core`):
+
+| Scenario | Firmware | Channel / Config | Average | Peak / Max | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **5 m Unicast (Capped `HT40 MCS5L`)** | **`v0.0.3`** | `Ch 13`, `CONFIG_BENCH_MAX_RUNG=9` | **`31.72 Mbps`** | **`35.68 Mbps`** | Highest 5 m throughput; avoids 64-QAM 3/4+ HW-retry stalls |
+| **5 m Unicast (Learned Cap, 5 min)** | **`v0.0.3`** | `Ch 13`, uncapped adaptive (`soft_cap` + down-probe) | **`21.39 Mbps`** | — | Sustained 5-minute adaptive run without manual rung cap |
+| **1 m Unicast (Coordinated TPC)** | **`v0.0.3`** | `Ch 13`, `CONFIG_ESPNOW_MEGA_TPC=y` (`13 dBm`) | **`17.07 – 17.56 Mbps`** | `25.74 Mbps` | Eliminates near-range overpower saturation on Ch 13 |
+| *1:1 Broadcast A/B (Closed)* | *`v0.0.3` (A/B)* | *`CONFIG_BENCH_TX_BROADCAST=y` + Cauchy FEC* | *`~15.3 – 15.6 Mbps` RX-effective* | — | *Closed for 1:1 (unicast outperforms broadcast in 1:1 links)* |
+| *MAC Retry-Zero A/B (Closed)* | *`v0.0.3` (A/B)* | *`CONFIG_BENCH_RETRY_COUNTER_ZERO=y` (`retry_counter(0,0)`)* | *`5.99 Mbps`* | — | *Closed (ACK wait remains while losing fast HW retry recovery)* |
+
+---
 
 ### `v0.0.2` Verified A/B Benchmarks (2026-12-18, HW Debug Stats OFF)
 

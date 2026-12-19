@@ -1,15 +1,16 @@
-# Zero-AP High-Throughput ESP-NOW v2.0 & Live Video (`fast_espnow` v0.0.2)
+# Zero-AP High-Throughput ESP-NOW v2.0 & Live Video (`fast_espnow` v0.0.3)
 
 Connectionless, **100% stock-firmware** Wi-Fi P2P transport & zero-router live video streaming on **ESP32-C6 / ESP32-S3** (ESP-IDF v5.4.5).
 
 ## Key Highlights
 - **No router, no SoftAP, no Wi-Fi firmware patches:** Runs on unmodified stock Espressif `esp_wifi` / `esp_now` v2.0 libraries.
-- **`30.91–31.05 Mbps` unicast avg at desk range** (`v0.0.2` auto / fixed Ch 6; up to `42.64 Mbps` broadcast peak) and **`11.22–17.13 Mbps` avg / `22.58 Mbps` peak at 5 m** with external u.FL + placement (`8.27 Mbps` avg vs `1.98 Mbps` `v0.0.1` baseline in same-time ceramic A/B — **4.2× faster** at 5 m, **47×+ avg** at desk vs default ESP-NOW v2.0's `0.65 Mbps`).
+- **`31.72 Mbps` avg / `35.68 Mbps` peak at 5 m** (`v0.0.3` Ch 13 capped `HT40 MCS5L`), **`21.39 Mbps` 5-min avg** with learned adaptive cap, **`17.07–17.56 Mbps` avg at 1 m** with coordinated TPC (`13 dBm`), and **`30.91–31.05 Mbps` avg at desk** (`v0.0.2` Ch 6; up to `42.64 Mbps` broadcast peak — **48×+ avg** vs default ESP-NOW v2.0's `0.65 Mbps`).
 - **Self-negotiating PHY & MAC layer:**
-  - **Promiscuous Airtime & 802.11e/k BSS Load Channel Selection** (`4 × 150 ms = 600 ms/node` virtual-carrier-sense busy-ratio + BSS Load IE fusion exchanged via `HELLO.ch_scores[4]`)
-  - **Rung-Scaled Watermark Batch-Refill Pipelining** (`q=6..16` at `rung >= 3` for 14–35+ Mbps, `q=3..8` at `MCS1..2`, `q=2..4` at `MCS0`)
-  - **OLLA + ContRA + Minstrel-HT Goodput Guard** 9-rung adaptive rate control (`HT40 MCS7S/MCS5` ↔ `HT20 MCS7S/5/4/3/2/1/0`) with hidden-retry goodput regression revert, exponential probe backoff, and OLLA restore
-  - **RSSI-feedback damped TPC (802.11k-inspired)** (scales TX power from `19.5 dBm` down to `10.0 dBm` at close range)
+  - **Shared Core (`components/espnow_mega_core/`)** unified across `esp32-p2p-bench`, `espnow-live-video`, and `examples/still-photo-test`
+  - **Multi-Pass Airtime & 802.11e/k BSS Load Channel Selection** (`2 × 120 ms/ch` across JP Ch 1/6/11/12/13, zero Ch 12/13 band-edge penalty) + **CCA-starvation-aware runtime channel retreat** (triggers on PER, RTT p50 inflation, goodput collapse, or low ok-rate)
+  - **Adaptive Cauchy `RS(K, M)` FEC** (`M <= 4`, inter-block interleave depth `D = 2`) recovering up to `2*M` consecutive burst drops
+  - **13-Rung LGI-First Adaptive Rate Control** (`HT20 MCS0L..7L` + `HT40 MCS4L..7S`) with learned soft cap, bidirectional goodput down-probe, 10% probe-tax accounting, dip-guard, and `HT20 MCS4L..7L -> HT40 MCS4L` shortcut
+  - **Coordinated Near-Range TPC (`tx_tpc`, `CONFIG_ESPNOW_MEGA_TPC=y`)** reducing both TX and RX into `13–15 dBm` with EWMA smoothing and 12 dB hysteresis to prevent near-range saturation
   - **Gilbert-Elliott** burst-loss telemetry
 - **Zero-AP Live HD Video:** Demonstrated `1080p` MJPEG at **`23 FPS / 12.47 Mbps` over the air (`0` drops)** at desk range, and 5 m live streaming (`3.4 FPS` avg / `8.2 FPS` peak).
 
@@ -17,16 +18,18 @@ Connectionless, **100% stock-firmware** Wi-Fi P2P transport & zero-router live v
 
 Full details, logs, and recorded artifacts are compiled in [`BENCHMARKS.md`](BENCHMARKS.md).
 
-> **Release `v0.0.2` Benchmarks (2026-12-18):** Unicast desk and 5 m A/B throughput rows below reflect verified `v0.0.2` measurements (`CONFIG_BENCH_HW_STATS_DEBUG=n`; keep HW debug stats OFF during benchmarking as enabling them drops 5 m throughput to `1.4–1.8 Mbps`). Live video recordings are from `v0.0.1` (FEC-off); enabling `v0.0.2` intra-frame `RS(K, 2)` FEC adds ~20% (`K=10`) to ~25% (`K=8`) parity overhead.
+> **Release `v0.0.3` Benchmarks (2026-12-19):** Verified `v0.0.3` measurements below use `CONFIG_BENCH_HW_STATS_DEBUG=n` (keep HW debug stats OFF during benchmarking as enabling them drops 5 m throughput to `1.4–1.8 Mbps`). Live video recordings are from `v0.0.1` (FEC-off).
 
 | Test | Throughput | Speedup vs Default v2.0 |
 | :--- | :--- | :--- |
 | Default ESP-NOW v1.0 (`1M`, `250 B`, `q=1`) | `0.47 Mbps` | `0.7×` |
 | Default ESP-NOW v2.0 (`1M`, `1,470 B`, `q=1`) | `0.65 Mbps` | `1.0×` *(baseline)* |
 | SoftAP + UDP (lwIP, `HT40`) | `14.43 – 16.77 Mbps` | `22× – 26×` |
+| **`fast_espnow` `v0.0.3` Unicast (5 m, Ch 13, capped `HT40 MCS5L`)** | **`31.72 Mbps` avg / `35.68 Mbps` max** | **`48.8×` avg / `54.9×` peak** |
+| **`fast_espnow` `v0.0.3` Unicast (5 m, Ch 13, learned-cap 5 min)** | **`21.39 Mbps` avg** | **`32.9×` avg** |
+| **`fast_espnow` `v0.0.3` Unicast (1 m, Ch 13, coordinated TPC)** | **`17.07 – 17.56 Mbps` avg** | **`26.3× – 27.0×` avg** |
 | **`fast_espnow` `v0.0.2` Unicast (Desk, Ch 6 fixed / auto)** | **`31.05 Mbps` avg** (fixed) / **`30.91 Mbps` avg** (auto) | **`~47.6× – 47.8×` avg** |
 | **`fast_espnow` `v0.0.2` Unicast (5 m Ceramic, `-66 dBm` A/B)** | **`8.27 Mbps` avg / `9.70 Mbps` peak** *(vs `v0.0.1` `1.98 / 3.03 Mbps` same-time)* | **`12.7×` avg (`4.2×` vs `v0.0.1`)** |
-| **`fast_espnow` `v0.0.2` Unicast (5 m u.FL + placement)** | **`11.22 – 17.13 Mbps` avg / `22.58 Mbps` peak** | **`17.3× – 34.7×`** |
 | **`fast_espnow` Broadcast (Desk, `HT40 MCS7 SGI`, `~5.7%` unpaced loss)** | **`39.06 – 42.64 Mbps`** *(41.85 Mbps S3 RX)* | **`60.1× – 65.6×` peak** |
 
 ### Live Video Tests (`espnow-live-video`)
@@ -35,6 +38,7 @@ Full details, logs, and recorded artifacts are compiled in [`BENCHMARKS.md`](BEN
 - **1080p (`1920×1080` MJPEG, 5 m):** `3.4 FPS` avg (`8.2 FPS / 4.84 Mbps` peak, `RSSI -41` to `-62 dBm`, wireless-link-bound) ([`live_5m.mp4`](espnow-live-video/live_5m.mp4), [`live_5m.jpg`](espnow-live-video/live_5m.jpg))
 
 ## Project Layout
+- [`components/espnow_mega_core/`](components/espnow_mega_core/) — Shared ESP-IDF component (`rate_ctrl`, `chan_select`, `fec_rs2`, `bench_fec`, `vid_pacing`, `tx_tpc`, `hw_debug_stats`) used by bench, video, and still-photo modes.
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Complete compiled benchmark tables, 5 m tests, video recordings, and verification results.
 - [`esp32-p2p-bench/`](esp32-p2p-bench/) — Benchmark firmware & [`fast_espnow.h`](esp32-p2p-bench/main/fast_espnow.h) / [`fast_espnow.c`](esp32-p2p-bench/main/fast_espnow.c) transport module.
 - [`espnow-live-video/`](espnow-live-video/) — Zero-AP live camera TX (XIAO ESP32S3 Sense) + USB RX Bridge (XIAO ESP32C6) + [`viewer.py`](espnow-live-video/viewer.py) (web viewer & MP4 recorder).
@@ -127,6 +131,18 @@ This project uses only unmodified stock Espressif ESP-IDF Wi-Fi / ESP-NOW APIs a
 ## Design Notes & References
 - **Wi-Fi NAN (Wi-Fi Aware):** Camps-Mur et al., *Enabling Always-On Service Discovery: Wi-Fi Neighbor Awareness Networking (NAN)*, IEEE Wireless Communications, 2015 (`DOI: 10.1109/MWC.2015.7096294`).
 - **Rate Control & Telemetry Concepts:** Outer Loop Link Adaptation (OLLA), contextual-bandit rate selection (ContRA), RSSI-feedback damped TPC (802.11k-inspired), and Gilbert-Elliott two-state burst-loss telemetry.
+
+## Changelog
+
+### v0.0.3 (2026-12-19)
+- **Shared Core Component (`components/espnow_mega_core/`):** Unified rate control, channel selection/retreat, FEC, pacing, TPC, and HW debug stats across `esp32-p2p-bench`, `espnow-live-video`, and `examples/still-photo-test`.
+- **Adaptive Cauchy FEC (`M <= 4`, `D = 2`):** Extended GF(256) Cauchy `RS(K, M)` up to 4 parity packets per block with 2-block inter-block interleaving (`bench_fec`, `fec_rs2`, `still_session`) and automatic scaling between `RS(12,1) D=1` and `RS(8,4) D=2`.
+- **13-Rung LGI-First Rate Ladder:** Expanded ladder to `HT20 MCS0L..MCS7L` + `HT40 MCS4L..MCS7S` with LGI indoor multipath resilience and direct `HT20 MCS4L..MCS7L -> HT40 MCS4L` recovery shortcut.
+- **Learned Soft Cap, Bidirectional Down-Probe & Probe-Tax Accounting:** Added adaptive upper-rung soft cap with exponential backoff and SNR/goodput unlock, rung-agnostic bidirectional down-probing (bounded by `0.50 × nominal(down_r)` with settling cooldown), 10% amortized probe-tax budget, and steady-state `SLOW_UP` dip-guard.
+- **JP Ch 12/13, Multi-Pass Scan & CCA-Starvation Retreat:** Removed artificial Ch 12/13 band-edge penalties, upgraded promiscuous airtime scan to 2 interleaved passes (`2 × 120 ms/ch`) with peak-biased blending, and extended runtime channel retreat to detect CCA starvation (RTT p50 inflation, goodput collapse, and low ok-rate) even at ~0% PER.
+- **Coordinated Near-Range TPC (`tx_tpc`):** Unified TX/RX power control gated by `CONFIG_ESPNOW_MEGA_TPC` (default `y`); RX coordinates target power from EWMA-smoothed data-frame RSSI and TX adopts it in lockstep, reducing both ends into `13–15 dBm` with 12 dB hysteresis and restoring `19.5 dBm` at longer range.
+- **Full RF Calibration:** Enabled full PHY RF calibration on boot across bench, video, and still `sdkconfig.defaults`.
+- **Bench A/B Kconfig Controls:** Added `CONFIG_BENCH_MAX_RUNG`, `CONFIG_BENCH_FIXED_RUNG`, `CONFIG_BENCH_TX_BROADCAST`, `CONFIG_BENCH_BCAST_HIGH_WM`, `CONFIG_BENCH_BCAST_PACE_US`, `CONFIG_BENCH_RETRY_COUNTER_ZERO`, `CONFIG_BENCH_TX_MTU`, `CONFIG_BENCH_FEC_*`, `CONFIG_BENCH_CHAN_RETREAT`, and `CONFIG_BENCH_MAX_TX_POWER_QDBM`.
 
 ## License
 Licensed under the Apache License 2.0. See [LICENSE](LICENSE).
