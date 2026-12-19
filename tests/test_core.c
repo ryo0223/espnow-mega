@@ -297,6 +297,13 @@ static void test_rate_ctrl(void) {
         /* Probe succeeds -> next clean epoch jumps +2 to MCS7L(7) */
         assert(rate_ctrl_step(&fr, 35, 0.0f, 18.0f, 0, 0, 0) == RATE_ACT_SLOW_UP);
         assert(fr.rung == 7);
+
+        /* Under heavy CCA starvation (<50% of nominal ceiling, e.g. cap-b6-5m L2: 10.77M on HT40 MCS4L),
+         * fast ramp steps +1 to MCS5L (9) instead of jumping +2 into MCS6L (10). */
+        rate_ctrl_state_t fr_cca;
+        rate_ctrl_init(&fr_cca, 8, true);
+        assert(rate_ctrl_step(&fr_cca, 47, 0.4f, 10.77f, 0, 0, 0) == RATE_ACT_SLOW_UP);
+        assert(fr_cca.rung == 9);
     }
 
     /* Field regression: near-range PER 0%, SNR 80 dB, ctrl_rtt p95 = 10.7 ms (or even 25 ms)
@@ -1717,6 +1724,12 @@ static void test_fec_adapt(void) {
     /* Severe burst (>= 16 drops or >= 25% PER) from bypass jumps straight to Level 1 RS(10,2) D=2 */
     assert(fec_adapt_update(&st, 6.0f, 16, 0, true));
     assert(!st.bypass && st.level == 1 && st.fec_k == 10 && st.fec_m == 2 && st.interleave == 2);
+    /* Warm-1m regression: 10/2D2 with 0.5% PER and rec=5 (<=6) MUST step down to RS(12,1) after 5 epochs */
+    for (int i = 0; i < 4; i++) {
+        assert(!fec_adapt_update(&st, 0.5f, 0, 5, true));
+    }
+    assert(fec_adapt_update(&st, 0.5f, 0, 5, true));
+    assert(!st.bypass && st.level == 0 && st.fec_k == 12 && st.fec_m == 1 && st.interleave == 1);
 
     /* Fixed (non-adaptive) mode never changes */
     fec_adapt_init(&st, 8, 4, 2, false);
@@ -2146,11 +2159,19 @@ static void test_tx_tpc(void) {
      * MUST stay LOCKED at 62 (15.5 dBm) without slamming back into PA EVM compression! */
     assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 36, 0.3f, &changed) == 62 && !changed);
     assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED);
-    /* Single-epoch dip below min_snr(9)=33 is debounced; 2 consecutive epochs release LOCKED -> IDLE (78) */
+    /* Single-epoch dip below min_snr(9)=33 while holding MCS5L is debounced; 2 consecutive release LOCKED -> IDLE */
     assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 32, 0.5f, &changed) == 62 && !changed);
     assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_low_snr_cnt == 1);
     assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 32, 0.5f, &changed) == 78 && changed);
     assert(tx_tpc.qam64_state == TX_TPC_64QAM_IDLE && tx_tpc.qam64_low_snr_cnt == 0);
+    /* Thermal FAST_DOWN (MCS5L 9 -> MCS4L 8 at SNR=30 < 33, cap-b7-1m L27) releases LOCKED immediately
+     * so next MCS4L -> MCS5L retry runs at full 19.5 dBm (78) instead of repeating 15.5 dBm thermal collapse */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 50, 0.0f, &changed) == 78 && !changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 8, 9, 50, 0.0f, &changed) == 62 && changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 44, 0.1f, &changed) == 62 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 30, 9.2f, &changed) == 78 && changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_IDLE && tx_tpc.qam64_level == 0);
 
     /* (C) Non-EVM failure: coupled probe still regresses -> aborts to IDLE + 30-ep cooldown */
     tx_tpc_init(&tx_tpc, 78, true);
@@ -2161,12 +2182,36 @@ static void test_tx_tpc(void) {
     assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 46, 1.0f, &changed) == 78 && changed);
     assert(tx_tpc.qam64_state == TX_TPC_64QAM_IDLE && tx_tpc.qam64_cooldown == 30 && tx_tpc.qam64_stage == 1);
 
-    /* (D) Cold-start MCS6L (10) -> MCS5L (9) at high SNR probes MCS5L immediately at 62 */
+    /* (D) Cold-start MCS6L (10) -> MCS5L (9) at high SNR probes MCS5L immediately at 62;
+     *     then if MCS6L still fails at 62 with >= +12 dB margin (SNR=54 >= 38+12=50, 1m cold log),
+     *     escalates reversibly to stage 2 (78-26=52 = 13.0 dBm); at 5 m (SNR=45 < 50), stays at 62. */
     tx_tpc_init(&tx_tpc, 78, true);
     assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 48, 2.0f, &changed) == 62 && changed);
-    assert(tx_tpc.qam64_state == TX_TPC_64QAM_PROBING);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_PROBING && tx_tpc.qam64_level == 1);
     assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 44, 0.1f, &changed) == 62 && !changed);
-    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_level == 1);
+    /* 5 m MCS6L failure at SNR=45 (< 38+12=50) must NOT escalate to 13.0 dBm */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 45, 1.5f, &changed) == 62 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_level == 1);
+    /* 1 m MCS6L failure at SNR=54 (>= 38+12=50) ARMS stage 2 for rung >= 10 while keeping
+     * healthy MCS5L at Stage 1 (62 = 15.5 dBm, fixing cap-b6-1m L26 false 13 dBm lock on MCS5L) */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 54, 1.0f, &changed) == 62 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_ARMED && tx_tpc.qam64_level == 2 && tx_tpc.qam64_stage2_rung == 10);
+    /* Staying on MCS5L keeps 15.5 dBm (62) */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 52, 0.2f, &changed) == 62 && !changed);
+    /* Re-probing MCS6L (9 -> 10) launches Stage 2 at 52 (13.0 dBm); holding MCS6L locks Stage 2 */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 10, 52, 0.2f, &changed) == 52 && changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_PROBING && tx_tpc.qam64_level == 2);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 10, 10, 49, 0.2f, &changed) == 52 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_level == 2);
+    /* Failed stage 2 probe on MCS6L (10 -> 9) reverts cleanly to Stage 1 (62 = 15.5 dBm) + 30-ep cooldown */
+    tx_tpc_init(&tx_tpc, 78, true);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 48, 2.0f, &changed) == 62 && changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 48, 0.1f, &changed) == 62 && !changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 54, 1.0f, &changed) == 62 && !changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 10, 52, 0.2f, &changed) == 52 && changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 49, 1.0f, &changed) == 62 && changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_level == 1 && tx_tpc.qam64_cooldown == 30);
 
     /* 12. Replay espnow-b5m startup confound & double-backoff prevention:
      *     - Startup swing (2.96 -> 7.82 -> 13.31 -> 23.42 Mbps at -47..-48 dBm) resets baseline
