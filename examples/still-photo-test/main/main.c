@@ -42,6 +42,7 @@
 #include "chan_select.h"
 #include "rate_ctrl.h"
 #include "tx_tpc.h"
+#include "rt_cfg.h"
 
 #ifdef CONFIG_STILL_ROLE_TX
 #include "esp_camera.h"
@@ -121,9 +122,8 @@ static void add_or_update_peer(const uint8_t mac[6], uint8_t ch, wifi_phy_mode_t
 }
 
 /* ============================================================================
- * DUAL-END AIRTIME + BSS LOAD CHANNEL SCAN (skipped when CONFIG_FIXED_CHANNEL > 0)
+ * DUAL-END AIRTIME + BSS LOAD CHANNEL SCAN (skipped when runtime fixed_ch > 0)
  * ============================================================================ */
-#if CONFIG_FIXED_CHANNEL == 0
 
 static portMUX_TYPE       s_airtime_mux    = portMUX_INITIALIZER_UNLOCKED;
 static chan_airtime_acc_t s_airtime_acc;
@@ -203,7 +203,6 @@ static void scan_channel_scores(uint16_t out_scores[CHAN_SELECT_NUM_CANDS]) {
     esp_wifi_set_promiscuous(false);
     esp_wifi_set_promiscuous_rx_cb(NULL);
 }
-#endif
 
 /* ============================================================================
  * ROLE 1: CAMERA TX (Seeed XIAO ESP32-S3 Sense, OV3660 2048x1536 JPEG)
@@ -447,10 +446,18 @@ static void still_tx_task(void *arg) {
         }
     }
 
+    bool ch_from_nvs = false;
+    uint8_t fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_from_nvs);
+    char ch_s[8];
+    ESP_LOGI(TAG, "Still TX runtime channel config: %s (src=%s, kconfig=%d; console: 'chan <1..13|auto|reset>', 'reboot')",
+             rt_cfg_format_ch(fixed_ch, ch_s, sizeof(ch_s)),
+             ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
+    rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, fixed_ch);
+
     uint16_t tx_scores[CHAN_SELECT_NUM_CANDS] = {0};
-#if CONFIG_FIXED_CHANNEL == 0
-    scan_channel_scores(tx_scores);
-#endif
+    if (fixed_ch == 0U) {
+        scan_channel_scores(tx_scores);
+    }
 
     /* 1. Rendezvous on Ch 11: send STILL_MSG_READY until C6 RX sends STILL_MSG_START */
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
@@ -462,7 +469,7 @@ static void still_tx_task(void *arg) {
     still_ctrl_pkt_t ready = {
         .magic       = STILL_CTRL_MAGIC,
         .msg_type    = STILL_MSG_READY,
-        .primary_ch  = (uint8_t)CONFIG_FIXED_CHANNEL,
+        .primary_ch  = fixed_ch,
         .tx_pwr_qdbm = hello_pwr,
     };
     memcpy(ready.ch_scores, tx_scores, sizeof(tx_scores));
@@ -490,7 +497,9 @@ static void still_tx_task(void *arg) {
     rate_ctrl_init(&rc, start.agreed_rung, allow_ht40);
     tx_tpc_state_t tx_tpc;
     tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, TX_TPC_DEFAULT_ENABLED);
-    int8_t tx_pwr = tx_tpc_sync_target(&tx_tpc, start.tx_pwr_qdbm, start.measured_rssi, NULL);
+    int8_t tx_pwr = (start.primary_ch == STILL_RENDEZVOUS_CH)
+        ? tx_tpc_sync_target(&tx_tpc, start.tx_pwr_qdbm, start.measured_rssi, NULL)
+        : tx_tpc_current(&tx_tpc);
     int base_snr = (int)start.measured_rssi - (int)(start.noise_floor ? start.noise_floor : -95);
     atomic_store(&s_olla_cdb, 0);
 
@@ -506,7 +515,11 @@ static void still_tx_task(void *arg) {
     wifi_second_chan_t cur_sec = (cur_bw == WIFI_BW_HT40) ? (wifi_second_chan_t)start.second_ch : WIFI_SECOND_CHAN_NONE;
     esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
     esp_wifi_set_channel(cur_ch, cur_sec);
-    tx_tpc_apply_target(&tx_tpc, start.tx_pwr_qdbm, start.measured_rssi, TAG, "TX");
+    if (cur_ch == STILL_RENDEZVOUS_CH) {
+        tx_tpc_apply_target(&tx_tpc, start.tx_pwr_qdbm, start.measured_rssi, TAG, "TX");
+    } else {
+        tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
+    }
     tx_pwr = tx_tpc_current(&tx_tpc);
     add_or_update_peer(s_rx_mac, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #ifdef CONFIG_STILL_TX_BROADCAST
@@ -515,8 +528,8 @@ static void still_tx_task(void *arg) {
 #endif
 
     chan_retreat_state_t ch_retreat;
-#if (CONFIG_FIXED_CHANNEL == 0) && defined(CONFIG_STILL_CHAN_RETREAT)
-    const bool retreat_en = true;
+#if defined(CONFIG_STILL_CHAN_RETREAT)
+    const bool retreat_en = (fixed_ch == 0U);
 #else
     const bool retreat_en = false;
 #endif
@@ -769,9 +782,10 @@ static void still_tx_task(void *arg) {
         }
 
         if (s_got_photo_ack) {
-            base_snr = (int)s_ack_pkt.measured_rssi - (int)(s_ack_pkt.noise_floor ? s_ack_pkt.noise_floor : -95);
             tx_tpc_apply_target(&tx_tpc, s_ack_pkt.tx_pwr_qdbm, s_ack_pkt.measured_rssi, TAG, "TX");
             tx_pwr = tx_tpc_current(&tx_tpc);
+            int8_t sm_rssi = tx_tpc.rssi_valid ? tx_tpc_smoothed_rssi(&tx_tpc) : s_ack_pkt.measured_rssi;
+            base_snr = (int)sm_rssi - (int)(s_ack_pkt.noise_floor ? s_ack_pkt.noise_floor : -95);
         }
 
         /* Adapt rate_ctrl rung between photos; skip goodput checks on tiny/non-saturated bursts */
@@ -845,6 +859,8 @@ static void still_tx_task(void *arg) {
 #ifdef CONFIG_STILL_TX_BROADCAST
             add_or_update_peer(STILL_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #endif
+            tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
+            tx_pwr = tx_tpc_current(&tx_tpc);
             rate_ctrl_trigger_fast_ramp(&rc);
             ESP_LOGW(TAG, "CHANNEL RETREAT #%lu (%s) -> Ch %u (%s, sec=%u) (PER=%.1f%%, %.2f Mbps)",
                      (unsigned long)ch_retreat.switch_count,
@@ -974,10 +990,12 @@ static void still_rx_task(void *arg) {
     }
     still_reasm_init(&s_reasm, s_photo_buf, STILL_MAX_PHOTO_BYTES);
 
+    uint8_t rx_fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, NULL);
+    /* Do NOT start rt_cfg_console_start() on Still RX: USB-Serial/JTAG carries binary JPEG framing */
     uint16_t rx_scores[CHAN_SELECT_NUM_CANDS] = {0};
-#if CONFIG_FIXED_CHANNEL == 0
-    scan_channel_scores(rx_scores);
-#endif
+    if (rx_fixed_ch == 0U) {
+        scan_channel_scores(rx_scores);
+    }
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
     esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
 
@@ -994,12 +1012,16 @@ static void still_rx_task(void *arg) {
     int init_rung = rate_ctrl_choose_initial_rung(snr, true);
     bool use_ht40 = rate_ctrl_rung_is_ht40(init_rung);
     chan_select_result_t ch_res = chan_select_resolve(
-        (uint8_t)CONFIG_FIXED_CHANNEL, s_ready_pkt.primary_ch,
+        rx_fixed_ch, s_ready_pkt.primary_ch,
         tx_scores, rx_scores, use_ht40);
 
     s_agreed_ch = ch_res.primary_ch;
     tx_tpc_init(&s_rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, TX_TPC_DEFAULT_ENABLED);
-    s_target_pwr = tx_tpc_update(&s_rx_tpc, (int8_t)rssi, NULL);
+    if (s_agreed_ch == STILL_RENDEZVOUS_CH) {
+        s_target_pwr = tx_tpc_update(&s_rx_tpc, (int8_t)rssi, NULL);
+    } else {
+        s_target_pwr = tx_tpc_current(&s_rx_tpc);
+    }
     uint32_t session_id = (uint32_t)(esp_timer_get_time() & 0xFFFFFFFFULL);
     if (session_id == 0) session_id = 1;
 
@@ -1042,7 +1064,11 @@ static void still_rx_task(void *arg) {
 
     esp_wifi_set_bandwidth(WIFI_IF_STA, (wifi_bandwidth_t)start.agreed_bw);
     esp_wifi_set_channel(start.primary_ch, (wifi_second_chan_t)start.second_ch);
-    tx_tpc_apply(&s_rx_tpc, (int8_t)rssi, TAG, "RX");
+    if (s_agreed_ch == STILL_RENDEZVOUS_CH) {
+        tx_tpc_apply(&s_rx_tpc, (int8_t)rssi, TAG, "RX");
+    } else {
+        tx_tpc_apply_reset(&s_rx_tpc, TAG, "RX");
+    }
     s_target_pwr = tx_tpc_current(&s_rx_tpc);
     add_or_update_peer(s_tx_mac, start.primary_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
 
@@ -1063,6 +1089,8 @@ static void still_rx_task(void *arg) {
             esp_wifi_set_bandwidth(WIFI_IF_STA, (wifi_bandwidth_t)s_sw_bw);
             esp_wifi_set_channel(s_sw_ch, s_sw_sec);
             add_or_update_peer(s_tx_mac, s_sw_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            tx_tpc_apply_reset(&s_rx_tpc, TAG, "RX");
+            s_target_pwr = tx_tpc_current(&s_rx_tpc);
         }
         int64_t now = esp_timer_get_time();
         bool photo_ready = false;

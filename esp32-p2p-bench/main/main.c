@@ -16,6 +16,8 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
+#include "rt_cfg.h"
+#include "ota_mgr.h"
 #include "driver/gpio.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
@@ -326,36 +328,53 @@ static void stats_task(void *arg) {
 #endif
 
 void app_main(void) {
+    ota_mgr_init_boot_health();
     wifi_init_common();
 
-#if CONFIG_BENCH_ROLE_AP
 #if CONFIG_BENCH_MODE_UDP
+#if CONFIG_BENCH_ROLE_AP
     xTaskCreate(stats_task, "stats", 4096, NULL, 5, NULL);
     ESP_LOGI(TAG, "Role: SoftAP RX | Mode: UDP");
     xTaskCreate(udp_rx_task, "udp_rx", 4096, NULL, 6, NULL);
+#else
+    ESP_LOGI(TAG, "Role: STA TX | Mode: UDP");
+    xTaskCreate(udp_tx_task, "udp_tx", 4096, NULL, 6, NULL);
+#endif
 #elif CONFIG_BENCH_MODE_RAW_L2
+#if CONFIG_BENCH_ROLE_AP
     xTaskCreate(stats_task, "stats", 4096, NULL, 5, NULL);
     ESP_LOGI(TAG, "Role: SoftAP RX | Mode: Raw L2");
     ESP_ERROR_CHECK(esp_wifi_internal_reg_rxcb(WIFI_IF_AP, raw_l2_rx_cb));
 #else
-    ESP_LOGI(TAG, "Role: Self-Negotiating ESP-NOW v2.0 RX");
-    fast_espnow_start_rx();
-#endif
-#else
-#if CONFIG_BENCH_MODE_UDP
-    ESP_LOGI(TAG, "Role: STA TX | Mode: UDP");
-    xTaskCreate(udp_tx_task, "udp_tx", 4096, NULL, 6, NULL);
-#elif CONFIG_BENCH_MODE_RAW_L2
     ESP_LOGI(TAG, "Role: STA TX | Mode: Raw L2");
     xTaskCreate(raw_tx_task, "raw_tx", 4096, NULL, 6, NULL);
-#else
-    ESP_LOGI(TAG, "Role: Self-Negotiating ESP-NOW v2.0 TX (peer=%s)", CONFIG_PEER_MAC);
-    uint8_t peer_mac[6];
-    if (!parse_mac_str(CONFIG_PEER_MAC, peer_mac)) {
-        ESP_LOGE(TAG, "Invalid CONFIG_PEER_MAC '%s' (expected AA:BB:CC:DD:EE:FF)", CONFIG_PEER_MAC);
-        return;
-    }
-    fast_espnow_start_tx(peer_mac);
 #endif
+#else
+    bool kconfig_is_tx = false;
+#if !CONFIG_BENCH_ROLE_AP
+    kconfig_is_tx = true;
+#endif
+    bool role_from_nvs = false;
+    rt_cfg_role_t role = rt_cfg_load_bench_role(kconfig_is_tx, &role_from_nvs);
+    if (role == RT_CFG_ROLE_TX) {
+        uint8_t peer_mac[6];
+        char peer_str[18] = "";
+        bool peer_from_nvs = false;
+        if (!rt_cfg_load_peer_mac(CONFIG_PEER_MAC, peer_mac, peer_str, &peer_from_nvs)) {
+            ESP_LOGE(TAG, "Invalid peer MAC (nvs/kconfig '%s', expected AA:BB:CC:DD:EE:FF)", CONFIG_PEER_MAC);
+            return;
+        }
+        ESP_LOGI(TAG, "Role: Self-Negotiating ESP-NOW v2.0 TX (peer=%s, src=%s; role_src=%s)",
+                 peer_str, peer_from_nvs ? "nvs" : "kconfig", role_from_nvs ? "nvs" : "kconfig");
+        rt_cfg_console_configure_bench(true, kconfig_is_tx, CONFIG_PEER_MAC, peer_str);
+        ota_mgr_confirm_boot_health();
+        fast_espnow_start_tx(peer_mac);
+    } else {
+        ESP_LOGI(TAG, "Role: Self-Negotiating ESP-NOW v2.0 RX (role_src=%s)",
+                 role_from_nvs ? "nvs" : "kconfig");
+        rt_cfg_console_configure_bench(false, kconfig_is_tx, CONFIG_PEER_MAC, NULL);
+        ota_mgr_confirm_boot_health();
+        fast_espnow_start_rx();
+    }
 #endif
 }

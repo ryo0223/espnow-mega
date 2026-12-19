@@ -26,6 +26,7 @@
 #include "chan_select.h"
 #include "rate_ctrl.h"
 #include "tx_tpc.h"
+#include "rt_cfg.h"
 
 #if CONFIG_VIDEO_ROLE_TX
 #include "esp_camera.h"
@@ -153,8 +154,6 @@ static void add_or_update_peer(const uint8_t mac[6], uint8_t ch, wifi_phy_mode_t
     set_peer_rate_only(mac, mode, rate);
 }
 
-#if CONFIG_FIXED_CHANNEL == 0
-
 static portMUX_TYPE       s_airtime_mux    = portMUX_INITIALIZER_UNLOCKED;
 static chan_airtime_acc_t s_airtime_acc;
 static volatile bool      s_airtime_active = false;
@@ -252,7 +251,6 @@ static void scan_channel_scores(uint16_t out_scores[CHAN_SELECT_NUM_CANDS]) {
              sums[4].score, sums[4].combined_load_pm / 10.0f,
              sums[5].score, sums[5].combined_load_pm / 10.0f);
 }
-#endif /* CONFIG_FIXED_CHANNEL == 0 */
 
 #if !CONFIG_VIDEO_ROLE_TX
 static tx_tpc_state_t s_rx_tpc;
@@ -493,14 +491,22 @@ static void camera_tx_task(void *arg) {
     vid_adapt_state_t vid_st;
     vid_adapt_init(&vid_st, VID_TIER_FHD, 16);
 
+    bool ch_from_nvs = false;
+    uint8_t fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_from_nvs);
+    char ch_s[8];
+    ESP_LOGI(TAG, "Camera TX runtime channel config: %s (src=%s, kconfig=%d; console: 'chan <1..13|auto|reset>', 'reboot')",
+             rt_cfg_format_ch(fixed_ch, ch_s, sizeof(ch_s)),
+             ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
+    rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, fixed_ch);
+
     while (1) {
-        /* 1. NAN-style channel scan (skipped when CONFIG_FIXED_CHANNEL > 0) */
+        /* 1. NAN-style channel scan (skipped when runtime fixed_ch > 0) */
         uint16_t tx_scores[CHAN_SELECT_NUM_CANDS] = {0};
-#if CONFIG_FIXED_CHANNEL > 0
-        ESP_LOGI(TAG, "Camera TX fixed channel mode: requesting Ch %d (skipping active scan)", CONFIG_FIXED_CHANNEL);
-#else
-        scan_channel_scores(tx_scores);
-#endif
+        if (fixed_ch > 0U) {
+            ESP_LOGI(TAG, "Camera TX fixed channel mode: requesting Ch %u (skipping active scan)", (unsigned)fixed_ch);
+        } else {
+            scan_channel_scores(tx_scores);
+        }
 
         /* 2. Rendezvous handshake on Ch 11 */
         esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
@@ -512,7 +518,7 @@ static void camera_tx_task(void *arg) {
         vid_ctrl_pkt_t hello = {
             .magic       = VID_CTRL_MAGIC,
             .msg_type    = VID_MSG_HELLO,
-            .primary_ch  = (uint8_t)CONFIG_FIXED_CHANNEL,
+            .primary_ch  = fixed_ch,
             .tx_pwr_qdbm = hello_pwr,
         };
         memcpy(hello.ch_scores, tx_scores, sizeof(tx_scores));
@@ -531,16 +537,16 @@ static void camera_tx_task(void *arg) {
         rate_ctrl_init(&rc, ack.agreed_rung, allow_ht40);
         tx_tpc_state_t tx_tpc;
         tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, TX_TPC_DEFAULT_ENABLED);
-        int8_t tx_pwr = tx_tpc_sync_target(&tx_tpc, ack.tx_pwr_qdbm, ack.measured_rssi, NULL);
+        int8_t tx_pwr = (ack.primary_ch == VID_RENDEZVOUS_CH)
+            ? tx_tpc_sync_target(&tx_tpc, ack.tx_pwr_qdbm, ack.measured_rssi, NULL)
+            : tx_tpc_current(&tx_tpc);
         int base_snr = (int)ack.measured_rssi - (int)(ack.noise_floor ? ack.noise_floor : -95);
         atomic_store(&s_olla_cdb, 0);
 
-#if CONFIG_FIXED_CHANNEL > 0
-        if (ack.primary_ch != (uint8_t)CONFIG_FIXED_CHANNEL) {
-            ESP_LOGW(TAG, "Camera TX requested fixed Ch %d, RX selected Ch %u -> following RX Ch %u",
-                     CONFIG_FIXED_CHANNEL, ack.primary_ch, ack.primary_ch);
+        if (fixed_ch > 0U && ack.primary_ch != fixed_ch) {
+            ESP_LOGW(TAG, "Camera TX requested fixed Ch %u, RX selected Ch %u -> following RX Ch %u",
+                     (unsigned)fixed_ch, ack.primary_ch, ack.primary_ch);
         }
-#endif
         ESP_LOGI(TAG, "LINK UP! Ch %u (%s, sec=%u) | Rate=%s | TX=%.1fdBm | RX_RSSI=%ddBm",
                  ack.primary_ch, g_rate_ladder_meta[rc.rung].is_ht40 ? "HT40" : "HT20",
                  (unsigned)ack.second_ch, g_rate_ladder_meta[rc.rung].name, tx_pwr / 4.0f, ack.measured_rssi);
@@ -551,7 +557,11 @@ static void camera_tx_task(void *arg) {
         wifi_second_chan_t cur_sec = (cur_bw == WIFI_BW_HT40) ? (wifi_second_chan_t)ack.second_ch : WIFI_SECOND_CHAN_NONE;
         esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
         esp_wifi_set_channel(cur_ch, cur_sec);
-        tx_tpc_apply_target(&tx_tpc, ack.tx_pwr_qdbm, ack.measured_rssi, TAG, "TX");
+        if (cur_ch == VID_RENDEZVOUS_CH) {
+            tx_tpc_apply_target(&tx_tpc, ack.tx_pwr_qdbm, ack.measured_rssi, TAG, "TX");
+        } else {
+            tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
+        }
         tx_pwr = tx_tpc_current(&tx_tpc);
         add_or_update_peer(C6_RX_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #if CONFIG_VIDEO_TX_BROADCAST
@@ -560,8 +570,8 @@ static void camera_tx_task(void *arg) {
 #endif
 
         chan_retreat_state_t ch_retreat;
-#if (CONFIG_FIXED_CHANNEL == 0) && CONFIG_VIDEO_CHAN_RETREAT
-        const bool retreat_en = true;
+#if CONFIG_VIDEO_CHAN_RETREAT
+        const bool retreat_en = (fixed_ch == 0U);
 #else
         const bool retreat_en = false;
 #endif
@@ -720,13 +730,14 @@ static void camera_tx_task(void *arg) {
             }
             esp_camera_fb_return(fb);
 
-            /* Apply RX feedback (damped TPC + SNR context) */
+            /* Apply RX feedback (damped TPC + smoothed SNR context) */
             if (s_tx_got_fb) {
                 s_tx_got_fb = false;
                 last_fb_rx_us = esp_timer_get_time();
-                base_snr = (int)s_tx_fb.measured_rssi - (int)(s_tx_fb.noise_floor ? s_tx_fb.noise_floor : -95);
                 tx_tpc_apply_target(&tx_tpc, s_tx_fb.tx_pwr_qdbm, s_tx_fb.measured_rssi, TAG, "TX");
                 tx_pwr = tx_tpc_current(&tx_tpc);
+                int8_t sm_rssi = tx_tpc.rssi_valid ? tx_tpc_smoothed_rssi(&tx_tpc) : s_tx_fb.measured_rssi;
+                base_snr = (int)sm_rssi - (int)(s_tx_fb.noise_floor ? s_tx_fb.noise_floor : -95);
             }
 
             /* 500 ms Adaptive MCS/HT20-HT40 + Adaptive Pacing + Dynamic Video Quality + Watchdog */
@@ -851,6 +862,8 @@ static void camera_tx_task(void *arg) {
 #if CONFIG_VIDEO_TX_BROADCAST
                     add_or_update_peer(VID_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #endif
+                    tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
+                    tx_pwr = tx_tpc_current(&tx_tpc);
                     rate_ctrl_trigger_fast_ramp(&rc);
                     ESP_LOGW(TAG, "CHANNEL RETREAT #%lu (%s) -> Ch %u (%s, sec=%u) (PER=%.1f%%, %.2f Mbps)",
                              (unsigned long)ch_retreat.switch_count,
@@ -951,6 +964,7 @@ static wifi_second_chan_t s_rx_sw_sec       = WIFI_SECOND_CHAN_NONE;
 static uint8_t           s_rx_sw_bw         = WIFI_BW_HT20;
 static uint8_t           s_peer_mac[6];
 static uint8_t           s_agreed_ch        = VID_RENDEZVOUS_CH;
+static uint8_t           s_rx_fixed_ch      = 0U;
 static wifi_second_chan_t s_agreed_sec      = WIFI_SECOND_CHAN_BELOW;
 static uint8_t           s_agreed_bw        = WIFI_BW_HT40;
 static uint8_t           s_agreed_rung      = 8;
@@ -1241,7 +1255,7 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             uint8_t init_rung = (uint8_t)rate_ctrl_choose_initial_rung(snr, true);
             bool use_ht40 = rate_ctrl_rung_is_ht40(init_rung);
             chan_select_result_t ch_res = chan_select_resolve(
-                (uint8_t)CONFIG_FIXED_CHANNEL, cp->primary_ch,
+                s_rx_fixed_ch, cp->primary_ch,
                 tx_sc, s_local_scores, use_ht40);
 
             memcpy(s_peer_mac, info->src_addr, 6);
@@ -1250,7 +1264,11 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             s_agreed_sec     = (wifi_second_chan_t)ch_res.second_ch;
             s_agreed_bw      = use_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
             tx_tpc_init(&s_rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, TX_TPC_DEFAULT_ENABLED);
-            s_target_pwr     = tx_tpc_update(&s_rx_tpc, rssi, NULL);
+            if (s_agreed_ch == VID_RENDEZVOUS_CH) {
+                s_target_pwr = tx_tpc_update(&s_rx_tpc, rssi, NULL);
+            } else {
+                s_target_pwr = tx_tpc_current(&s_rx_tpc);
+            }
             s_last_rssi      = rssi;
             s_last_nf        = nf;
             s_last_rx_us     = now;
@@ -1314,11 +1332,11 @@ static void usb_video_tx_task(void *arg) {
 
 static void rx_ctrl_task(void *arg) {
     (void)arg;
-#if CONFIG_FIXED_CHANNEL > 0
-    memset(s_local_scores, 0, sizeof(s_local_scores));
-#else
-    scan_channel_scores(s_local_scores);
-#endif
+    if (s_rx_fixed_ch > 0U) {
+        memset(s_local_scores, 0, sizeof(s_local_scores));
+    } else {
+        scan_channel_scores(s_local_scores);
+    }
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
     esp_wifi_set_channel(VID_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
 
@@ -1352,7 +1370,11 @@ static void rx_ctrl_task(void *arg) {
             esp_wifi_set_channel(s_agreed_ch, s_agreed_sec);
             add_or_update_peer(s_peer_mac, s_agreed_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
 
-            tx_tpc_apply(&s_rx_tpc, (int8_t)s_last_rssi, TAG, "RX");
+            if (s_agreed_ch == VID_RENDEZVOUS_CH) {
+                tx_tpc_apply(&s_rx_tpc, (int8_t)s_last_rssi, TAG, "RX");
+            } else {
+                tx_tpc_apply_reset(&s_rx_tpc, TAG, "RX");
+            }
             s_target_pwr = tx_tpc_current(&s_rx_tpc);
             s_rx_linked = true;
             s_last_rx_us = esp_timer_get_time();
@@ -1366,6 +1388,8 @@ static void rx_ctrl_task(void *arg) {
             esp_wifi_set_bandwidth(WIFI_IF_STA, (wifi_bandwidth_t)s_agreed_bw);
             esp_wifi_set_channel(s_agreed_ch, s_agreed_sec);
             add_or_update_peer(s_peer_mac, s_agreed_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            tx_tpc_apply_reset(&s_rx_tpc, TAG, "RX");
+            s_target_pwr = tx_tpc_current(&s_rx_tpc);
             s_last_rx_us = esp_timer_get_time();
         }
 
@@ -1467,6 +1491,8 @@ void app_main(void) {
              s_fec_slots ? RX_FEC_WINDOW_BLKS : 0,
              s_fec_slots ? (unsigned)(RX_FEC_WINDOW_BLKS * sizeof(rx_fec_slot_t)) : 0U);
 
+    s_rx_fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, NULL);
+    /* Do NOT start rt_cfg_console_start() on Video RX: USB-Serial/JTAG carries binary JPEG framing */
     ESP_ERROR_CHECK(esp_now_register_recv_cb(rx_espnow_cb));
     xTaskCreate(usb_video_tx_task, "usb_vid", 4096, NULL, 10, NULL);
     xTaskCreate(rx_ctrl_task, "rx_ctrl", 4096, NULL, 6, NULL);

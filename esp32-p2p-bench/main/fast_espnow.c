@@ -8,6 +8,9 @@
 #include "bench_fec.h"
 #include "vid_pacing.h"
 #include "tx_tpc.h"
+#include "link_obs.h"
+#include "rt_cfg.h"
+#include "ota_mgr.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -138,8 +141,8 @@ static void add_or_update_peer(const uint8_t mac[6], uint8_t ch, wifi_phy_mode_t
 
 /* ============================================================================
  * NAN-STYLE DUAL-END CHANNEL SCAN (JP 6 cands: [Ch1+, Ch6+, Ch6-, Ch11-, Ch12-, Ch13-])
+ * Always compiled so runtime NVS 'chan auto' works even on fixed-default builds.
  * ============================================================================ */
-#if CONFIG_FIXED_CHANNEL == 0
 
 static portMUX_TYPE       s_airtime_mux    = portMUX_INITIALIZER_UNLOCKED;
 static chan_airtime_acc_t s_airtime_acc;
@@ -238,7 +241,6 @@ static void scan_channel_scores(uint16_t out_scores[CHAN_SELECT_NUM_CANDS]) {
              sums[4].score, sums[4].promisc_busy_pm / 10.0f, sums[4].bss_load_pm / 10.0f, (unsigned long)sums[4].frame_count,
              sums[5].score, sums[5].promisc_busy_pm / 10.0f, sums[5].bss_load_pm / 10.0f, (unsigned long)sums[5].frame_count);
 }
-#endif /* CONFIG_FIXED_CHANNEL == 0 */
 
 /* ============================================================================
  * RX NODE (Negotiates on Rendezvous Ch, hops to best channel, streams feedback)
@@ -277,9 +279,81 @@ typedef struct {
     wifi_second_chan_t switch_sec;
     uint8_t           switch_bw;
     uint8_t           switch_rung;
+    uint8_t           fixed_ch;
 } rx_state_t;
 
 static rx_state_t s_rx = {0};
+static ota_mgr_rx_state_t s_ota_rx = {0};
+static ota_mgr_tx_state_t s_ota_tx = {0};
+
+static espnow_ota_rx_ring_t s_ota_rx_ring;
+static portMUX_TYPE         s_ota_rx_mux      = portMUX_INITIALIZER_UNLOCKED;
+static atomic_bool          s_ota_rx_overflow = false;
+static uint8_t              s_ota_rx_ovf_mac[6];
+static TaskHandle_t         s_ota_rx_task     = NULL;
+
+static void ota_rx_send_ack(const uint8_t src_mac[6], const espnow_ota_ack_pkt_t *ack) {
+    if (!esp_now_is_peer_exist(src_mac)) {
+        add_or_update_peer(src_mac,
+                           s_rx.agreed_ch ? s_rx.agreed_ch : FAST_ESPNOW_RENDEZVOUS_CH,
+                           WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+    }
+    esp_now_send(src_mac, (const uint8_t *)ack, sizeof(*ack));
+}
+
+static void ota_rx_worker_task(void *arg) {
+    (void)arg;
+    static espnow_ota_rx_item_t item;
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+        while (1) {
+            bool got = false;
+            portENTER_CRITICAL(&s_ota_rx_mux);
+            got = espnow_ota_rx_ring_pop(&s_ota_rx_ring, &item);
+            portEXIT_CRITICAL(&s_ota_rx_mux);
+            if (!got) break;
+
+            espnow_ota_ack_pkt_t ack = {0};
+            bool send_ack = false;
+            bool reboot_req = false;
+            ota_mgr_rx_on_packet(&s_ota_rx, item.src_mac, item.data, (int)item.len,
+                                 &ack, &send_ack, &reboot_req);
+            s_rx.last_rx_us = esp_timer_get_time();
+            if (send_ack) {
+                ota_rx_send_ack(item.src_mac, &ack);
+            }
+            if (reboot_req) {
+                ESP_LOGI(TAG, "OTA verified -> rebooting into new partition...");
+                vTaskDelay(pdMS_TO_TICKS(250));
+                esp_restart();
+            }
+        }
+        /* If ring overflowed during a flash erase, send an explicit RETRY NACK so TX resends immediately */
+        if (atomic_exchange_explicit(&s_ota_rx_overflow, false, memory_order_acq_rel)) {
+            uint8_t ovf_mac[6];
+            portENTER_CRITICAL(&s_ota_rx_mux);
+            memcpy(ovf_mac, s_ota_rx_ovf_mac, 6);
+            portEXIT_CRITICAL(&s_ota_rx_mux);
+            espnow_ota_ack_pkt_t nack = {
+                .magic       = ESPNOW_OTA_MAGIC,
+                .msg_type    = (uint8_t)ESPNOW_OTA_MSG_ACK,
+                .status      = (uint8_t)ESPNOW_OTA_STATUS_RETRY,
+                .err_code    = (uint8_t)ESPNOW_OTA_ERR_STATE,
+                .seq         = s_ota_rx.expected_seq,
+                .next_offset = s_ota_rx.written_bytes,
+            };
+            ESP_LOGW(TAG, "OTA RX ring full -> NACK RETRY exp_seq=%lu off=%lu",
+                     (unsigned long)nack.seq, (unsigned long)nack.next_offset);
+            ota_rx_send_ack(ovf_mac, &nack);
+        }
+    }
+}
+
+static void fast_espnow_trigger_ota_send(void);
+static void fast_espnow_abort_ota(void);
+static esp_err_t fast_espnow_ota_push_begin(uint32_t image_size, uint16_t chip_id, const uint8_t sha256[32], uint16_t *chunk_size_out);
+static esp_err_t fast_espnow_ota_push_chunk(uint32_t seq, const uint8_t *payload, uint16_t len, uint32_t *next_off_out);
+static esp_err_t fast_espnow_ota_push_commit(void);
 static portMUX_TYPE s_rx_pong_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
@@ -363,8 +437,31 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
         }
     }
 
-    if (len >= (int)sizeof(fast_ctrl_pkt_t)) {
-        const fast_ctrl_pkt_t *cp = (const fast_ctrl_pkt_t *)data;
+    if (len >= 8) {
+        uint32_t m = 0U;
+        memcpy(&m, data, sizeof(m));
+        if (m == ESPNOW_OTA_MAGIC) {
+            /* Keep RX link watchdog alive during OTA (bench data frames are paused during OTA) */
+            s_rx.last_rx_us = now;
+            const uint8_t *src = (info && info->src_addr) ? info->src_addr : s_rx.peer_mac;
+            bool pushed = false;
+            portENTER_CRITICAL(&s_ota_rx_mux);
+            pushed = espnow_ota_rx_ring_push(&s_ota_rx_ring, src, data, (size_t)len);
+            if (!pushed) {
+                memcpy(s_ota_rx_ovf_mac, src, 6);
+            }
+            portEXIT_CRITICAL(&s_ota_rx_mux);
+            if (!pushed) {
+                atomic_store_explicit(&s_ota_rx_overflow, true, memory_order_release);
+            }
+            if (s_ota_rx_task) {
+                xTaskNotifyGive(s_ota_rx_task);
+            }
+            return;
+        }
+    }
+
+    if (len >= (int)sizeof(fast_ctrl_pkt_t)) {        const fast_ctrl_pkt_t *cp = (const fast_ctrl_pkt_t *)data;
         if (cp->magic == FAST_ESPNOW_CTRL_MAGIC && cp->msg_type == FAST_MSG_HELLO) {
             int8_t rssi = info && info->rx_ctrl ? (int8_t)info->rx_ctrl->rssi : -50;
             int8_t nf   = info && info->rx_ctrl ? (int8_t)info->rx_ctrl->noise_floor : -95;
@@ -387,7 +484,7 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
 #endif
             bool use_ht40 = rate_ctrl_rung_is_ht40(init_rung);
             chan_select_result_t ch_res = chan_select_resolve(
-                (uint8_t)CONFIG_FIXED_CHANNEL, cp->primary_ch,
+                s_rx.fixed_ch, cp->primary_ch,
                 tx_scores, s_rx.local_ch_scores, use_ht40);
 
             memcpy(s_rx.peer_mac, info->src_addr, 6);
@@ -400,7 +497,12 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             s_rx.ch_mismatch   = ch_res.fixed_mismatch;
             s_rx.tx_req_ch     = cp->primary_ch;
             tx_tpc_init(&s_rx.tpc, CONFIG_BENCH_MAX_TX_POWER_QDBM, TX_TPC_DEFAULT_ENABLED);
-            s_rx.target_tx_pwr = tx_tpc_update(&s_rx.tpc, rssi, NULL);
+            if (s_rx.agreed_ch == FAST_ESPNOW_RENDEZVOUS_CH) {
+                s_rx.target_tx_pwr = tx_tpc_update(&s_rx.tpc, rssi, NULL);
+            } else {
+                /* Do not carry rendezvous Ch 6 RSSI across a hop to a different data channel */
+                s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
+            }
             s_rx.last_rssi     = rssi;
             s_rx.last_nf       = nf;
             s_rx.last_rx_us    = now;
@@ -425,12 +527,12 @@ static void rx_ctrl_task(void *arg) {
     (void)arg;
     s_rx.ctrl_task = xTaskGetCurrentTaskHandle();
     fast_espnow_caps_t local = get_local_caps();
-#if CONFIG_FIXED_CHANNEL > 0
-    memset(s_rx.local_ch_scores, 0, sizeof(s_rx.local_ch_scores));
-    ESP_LOGI(TAG, "RX fixed channel mode: Ch %d (skipping active scan)", CONFIG_FIXED_CHANNEL);
-#else
-    scan_channel_scores(s_rx.local_ch_scores);
-#endif
+    if (s_rx.fixed_ch > 0U) {
+        memset(s_rx.local_ch_scores, 0, sizeof(s_rx.local_ch_scores));
+        ESP_LOGI(TAG, "RX fixed channel mode: Ch %u (skipping active scan)", (unsigned)s_rx.fixed_ch);
+    } else {
+        scan_channel_scores(s_rx.local_ch_scores);
+    }
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
     esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
     ESP_LOGI(TAG, "RX started: %s | ESP-NOW v%u (%uB) | caps=0x%lx | Listening on Rendezvous Ch %d",
@@ -485,7 +587,11 @@ static void rx_ctrl_task(void *arg) {
             last_recov = 0;
             last_fb_drops = 0;
             last_fb_recov = 0;
-            tx_tpc_apply(&s_rx.tpc, (int8_t)s_rx.last_rssi, TAG, "RX");
+            if (s_rx.agreed_ch == FAST_ESPNOW_RENDEZVOUS_CH) {
+                tx_tpc_apply(&s_rx.tpc, (int8_t)s_rx.last_rssi, TAG, "RX");
+            } else {
+                tx_tpc_apply_reset(&s_rx.tpc, TAG, "RX");
+            }
             s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
             s_rx.linked = true;
             s_rx.last_rx_us = esp_timer_get_time();
@@ -511,6 +617,8 @@ static void rx_ctrl_task(void *arg) {
             esp_wifi_set_bandwidth(WIFI_IF_STA, (wifi_bandwidth_t)s_rx.agreed_bw);
             esp_wifi_set_channel(s_rx.agreed_ch, s_rx.agreed_sec);
             add_or_update_peer(s_rx.peer_mac, s_rx.agreed_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            tx_tpc_apply_reset(&s_rx.tpc, TAG, "RX");
+            s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
             s_rx.last_rx_us = esp_timer_get_time();
             ESP_LOGW(TAG, "RX runtime channel switch -> Ch %u (%s, sec=%u)",
                      s_rx.agreed_ch, s_rx.agreed_bw == WIFI_BW_HT40 ? "HT40" : "HT20",
@@ -519,9 +627,14 @@ static void rx_ctrl_task(void *arg) {
 
         int64_t now = esp_timer_get_time();
 
-        /* 4-second watchdog: if peer disappears, return to Rendezvous Ch 11 */
-        if (s_rx.linked && (now - s_rx.last_rx_us > 4000000)) {
-            ESP_LOGW(TAG, "RX watchdog timeout (>4s silent) -> returning to Rendezvous Ch %d", FAST_ESPNOW_RENDEZVOUS_CH);
+        /* Link watchdog: 4s during normal bench streaming, 15s while OTA RX is active */
+        int64_t rx_wd_us = s_ota_rx.active ? 15000000LL : 4000000LL;
+        if (s_rx.linked && (now - s_rx.last_rx_us > rx_wd_us)) {
+            ESP_LOGW(TAG, "RX watchdog timeout (>%llds silent, ota=%d) -> returning to Rendezvous Ch %d",
+                     (long long)(rx_wd_us / 1000000LL), (int)s_ota_rx.active, FAST_ESPNOW_RENDEZVOUS_CH);
+            if (s_ota_rx.active) {
+                ota_mgr_rx_abort(&s_ota_rx);
+            }
             s_rx.linked = false;
             if (s_rx.fec_rx) bench_fec_rx_reset(s_rx.fec_rx);
             esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
@@ -603,6 +716,13 @@ static void rx_ctrl_task(void *arg) {
 }
 
 void fast_espnow_start_rx(void) {
+    bool ch_from_nvs = false;
+    s_rx.fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_from_nvs);
+    char ch_s[8];
+    ESP_LOGI(TAG, "RX runtime channel config: %s (src=%s, kconfig=%d; console: 'chan <1..13|auto|reset>', 'reboot')",
+             rt_cfg_format_ch(s_rx.fixed_ch, ch_s, sizeof(ch_s)),
+             ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
+    rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, s_rx.fixed_ch);
     hw_debug_stats_init();
     if (!s_rx.fec_rx) {
         s_rx.fec_rx = calloc(1, sizeof(bench_fec_rx_t));
@@ -620,6 +740,10 @@ void fast_espnow_start_rx(void) {
         ESP_LOGW(TAG, "retry_counter(0,0) applied rc=%d (undocumented API)", rc);
     }
 #endif
+    espnow_ota_rx_ring_init(&s_ota_rx_ring);
+    if (!s_ota_rx_task) {
+        xTaskCreate(ota_rx_worker_task, "ota_rx", 6144, NULL, 5, &s_ota_rx_task);
+    }
     ESP_ERROR_CHECK(esp_now_register_recv_cb(rx_espnow_cb));
     xTaskCreate(rx_ctrl_task, "fast_rx_ctrl", 4096, NULL, 6, NULL);
 }
@@ -645,6 +769,7 @@ typedef struct {
         uint32_t nonce;
         int64_t  sent_us;
     } rtt_probes[8];
+    uint8_t           fixed_ch;
 } tx_state_t;
 
 #define RTT_PROBE_SLOTS       8
@@ -658,6 +783,13 @@ static portMUX_TYPE s_fb_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     (void)info;
+    if (len >= (int)sizeof(espnow_ota_ack_pkt_t)) {
+        const espnow_ota_ack_pkt_t *ap = (const espnow_ota_ack_pkt_t *)data;
+        if (ap->magic == ESPNOW_OTA_MAGIC && ap->msg_type == (uint8_t)ESPNOW_OTA_MSG_ACK) {
+            ota_mgr_tx_on_ack(&s_ota_tx, data, len);
+            return;
+        }
+    }
     if (len >= (int)sizeof(fast_rtt_pkt_t)) {
         const fast_rtt_pkt_t *rp = (const fast_rtt_pkt_t *)data;
         if (rp->magic == FAST_ESPNOW_CTRL_MAGIC && rp->msg_type == FAST_MSG_RTT_PONG && rp->nonce != 0) {
@@ -747,17 +879,17 @@ static void tx_main_task(void *arg) {
 #endif
     uint32_t seq = 0;
 
-    printf("CSV_HEADER,uptime_ms,ch,bw,mcs,goodput_mbps,ok,fail,per_pct,rtt_p50_us,rtt_p95_us,rtt_p99_us,rssi_dbm,snr_db,tx_pwr_dbm,action,probe_ok,probe_fail\n");
+    printf("CSV_HEADER,uptime_ms,ch,bw,mcs,goodput_mbps,ok,fail,per_pct,rtt_p50_us,rtt_p95_us,rtt_p99_us,rssi_dbm,snr_db,tx_pwr_dbm,action,probe_ok,probe_fail,air_infl,regime\n");
 
     while (1) {
-        /* STEP 1: NAN-Style Auto Channel Scan (skipped when CONFIG_FIXED_CHANNEL > 0) */
+        /* STEP 1: NAN-Style Auto Channel Scan (skipped when runtime fixed_ch > 0) */
         vTaskPrioritySet(NULL, 6);
         uint16_t tx_ch_scores[CHAN_SELECT_NUM_CANDS] = {0};
-#if CONFIG_FIXED_CHANNEL > 0
-        ESP_LOGI(TAG, "TX fixed channel mode: requesting Ch %d (skipping active scan)", CONFIG_FIXED_CHANNEL);
-#else
-        scan_channel_scores(tx_ch_scores);
-#endif
+        if (s_tx.fixed_ch > 0U) {
+            ESP_LOGI(TAG, "TX fixed channel mode: requesting Ch %u (skipping active scan)", (unsigned)s_tx.fixed_ch);
+        } else {
+            scan_channel_scores(tx_ch_scores);
+        }
 
         /* STEP 2: Rendezvous Handshake (HELLO -> HELLO_ACK) on Ch 11 at 6 Mbps */
         esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
@@ -769,7 +901,7 @@ static void tx_main_task(void *arg) {
         fast_ctrl_pkt_t hello = {
             .magic       = FAST_ESPNOW_CTRL_MAGIC,
             .msg_type    = FAST_MSG_HELLO,
-            .primary_ch  = (uint8_t)CONFIG_FIXED_CHANNEL,
+            .primary_ch  = s_tx.fixed_ch,
             .tx_pwr_qdbm = hello_pwr,
             .caps        = local,
         };
@@ -825,7 +957,9 @@ static void tx_main_task(void *arg) {
 #endif
         tx_tpc_state_t tx_tpc;
         tx_tpc_init(&tx_tpc, CONFIG_BENCH_MAX_TX_POWER_QDBM, TX_TPC_DEFAULT_ENABLED);
-        int8_t tx_pwr = tx_tpc_sync_target(&tx_tpc, ack.tx_pwr_qdbm, ack.measured_rssi, NULL);
+        int8_t tx_pwr = (ack.primary_ch == FAST_ESPNOW_RENDEZVOUS_CH)
+            ? tx_tpc_sync_target(&tx_tpc, ack.tx_pwr_qdbm, ack.measured_rssi, NULL)
+            : tx_tpc_current(&tx_tpc);
         int8_t last_rssi = ack.measured_rssi;
         int8_t last_nf = ack.noise_floor ? ack.noise_floor : -95;
         int base_snr = (int)last_rssi - (int)last_nf;
@@ -835,12 +969,10 @@ static void tx_main_task(void *arg) {
                  peer_rtt_probe ? "yes" : "legacy", ack.measured_rssi, ack.primary_ch,
                  g_rate_ladder_meta[rc_state.rung].is_ht40 ? "HT40" : "HT20",
                  g_rate_ladder_meta[rc_state.rung].name, tx_pwr / 4.0f);
-#if CONFIG_FIXED_CHANNEL > 0
-        if (ack.primary_ch != (uint8_t)CONFIG_FIXED_CHANNEL) {
-            ESP_LOGW(TAG, "TX requested fixed Ch %d, RX selected Ch %u -> following RX Ch %u",
-                     CONFIG_FIXED_CHANNEL, ack.primary_ch, ack.primary_ch);
+        if (s_tx.fixed_ch > 0U && ack.primary_ch != s_tx.fixed_ch) {
+            ESP_LOGW(TAG, "TX requested fixed Ch %u, RX selected Ch %u -> following RX Ch %u",
+                     (unsigned)s_tx.fixed_ch, ack.primary_ch, ack.primary_ch);
         }
-#endif
         if (!peer_rtt_probe) {
             ESP_LOGI(TAG, "Legacy RX detected (no FAST_CAP_RTT_PROBE): Control RTT probing/gating disabled, using PER/SNR adaptation");
         }
@@ -851,7 +983,11 @@ static void tx_main_task(void *arg) {
         wifi_second_chan_t cur_sec = (cur_bw == WIFI_BW_HT40) ? (wifi_second_chan_t)ack.second_ch : WIFI_SECOND_CHAN_NONE;
         esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
         esp_wifi_set_channel(cur_ch, cur_sec);
-        tx_tpc_apply_target(&tx_tpc, ack.tx_pwr_qdbm, last_rssi, TAG, "TX");
+        if (cur_ch == FAST_ESPNOW_RENDEZVOUS_CH) {
+            tx_tpc_apply_target(&tx_tpc, ack.tx_pwr_qdbm, last_rssi, TAG, "TX");
+        } else {
+            tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
+        }
         tx_pwr = tx_tpc_current(&tx_tpc);
 #if CONFIG_BENCH_TX_BROADCAST
         add_or_update_peer(s_tx.peer_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
@@ -868,8 +1004,8 @@ static void tx_main_task(void *arg) {
 #endif
         chan_retreat_state_t retreat;
         bool retreat_en = false;
-#if CONFIG_BENCH_CHAN_RETREAT && (CONFIG_FIXED_CHANNEL == 0)
-        retreat_en = true;
+#if CONFIG_BENCH_CHAN_RETREAT
+        retreat_en = (s_tx.fixed_ch == 0U);
 #endif
         chan_retreat_init(&retreat, tx_ch_scores, ack.ch_scores,
                           cur_ch, (chan_sec_t)cur_sec, allow_ht40, retreat_en,
@@ -962,6 +1098,11 @@ static void tx_main_task(void *arg) {
         s_tx.last_fb_us = epoch_us;
 
         while (1) {
+            if (s_ota_tx.active) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+                epoch_us = esp_timer_get_time();
+                continue;
+            }
             int cur = atomic_load_explicit(&s_tx.inflight, memory_order_acquire);
             if (cur < high_wm) {
 #if CONFIG_BENCH_TX_BROADCAST
@@ -1060,11 +1201,12 @@ static void tx_main_task(void *arg) {
                 epoch_rx_drops += fb_copy.rx_drops;
                 epoch_fec_recov += fb_copy.rx_fec_recov;
                 epoch_got_fb = true;
-                last_rssi = fb_copy.measured_rssi;
+                tx_tpc_apply_target(&tx_tpc, fb_copy.tx_pwr_qdbm, fb_copy.measured_rssi, TAG, "TX");
+                tx_pwr = tx_tpc_current(&tx_tpc);
+                /* Use EWMA-smoothed RSSI so a single-packet outlier cannot trigger false BW_HT20_DOWN */
+                last_rssi = tx_tpc.rssi_valid ? tx_tpc_smoothed_rssi(&tx_tpc) : fb_copy.measured_rssi;
                 last_nf = fb_copy.noise_floor ? fb_copy.noise_floor : -95;
                 base_snr = (int)last_rssi - (int)last_nf;
-                tx_tpc_apply_target(&tx_tpc, fb_copy.tx_pwr_qdbm, last_rssi, TAG, "TX");
-                tx_pwr = tx_tpc_current(&tx_tpc);
             }
 
             int64_t now = esp_timer_get_time();
@@ -1265,6 +1407,8 @@ static void tx_main_task(void *arg) {
                         add_or_update_peer(s_bcast_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
                     }
 #endif
+                    tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
+                    tx_pwr = tx_tpc_current(&tx_tpc);
                     rate_ctrl_trigger_fast_ramp(&rc_state);
                     ESP_LOGW(TAG, "TX runtime channel retreat (%s): Ch %u -> Ch %u (sec=%u, switch#%lu)",
                              chan_retreat_reason_name(retreat.last_reason),
@@ -1288,28 +1432,48 @@ static void tx_main_task(void *arg) {
                 epoch_send_other = 0;
                 epoch_last_err = ESP_OK;
 
+                uint32_t hw_rty = 0U, hw_cnt = 0U;
+                hw_debug_stats_peek_tx_retry(&hw_rty, &hw_cnt);
+                uint32_t obs_rtt_ref = rtt_gating_active ? rate_ctrl_ctrl_rtt_ref_us(prev_rung) : 0U;
+                link_obs_t obs = link_obs_compute(
+                    prev_rung, esum.data_ok, esum.data_fail,
+                    (now > epoch_us) ? (uint64_t)(now - epoch_us) : 0ULL,
+                    eff_per,
+                    rtt_gating_active ? pct.p50_us : 0U,
+                    rtt_gating_active ? pct.count : 0U,
+                    obs_rtt_ref,
+                    hw_rty, hw_cnt);
+                char obs_str[40];
+                if (obs.has_hw_retry) {
+                    snprintf(obs_str, sizeof(obs_str), "air=%.2fx(%s,rty=%.0f%%)",
+                             obs.air_infl, link_obs_regime_name(obs.regime), obs.hw_retry_pct);
+                } else {
+                    snprintf(obs_str, sizeof(obs_str), "air=%.2fx(%s)",
+                             obs.air_infl, link_obs_regime_name(obs.regime));
+                }
+
                 const char *bw_str = g_rate_ladder_meta[prev_rung].is_ht40 ? "HT40" : "HT20";
                 const char *act_str = rate_ctrl_action_name(act);
 #if CONFIG_BENCH_TX_BROADCAST
                 if (rc_state.rung != prev_rung) {
-                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | raw=%.1f%% pace=%luus %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s->%s",
+                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | raw=%.1f%% pace=%luus %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s->%s | %s",
                              cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
                              (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
                              use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
                              (unsigned long)recov_epoch, raw_drop_pct, (unsigned long)bcast_pace_us,
                              send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str,
-                             g_rate_ladder_meta[rc_state.rung].name);
+                             g_rate_ladder_meta[rc_state.rung].name, obs_str);
                 } else {
-                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | raw=%.1f%% pace=%luus %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s",
+                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | raw=%.1f%% pace=%luus %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s | %s",
                              cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
                              (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
                              use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
                              (unsigned long)recov_epoch, raw_drop_pct, (unsigned long)bcast_pace_us,
-                             send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str);
+                             send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str, obs_str);
                 }
 #else
                 if (rc_state.rung != prev_rung) {
-                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s->%s",
+                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s->%s | %s",
                              cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
                              (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
                              use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
@@ -1317,26 +1481,27 @@ static void tx_main_task(void *arg) {
                              (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
                              (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
                              (unsigned long)pct.count, send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str,
-                             g_rate_ladder_meta[rc_state.rung].name);
+                             g_rate_ladder_meta[rc_state.rung].name, obs_str);
                 } else {
-                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s",
+                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s | %s",
                              cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
                              (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
                              use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
                              (unsigned long)recov_epoch,
                              (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
                              (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
-                             (unsigned long)pct.count, send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str);
+                             (unsigned long)pct.count, send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str, obs_str);
                 }
 #endif
 
-                printf("CSV,%lld,%u,%s,%s,%.3f,%lu,%lu,%.2f,%lu,%lu,%lu,%d,%d,%.2f,%s,%lu,%lu\n",
+                printf("CSV,%lld,%u,%s,%s,%.3f,%lu,%lu,%.2f,%lu,%lu,%lu,%d,%d,%.2f,%s,%lu,%lu,%.2f,%s\n",
                        (long long)(now / 1000), cur_ch, bw_str,
                        g_rate_ladder_meta[prev_rung].name, disp_mbps,
                        (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
                        (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
                        (int)last_rssi, eff_snr, tx_pwr / 4.0f, act_str,
-                       (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail);
+                       (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
+                       obs.air_infl, link_obs_regime_name(obs.regime));
 
                 epoch_us = now;
             }
@@ -1344,8 +1509,51 @@ static void tx_main_task(void *arg) {
     }
 }
 
+static void ota_tx_task(void *arg) {
+    (void)arg;
+    esp_err_t err = ota_mgr_tx_send_running_image(&s_ota_tx, s_tx.peer_mac, "espnow-ota");
+    ESP_LOGI(TAG, "OTA TX finished: %s", esp_err_to_name(err));
+    vTaskDelete(NULL);
+}
+
+static void fast_espnow_trigger_ota_send(void) {
+    if (s_ota_tx.active) {
+        ESP_LOGW(TAG, "OTA TX already in progress");
+        return;
+    }
+    xTaskCreate(ota_tx_task, "ota_tx", 8192, NULL, 5, NULL);
+}
+
+static void fast_espnow_abort_ota(void) {
+    ota_mgr_tx_abort(&s_ota_tx);
+}
+
+static esp_err_t fast_espnow_ota_push_begin(uint32_t image_size, uint16_t chip_id,
+                                            const uint8_t sha256[32], uint16_t *chunk_size_out) {
+    if (s_ota_tx.active) return ESP_ERR_INVALID_STATE;
+    uint16_t csz = ESPNOW_OTA_HOST_CHUNK;
+    if (chunk_size_out) *chunk_size_out = csz;
+    return ota_mgr_tx_begin(&s_ota_tx, s_tx.peer_mac, chip_id, image_size, csz, sha256, "host-push");
+}
+
+static esp_err_t fast_espnow_ota_push_chunk(uint32_t seq, const uint8_t *payload,
+                                            uint16_t len, uint32_t *next_off_out) {
+    return ota_mgr_tx_send_chunk(&s_ota_tx, seq, payload, len, next_off_out);
+}
+
+static esp_err_t fast_espnow_ota_push_commit(void) {
+    return ota_mgr_tx_commit(&s_ota_tx);
+}
+
 void fast_espnow_start_tx(const uint8_t peer_mac[6]) {
     memcpy(s_tx.peer_mac, peer_mac, 6);
+    bool ch_from_nvs = false;
+    s_tx.fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_from_nvs);
+    char ch_s[8];
+    ESP_LOGI(TAG, "TX runtime channel config: %s (src=%s, kconfig=%d; console: 'chan <1..13|auto|reset>', 'reboot')",
+             rt_cfg_format_ch(s_tx.fixed_ch, ch_s, sizeof(ch_s)),
+             ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
+    rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, s_tx.fixed_ch);
     hw_debug_stats_init();
     ESP_ERROR_CHECK(esp_now_init());
 #ifdef CONFIG_BENCH_RETRY_COUNTER_ZERO
@@ -1356,6 +1564,10 @@ void fast_espnow_start_tx(const uint8_t peer_mac[6]) {
     }
 #endif
     ESP_ERROR_CHECK(esp_now_register_recv_cb(tx_recv_cb));
+    rt_cfg_console_set_ota_hooks(fast_espnow_trigger_ota_send, fast_espnow_abort_ota);
+    rt_cfg_console_set_ota_push_hooks(fast_espnow_ota_push_begin,
+                                      fast_espnow_ota_push_chunk,
+                                      fast_espnow_ota_push_commit);
     ESP_ERROR_CHECK(esp_now_register_send_cb(tx_send_cb));
     xTaskCreate(tx_main_task, "fast_tx_main", 6144, NULL, 6, NULL);
 }
