@@ -1,0 +1,13 @@
+menu "ESP-NOW Mega Core"
+
+    config ESPNOW_MEGA_TPC
+        bool "Enable adaptive near-range Transmit Power Control (TPC)"
+        default y
+        help
+            Automatically reduces Wi-Fi TX power into the 13-15 dBm range with
+            hysteresis when peer RSSI exceeds -45 dBm to prevent near-range RX
+            saturation and PA EVM compression, and restores maximum TX power
+            when peer RSSI weakens. Applied at both TX and RX ends across
+            bench, video, and still-photo modes.
+
+endmenu

@@ -13,13 +13,15 @@ CLI_OUT  = espnow-cli
 TEST_OUT     = test_core
 TEST_SAN_OUT = test_core_san
 TEST_SRCS    = tests/test_core.c \
-               espnow-live-video/main/fec_rs2.c \
+               components/espnow_mega_core/fec_rs2.c \
+               components/espnow_mega_core/vid_pacing.c \
+               components/espnow_mega_core/rate_ctrl.c \
+               components/espnow_mega_core/chan_select.c \
+               components/espnow_mega_core/bench_fec.c \
+               components/espnow_mega_core/tx_tpc.c \
                espnow-live-video/main/vid_adapt.c \
-               espnow-live-video/main/vid_pacing.c \
-               esp32-p2p-bench/main/rate_ctrl.c \
                esp32-p2p-bench/main/latency_stats.c \
                esp32-p2p-bench/main/tx_probe_acct.c \
-               esp32-p2p-bench/main/chan_select.c \
                examples/still-photo-test/main/still_session.c
 
 .PHONY: all test test-san clean
@@ -36,11 +38,11 @@ $(CLI_OUT): $(CLI_SRC) $(LIB_OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test: $(TEST_SRCS)
-	$(CC) $(CFLAGS) -Iespnow-live-video/main -Iesp32-p2p-bench/main -Iexamples/still-photo-test/main $(TEST_SRCS) -o $(TEST_OUT)
+	$(CC) $(CFLAGS) -Icomponents/espnow_mega_core -Iespnow-live-video/main -Iesp32-p2p-bench/main -Iexamples/still-photo-test/main $(TEST_SRCS) -o $(TEST_OUT)
 	./$(TEST_OUT)
 
 test-san: $(TEST_SRCS)
-	$(CC) $(SAN_FLAGS) -Iespnow-live-video/main -Iesp32-p2p-bench/main -Iexamples/still-photo-test/main $(TEST_SRCS) -o $(TEST_SAN_OUT)
+	$(CC) $(SAN_FLAGS) -Icomponents/espnow_mega_core -Iespnow-live-video/main -Iesp32-p2p-bench/main -Iexamples/still-photo-test/main $(TEST_SRCS) -o $(TEST_SAN_OUT)
 	./$(TEST_SAN_OUT)
 
 clean:
