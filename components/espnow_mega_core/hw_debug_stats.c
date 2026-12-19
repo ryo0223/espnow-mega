@@ -63,6 +63,17 @@ void hw_debug_stats_dump(const char *tag, const char *role)
     esp_test_clr_hw_statistics();
 }
 
+bool hw_debug_stats_peek_tx_retry(uint32_t *out_retry, uint32_t *out_cnt)
+{
+    esp_test_tx_statistics_t tx_be = {0}, tx_vo = {0};
+    esp_test_tx_fail_statistics_t fail_be = {0}, fail_vo = {0};
+    esp_wifi_get_tx_statistics(ESP_WIFI_ACI_BE, &tx_be, &fail_be);
+    esp_wifi_get_tx_statistics(ESP_WIFI_ACI_VO, &tx_vo, &fail_vo);
+    if (out_retry) *out_retry = tx_be.retry_edca + tx_vo.retry_edca;
+    if (out_cnt)   *out_cnt   = fail_be.count + fail_vo.count;
+    return true;
+}
+
 #else
 
 void hw_debug_stats_init(void) {}
@@ -70,6 +81,13 @@ void hw_debug_stats_dump(const char *tag, const char *role)
 {
     (void)tag;
     (void)role;
+}
+
+bool hw_debug_stats_peek_tx_retry(uint32_t *out_retry, uint32_t *out_cnt)
+{
+    if (out_retry) *out_retry = 0U;
+    if (out_cnt)   *out_cnt   = 0U;
+    return false;
 }
 
 #endif

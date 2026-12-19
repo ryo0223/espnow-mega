@@ -93,7 +93,7 @@ int8_t tx_tpc_update_ex(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
 
     if (st->mode == TX_TPC_MODE_MAX) {
         if (desk_sat) {
-            /* Unambiguous near-field RX saturation (> -35 dBm): reduce immediately */
+            /* Unambiguous near-field RX overload (> -25 dBm): reduce immediately */
             int8_t target = near_range_target_qdbm(st->rssi_ewma_q4, st->max_pwr_qdbm);
             st->mode = TX_TPC_MODE_REDUCED;
             st->reduced = true;
@@ -104,7 +104,7 @@ int8_t tx_tpc_update_ex(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
             st->weak_count = 0U;
             st->degrade_count = 0U;
         } else if (st->rssi_ewma_q4 > (TX_TPC_REDUCE_RSSI_DBM * 16)) {
-            /* Ambiguous strong-RSSI zone (-52..-35 dBm): require goodput-verified reversible probe */
+            /* Ambiguous strong-RSSI zone (-52..-25 dBm): require goodput-verified reversible probe */
             if (st->probe_cooldown > 0U) {
                 if (st->fail_rssi_dbm > -120 && smoothed >= (st->fail_rssi_dbm + TX_TPC_PROBE_UNLOCK_DB)) {
                     st->probe_cooldown = 0U;

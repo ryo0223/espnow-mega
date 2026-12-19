@@ -28,19 +28,20 @@ extern "C" {
 
 /*
  * Two-tier RSSI + goodput-gated reversible TPC thresholds:
- * - Desk saturation (> -35 dBm): unambiguously near-field RX saturation on any
- *   2.4 GHz radio; reduces immediately without waiting for a goodput probe.
- * - Ambiguous strong-RSSI zone (-52 < RSSI <= -35 dBm): overlaps 1 m ceramic
- *   overpower (-44..-51 dBm, where reducing power boosts throughput +40..70%)
- *   AND 5 m high-gain u.FL (-42..-52 dBm, where reducing power hurts MCS5L+).
- *   In this zone, TPC measures baseline goodput at max power, launches a brief
- *   2-epoch reversible probe into 13-15 dBm, and keeps reduced power ONLY if
+ * - Desk saturation (> -25 dBm): unambiguously near-field RX overload on any
+ *   2.4 GHz radio (side-by-side boards); reduces immediately without waiting for
+ *   a goodput probe.
+ * - Ambiguous strong-RSSI zone (-52 < RSSI <= -25 dBm): includes -35..-25 dBm
+ *   (where 1 m mid-band rendezvous HELLO can land) as well as 1 m ceramic
+ *   overpower (-44..-51 dBm) and 5 m high-gain u.FL (-42..-52 dBm).
+ *   In this zone, TPC measures a stable baseline at max power, launches a brief
+ *   2-epoch reversible probe into 15.0 dBm, and keeps reduced power ONLY if
  *   goodput improves by >= 5%; otherwise reverts to max power with exponential
  *   backoff (30 -> 60 -> 120 epochs) and early unlock on +6 dB RSSI rise.
  * - Restore: <= -64 dBm for 2 updates (or <= -70 dBm immediately), or goodput
  *   regression (< 0.80x baseline) inside the -56..-63 dBm deadband.
  */
-#define TX_TPC_SAT_RSSI_DBM          (-35)
+#define TX_TPC_SAT_RSSI_DBM          (-25)
 #define TX_TPC_REDUCE_RSSI_DBM       (-52)
 #define TX_TPC_DEADBAND_CHECK_DBM    (-56)
 #define TX_TPC_RESTORE_RSSI_DBM      (-64)
