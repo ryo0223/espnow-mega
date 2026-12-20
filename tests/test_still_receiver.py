@@ -129,6 +129,16 @@ def main() -> None:
         assert rows[1]["result"] == "FAIL" and rows[1]["status"] == "INCOMPLETE"
         assert rows[2]["result"] == "OK" and rows[2]["fec_recovered"] == "1"
 
+    # Unlinked STILL_RX [WAIT] ASCII heartbeat lines before a STIL record are ignored cleanly
+    hb_buf = bytearray(
+        b"STILL_RX [WAIT]: listening Ch 11 (fixed=13, peer=02:00:00:00:00:01)\n"
+        b"STILL_RX [WAIT]: listening Ch 11 (fixed=13, peer=02:00:00:00:00:01)\n"
+    )
+    hb_buf.extend(pkt_ok0)
+    hb_recs = receiver.parse_records_from_buffer(hb_buf)
+    assert len(hb_recs) == 1 and hb_recs[0]["type"] == receiver.TYPE_PHOTO and hb_recs[0]["payload"] == jpg0
+    assert len(hb_buf) == 0
+
     print("ALL STILL PHOTO RECEIVER UNIT TESTS PASSED")
 
 

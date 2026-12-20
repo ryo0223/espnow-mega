@@ -1012,39 +1012,35 @@ static void rt_cfg_handle_line(const char *line) {
             if (err == ESP_OK) {
                 s_ota_push_active = true;
                 s_ota_bin_mode = true;
-                printf("OTA_HOST_BREADY %u %u\n", (unsigned)chunk_sz, (unsigned)eff_win);
+                rt_cfg_host_reply("\nOTA_HOST_BREADY %u %u\n", (unsigned)chunk_sz, (unsigned)eff_win);
             } else {
                 s_ota_push_active = false;
                 s_ota_bin_mode = false;
-                printf("OTA_HOST_ERR BEGIN_0x%x\n", (unsigned)err);
+                rt_cfg_host_reply("\nOTA_HOST_ERR BEGIN_0x%x\n", (unsigned)err);
             }
-            fflush(stdout);
             return;
         }
 
         case RT_CFG_CMD_OTA_PUSH: {
             if (!s_ota_push_begin_cb) {
-                printf("OTA_HOST_ERR NO_PUSH_HOOK\n");
-                fflush(stdout);
+                rt_cfg_host_reply("\nOTA_HOST_ERR NO_PUSH_HOOK\n");
                 return;
             }
             uint16_t chunk_sz = ESPNOW_OTA_B64_CHUNK;
             esp_err_t err = s_ota_push_begin_cb(cmd.ota_size, cmd.ota_chip_id, cmd.ota_sha256, &chunk_sz);
             if (err == ESP_OK) {
                 s_ota_push_active = true;
-                printf("OTA_HOST_READY %u\n", (unsigned)chunk_sz);
+                rt_cfg_host_reply("\nOTA_HOST_READY %u\n", (unsigned)chunk_sz);
             } else {
                 s_ota_push_active = false;
-                printf("OTA_HOST_ERR BEGIN_0x%x\n", (unsigned)err);
+                rt_cfg_host_reply("\nOTA_HOST_ERR BEGIN_0x%x\n", (unsigned)err);
             }
-            fflush(stdout);
             return;
         }
 
         case RT_CFG_CMD_OTA_CHUNK: {
             if (!s_ota_push_chunk_cb || !cmd.ota_b64) {
-                printf("OTA_HOST_ERR NO_CHUNK_HOOK\n");
-                fflush(stdout);
+                rt_cfg_host_reply("OTA_HOST_ERR NO_CHUNK_HOOK\n");
                 return;
             }
             /* Trim trailing whitespace on base64 token (static buffers avoid 2.4 KB stack spike) */
@@ -1058,36 +1054,32 @@ static void rt_cfg_handle_line(const char *line) {
             static uint8_t raw[ESPNOW_OTA_B64_CHUNK];
             int dec = espnow_ota_b64_decode(b64_tmp, raw, sizeof(raw));
             if (dec <= 0) {
-                printf("OTA_HOST_ERR BAD_B64\n");
-                fflush(stdout);
+                rt_cfg_host_reply("OTA_HOST_ERR BAD_B64\n");
                 return;
             }
             uint32_t next_off = 0U;
             esp_err_t err = s_ota_push_chunk_cb(cmd.ota_seq, raw, (uint16_t)dec, &next_off);
             if (err == ESP_OK) {
-                printf("OTA_HOST_ACK %lu %lu\n", (unsigned long)cmd.ota_seq, (unsigned long)next_off);
+                rt_cfg_host_reply("OTA_HOST_ACK %lu %lu\n", (unsigned long)cmd.ota_seq, (unsigned long)next_off);
             } else {
                 s_ota_push_active = false;
-                printf("OTA_HOST_ERR CHUNK_0x%x\n", (unsigned)err);
+                rt_cfg_host_reply("OTA_HOST_ERR CHUNK_0x%x\n", (unsigned)err);
             }
-            fflush(stdout);
             return;
         }
 
         case RT_CFG_CMD_OTA_COMMIT: {
             if (!s_ota_push_commit_cb) {
-                printf("OTA_HOST_ERR NO_COMMIT_HOOK\n");
-                fflush(stdout);
+                rt_cfg_host_reply("OTA_HOST_ERR NO_COMMIT_HOOK\n");
                 return;
             }
             esp_err_t err = s_ota_push_commit_cb();
             s_ota_push_active = false;
             if (err == ESP_OK) {
-                printf("OTA_HOST_DONE\n");
+                rt_cfg_host_reply("OTA_HOST_DONE\n");
             } else {
-                printf("OTA_HOST_ERR COMMIT_0x%x\n", (unsigned)err);
+                rt_cfg_host_reply("OTA_HOST_ERR COMMIT_0x%x\n", (unsigned)err);
             }
-            fflush(stdout);
             return;
         }
 
@@ -1245,8 +1237,7 @@ static void rt_cfg_exit_bin_mode(const char *err_msg, bool do_abort) {
         s_ota_abort_cb();
     }
     if (err_msg) {
-        printf("OTA_HOST_ERR %s\n", err_msg);
-        fflush(stdout);
+        rt_cfg_host_reply("OTA_HOST_ERR %s\n", err_msg);
     }
 }
 
@@ -1301,11 +1292,10 @@ static void rt_cfg_run_bin_loop(bool stdin_nonblock) {
                             s_ota_bin_mode = false;
                             s_ota_push_active = false;
                             if (cerr == ESP_OK) {
-                                printf("OTA_HOST_DONE\n");
+                                rt_cfg_host_reply("OTA_HOST_DONE\n");
                             } else {
-                                printf("OTA_HOST_ERR COMMIT_0x%x\n", (unsigned)cerr);
+                                rt_cfg_host_reply("OTA_HOST_ERR COMMIT_0x%x\n", (unsigned)cerr);
                             }
-                            fflush(stdout);
                             break;
                         } else if (hdr.op == (uint8_t)ESPNOW_OTA_BIN_OP_ABORT) {
                             rt_cfg_exit_bin_mode("ABORTED", true);
@@ -1336,8 +1326,7 @@ static void rt_cfg_run_bin_loop(bool stdin_nonblock) {
                             break;
                         }
                         if (adv) {
-                            printf("OTA_HOST_BACK %lu %lu\n", (unsigned long)ack_seq, (unsigned long)ack_off);
-                            fflush(stdout);
+                            rt_cfg_host_reply("OTA_HOST_BACK %lu %lu\n", (unsigned long)ack_seq, (unsigned long)ack_off);
                         }
                         hdr_pos = 0U;
                         pay_pos = 0U;
@@ -1358,8 +1347,7 @@ static void rt_cfg_run_bin_loop(bool stdin_nonblock) {
                     break;
                 }
                 if (adv) {
-                    printf("OTA_HOST_BACK %lu %lu\n", (unsigned long)ack_seq, (unsigned long)ack_off);
-                    fflush(stdout);
+                    rt_cfg_host_reply("OTA_HOST_BACK %lu %lu\n", (unsigned long)ack_seq, (unsigned long)ack_off);
                 }
             }
             if ((esp_timer_get_time() - last_rx_us) > 10000000LL) {

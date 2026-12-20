@@ -64,10 +64,12 @@ static uint8_t C6_RX_MAC[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
 static const uint8_t VID_BCAST_MAC[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 #endif
 
+#endif
+
 static bool parse_mac_str(const char *str, uint8_t out[6]) {
     unsigned int b[6];
-    if (sscanf(str, "%2x:%2x:%2x:%2x:%2x:%2x",
-               &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+    if (!str || sscanf(str, "%2x:%2x:%2x:%2x:%2x:%2x",
+                       &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
         return false;
     }
     for (int i = 0; i < 6; i++) {
@@ -75,7 +77,6 @@ static bool parse_mac_str(const char *str, uint8_t out[6]) {
     }
     return true;
 }
-#endif
 
 _Static_assert((int)CHAN_SEC_NONE == (int)WIFI_SECOND_CHAN_NONE &&
                (int)CHAN_SEC_ABOVE == (int)WIFI_SECOND_CHAN_ABOVE &&
@@ -306,7 +307,7 @@ static esp_err_t init_xiao_s3_camera(void) {
         .ledc_channel = LEDC_CHANNEL_0,
         .pixel_format = PIXFORMAT_JPEG,
         .frame_size   = FRAMESIZE_FHD,
-        .jpeg_quality = 16,
+        .jpeg_quality = 20,
         .fb_count     = 2,
         .fb_location  = CAMERA_FB_IN_PSRAM,
         .grab_mode    = CAMERA_GRAB_LATEST,
@@ -331,8 +332,15 @@ static esp_err_t init_xiao_s3_camera(void) {
     return ESP_OK;
 }
 
+static bool vid_tx_ota_get_peer(uint8_t out_mac[6]) {
+    memcpy(out_mac, C6_RX_MAC, 6);
+    return true;
+}
+
 static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-    (void)info;
+    if (ota_service_on_rx_frame((info && info->src_addr) ? info->src_addr : C6_RX_MAC, data, len)) {
+        return;
+    }
     if (len < (int)offsetof(vid_ctrl_pkt_t, rx_fec_recovered)) return;
     const vid_ctrl_pkt_t *cp = (const vid_ctrl_pkt_t *)data;
     if (cp->magic != VID_CTRL_MAGIC) return;
@@ -349,6 +357,9 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
 
 static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
     (void)mac_addr;
+    if (ota_service_is_busy()) {
+        return;
+    }
     if (status == ESP_NOW_SEND_SUCCESS) {
         s_cb_ok++;
         int off = atomic_load_explicit(&s_olla_cdb, memory_order_relaxed);
@@ -490,7 +501,7 @@ static void camera_tx_task(void *arg) {
     uint32_t frame_id = 0;
 
     vid_adapt_state_t vid_st;
-    vid_adapt_init(&vid_st, VID_TIER_FHD, 16);
+    vid_adapt_init(&vid_st, VID_TIER_FHD, 20);
 
     bool ch_from_nvs = false;
     uint8_t fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_from_nvs);
@@ -500,6 +511,14 @@ static void camera_tx_task(void *arg) {
              ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
     rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, fixed_ch);
     async_log_start();
+    ota_service_cfg_t ota_cfg = {
+        .get_peer_mac = vid_tx_ota_get_peer,
+        .get_channel  = NULL,
+        .on_activity  = NULL,
+        .enable_rx    = true,
+        .enable_tx    = true,
+    };
+    ota_service_start(&ota_cfg);
 
     while (1) {
         /* 1. NAN-style channel scan (skipped when runtime fixed_ch > 0) */
@@ -732,10 +751,19 @@ static void camera_tx_task(void *arg) {
             }
             esp_camera_fb_return(fb);
 
-            /* Apply RX feedback (damped TPC + smoothed SNR context) */
+            /* Apply RX feedback (damped TPC + SNR + mid-epoch urgent FEC escalation) */
             if (s_tx_got_fb) {
                 s_tx_got_fb = false;
                 last_fb_rx_us = esp_timer_get_time();
+                epoch_rx_drops   += s_tx_fb.rx_frames_dropped;
+                epoch_rx_fec_rec += s_tx_fb.rx_fec_recovered;
+                epoch_rx_c_ok    += s_tx_fb.rx_chunks_ok;
+                epoch_rx_c_lost  += s_tx_fb.rx_chunks_lost;
+                if (s_tx_fb.rx_frames_dropped > 0U) {
+                    fec_adapt_update(&fec_st, 0.0f, s_tx_fb.rx_frames_dropped,
+                                     s_tx_fb.rx_fec_recovered, adaptive_fec);
+                    epoch_early_fec_drops += s_tx_fb.rx_frames_dropped;
+                }
                 tx_tpc_apply_target(&tx_tpc, s_tx_fb.tx_pwr_qdbm, s_tx_fb.measured_rssi, TAG, "TX");
                 tx_pwr = tx_tpc_current(&tx_tpc);
                 int8_t sm_rssi = tx_tpc.rssi_valid ? tx_tpc_smoothed_rssi(&tx_tpc) : s_tx_fb.measured_rssi;
@@ -757,8 +785,8 @@ static void camera_tx_task(void *arg) {
                     ESP_LOGW(TAG, "Lost C6 RX feedback (>4s in bcast mode) -> re-negotiating on Ch %d", VID_RENDEZVOUS_CH);
                     break;
                 }
-                uint32_t rx_c_tot = (uint32_t)s_tx_fb.rx_chunks_ok + (uint32_t)s_tx_fb.rx_chunks_lost;
-                float per_pct = rx_c_tot > 0 ? (100.0f * (float)s_tx_fb.rx_chunks_lost / (float)rx_c_tot) : 0.0f;
+                uint32_t rx_c_tot = epoch_rx_c_ok + epoch_rx_c_lost;
+                float per_pct = rx_c_tot > 0 ? (100.0f * (float)epoch_rx_c_lost / (float)rx_c_tot) : 0.0f;
 #else
                 if (ok == 0 && fail > 0) {
                     consec_fail_sec++;
@@ -1129,8 +1157,28 @@ static uint16_t compute_reasm_p95(int64_t now_us) {
     return tmp[idx];
 }
 
+static bool vid_rx_ota_get_peer(uint8_t out_mac[6]) {
+    if (s_rx_linked) {
+        memcpy(out_mac, s_peer_mac, 6);
+        return true;
+    }
+    return parse_mac_str(CONFIG_PEER_MAC, out_mac);
+}
+
+static uint8_t vid_rx_ota_get_channel(void) {
+    return s_rx_linked ? s_agreed_ch : VID_RENDEZVOUS_CH;
+}
+
+static void vid_rx_ota_on_activity(void) {
+    s_last_rx_us = esp_timer_get_time();
+}
+
 static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     int64_t now = esp_timer_get_time();
+    if (ota_service_on_rx_frame((info && info->src_addr) ? info->src_addr : s_peer_mac, data, len)) {
+        s_last_rx_us = now;
+        return;
+    }
 
     if (len >= (int)sizeof(vid_chunk_hdr_t)) {
         const vid_chunk_hdr_t *h = (const vid_chunk_hdr_t *)data;
@@ -1442,14 +1490,16 @@ static void rx_ctrl_task(void *arg) {
             last_fb_us = now;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(20));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
     }
 }
 #endif
 
 void app_main(void) {
+    ota_mgr_init_boot_health();
     wifi_init_common();
     ESP_ERROR_CHECK(esp_now_init());
+    ota_mgr_confirm_boot_health();
 
 #if CONFIG_VIDEO_ROLE_TX
     ESP_ERROR_CHECK(esp_now_register_recv_cb(tx_recv_cb));
@@ -1494,7 +1544,7 @@ void app_main(void) {
              s_fec_slots ? (unsigned)(RX_FEC_WINDOW_BLKS * sizeof(rx_fec_slot_t)) : 0U);
 
     s_rx_fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, NULL);
-    /* Do NOT start rt_cfg_console_start() on Video RX: USB-Serial/JTAG carries binary JPEG framing */
+    /* rt_cfg_console_start() and ota_service_start() start inside usb_video_tx_task() after usb_serial_jtag_driver_install() */
     ESP_ERROR_CHECK(esp_now_register_recv_cb(rx_espnow_cb));
     xTaskCreate(usb_video_tx_task, "usb_vid", 4096, NULL, 10, NULL);
     xTaskCreate(rx_ctrl_task, "rx_ctrl", 4096, NULL, 6, NULL);

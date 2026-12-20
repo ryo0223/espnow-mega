@@ -38,6 +38,8 @@
 #include "still_proto.h"
 #include "still_session.h"
 #include "fec_rs2.h"
+#include "ota_mgr.h"
+#include "ota_service.h"
 #include "vid_pacing.h"
 #include "chan_select.h"
 #include "rate_ctrl.h"
@@ -315,8 +317,15 @@ static esp_err_t init_xiao_s3_camera(uint8_t jpeg_quality) {
     return ESP_OK;
 }
 
+static bool still_tx_ota_get_peer(uint8_t out_mac[6]) {
+    memcpy(out_mac, s_rx_mac, 6);
+    return true;
+}
+
 static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-    (void)info;
+    if (ota_service_on_rx_frame((info && info->src_addr) ? info->src_addr : s_rx_mac, data, len)) {
+        return;
+    }
     if (len < (int)sizeof(still_ctrl_pkt_t)) return;
     const still_ctrl_pkt_t *cp = (const still_ctrl_pkt_t *)data;
     if (cp->magic != STILL_CTRL_MAGIC) return;
@@ -334,6 +343,9 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
 
 static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
     (void)mac_addr;
+    if (ota_service_is_busy()) {
+        return;
+    }
     if (status == ESP_NOW_SEND_SUCCESS) {
         atomic_fetch_add_explicit(&s_cb_ok, 1, memory_order_relaxed);
         int off = atomic_load_explicit(&s_olla_cdb, memory_order_relaxed);
@@ -453,6 +465,14 @@ static void still_tx_task(void *arg) {
              rt_cfg_format_ch(fixed_ch, ch_s, sizeof(ch_s)),
              ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
     rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, fixed_ch);
+    ota_service_cfg_t ota_cfg = {
+        .get_peer_mac = still_tx_ota_get_peer,
+        .get_channel  = NULL,
+        .on_activity  = NULL,
+        .enable_rx    = true,
+        .enable_tx    = true,
+    };
+    ota_service_start(&ota_cfg);
 
     uint16_t tx_scores[CHAN_SELECT_NUM_CANDS] = {0};
     if (fixed_ch == 0U) {
@@ -551,9 +571,10 @@ static void still_tx_task(void *arg) {
 
     while (!s_got_stop) {
         int64_t due_us = still_session_next_capture_us(session_start_us, photo_id, interval_sec);
-        while (!s_got_stop && esp_timer_get_time() < due_us) {
-            /* Safety fallback: stop if RX STOP packet was lost past duration + 30s */
-            if (still_session_should_stop(session_start_us, esp_timer_get_time(), (uint16_t)(duration_sec + 30U))) {
+        while (!s_got_stop && (esp_timer_get_time() < due_us || ota_service_is_busy())) {
+            /* Safety fallback: stop if RX STOP packet was lost past duration + 30s (inhibited during OTA) */
+            if (!ota_service_is_busy() &&
+                still_session_should_stop(session_start_us, esp_timer_get_time(), (uint16_t)(duration_sec + 30U))) {
                 ESP_LOGW(TAG, "Safety timeout reached without STOP packet -> ending session");
                 s_got_stop = true;
                 break;
@@ -829,7 +850,7 @@ static void still_tx_task(void *arg) {
             .per_pct           = per_pct,
             .unrecovered_drops = rx_ok ? 0U : 1U,
             .goodput_mbps      = (float)mbps,
-            .tx_ok_pkts        = ok,
+            .tx_ok_pkts        = tx_ok,
             .ctrl_rtt_p50_us   = 0U,
             .ctrl_rtt_ref_us   = 0U,
             .ctrl_rtt_samples  = 0U,
@@ -920,8 +941,38 @@ static uint8_t            s_sw_bw       = WIFI_BW_HT20;
 
 static tx_tpc_state_t s_rx_tpc;
 
+static bool still_rx_parse_mac(const char *str, uint8_t out[6]) {
+    unsigned int b[6];
+    if (!str || sscanf(str, "%2x:%2x:%2x:%2x:%2x:%2x",
+                       &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) out[i] = (uint8_t)b[i];
+    return true;
+}
+
+static bool still_rx_ota_get_peer(uint8_t out_mac[6]) {
+    if (s_got_ready || s_session_up) {
+        memcpy(out_mac, s_tx_mac, 6);
+        return true;
+    }
+    return still_rx_parse_mac(CONFIG_PEER_MAC, out_mac);
+}
+
+static uint8_t still_rx_ota_get_channel(void) {
+    return s_session_up ? s_agreed_ch : STILL_RENDEZVOUS_CH;
+}
+
+static void still_rx_ota_on_activity(void) {
+    s_last_pkt_us = esp_timer_get_time();
+}
+
 static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     int64_t now = esp_timer_get_time();
+    if (ota_service_on_rx_frame((info && info->src_addr) ? info->src_addr : s_tx_mac, data, len)) {
+        s_last_pkt_us = now;
+        return;
+    }
     if (info && info->rx_ctrl) {
         s_last_rssi = info->rx_ctrl->rssi;
         s_last_nf   = info->rx_ctrl->noise_floor;
@@ -968,9 +1019,12 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
 }
 
 static void usb_write_all(const void *buf, size_t len) {
+    if (ota_service_tx_active()) {
+        return;
+    }
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
-    while (sent < len) {
+    while (sent < len && !ota_service_tx_active()) {
         size_t chunk = len - sent;
         if (chunk > 4096) chunk = 4096;
         int w = usb_serial_jtag_write_bytes((const char *)(p + sent), chunk, pdMS_TO_TICKS(100));
@@ -991,7 +1045,16 @@ static void still_rx_task(void *arg) {
     still_reasm_init(&s_reasm, s_photo_buf, STILL_MAX_PHOTO_BYTES);
 
     uint8_t rx_fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, NULL);
-    /* Do NOT start rt_cfg_console_start() on Still RX: USB-Serial/JTAG carries binary JPEG framing */
+    /* Start CLI/OTA console (silent until host sends commands; pauses binary framing during OTA TX) */
+    rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, rx_fixed_ch);
+    ota_service_cfg_t ota_cfg = {
+        .get_peer_mac = still_rx_ota_get_peer,
+        .get_channel  = still_rx_ota_get_channel,
+        .on_activity  = still_rx_ota_on_activity,
+        .enable_rx    = true,
+        .enable_tx    = true,
+    };
+    ota_service_start(&ota_cfg);
     uint16_t rx_scores[CHAN_SELECT_NUM_CANDS] = {0};
     if (rx_fixed_ch == 0U) {
         scan_channel_scores(rx_scores);
@@ -1000,7 +1063,17 @@ static void still_rx_task(void *arg) {
     esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
 
     ESP_LOGI(TAG, "RX Controller ready on Ch %d. Waiting for S3 TX READY...", STILL_RENDEZVOUS_CH);
+    int64_t last_wait_hb_us = 0;
     while (!s_got_ready) {
+        if (!ota_service_tx_active()) {
+            int64_t now_us = esp_timer_get_time();
+            if (last_wait_hb_us == 0 || (now_us - last_wait_hb_us) >= 2000000LL) {
+                printf("STILL_RX [WAIT]: listening Ch %u (fixed=%u, peer=%s)\n",
+                       (unsigned)STILL_RENDEZVOUS_CH, (unsigned)rx_fixed_ch, CONFIG_PEER_MAC);
+                fflush(stdout);
+                last_wait_hb_us = now_us;
+            }
+        }
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 
@@ -1057,7 +1130,7 @@ static void still_rx_task(void *arg) {
     /* Switch USB-Serial/JTAG to clean binary framing for receiver.py */
     esp_log_level_set("*", ESP_LOG_NONE);
     usb_serial_jtag_driver_config_t ucfg = {
-        .rx_buffer_size = 256,
+        .rx_buffer_size = 4096,
         .tx_buffer_size = 8192,
     };
     usb_serial_jtag_driver_install(&ucfg);
@@ -1231,6 +1304,7 @@ static void still_rx_task(void *arg) {
 #endif
 
 void app_main(void) {
+    ota_mgr_init_boot_health();
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -1278,6 +1352,7 @@ void app_main(void) {
              role_str);
 
     ESP_ERROR_CHECK(esp_now_init());
+    ota_mgr_confirm_boot_health();
 #ifdef CONFIG_STILL_ROLE_TX
     ESP_ERROR_CHECK(esp_now_register_recv_cb(tx_recv_cb));
     ESP_ERROR_CHECK(esp_now_register_send_cb(tx_send_cb));

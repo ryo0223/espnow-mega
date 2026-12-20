@@ -379,8 +379,7 @@ static void fast_espnow_check_idle_sleep(void) {
     idle_sleep_inputs_t in = {
         .now_us          = now_us,
         .link_active     = false,
-        .ota_active      = s_ota_rx.active || s_ota_tx.active ||
-                           atomic_load_explicit(&s_ota_rx_busy, memory_order_acquire),
+        .ota_active      = ota_service_is_busy(),
         .remote_active   = atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire),
         .usb_connected   = idle_sleep_is_usb_host_connected(),
         .last_console_us = last_con_us,
@@ -910,19 +909,7 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             /* Keep RX link watchdog alive during OTA (bench data frames are paused during OTA) */
             s_rx.last_rx_us = now;
             const uint8_t *src = (info && info->src_addr) ? info->src_addr : s_rx.peer_mac;
-            bool pushed = false;
-            portENTER_CRITICAL(&s_ota_rx_mux);
-            pushed = espnow_ota_rx_ring_push(&s_ota_rx_ring, src, data, (size_t)len);
-            if (!pushed) {
-                memcpy(s_ota_rx_ovf_mac, src, 6);
-            }
-            portEXIT_CRITICAL(&s_ota_rx_mux);
-            if (!pushed) {
-                atomic_store_explicit(&s_ota_rx_overflow, true, memory_order_release);
-            }
-            if (s_ota_rx_task) {
-                xTaskNotifyGive(s_ota_rx_task);
-            }
+            (void)ota_service_on_rx_frame(src, data, len);
             return;
         }
     }
@@ -1093,15 +1080,13 @@ static void rx_ctrl_task(void *arg) {
 
         int64_t now = esp_timer_get_time();
 
-        /* Link watchdog: 4s during normal bench streaming, 15s while OTA RX is active */
-        bool ota_rx_in_progress = s_ota_rx.active || atomic_load_explicit(&s_ota_rx_busy, memory_order_acquire);
+        /* Link watchdog: 4s during normal bench streaming, 15s while OTA is active */
+        bool ota_rx_in_progress = ota_service_is_busy();
         int64_t rx_wd_us = ota_rx_in_progress ? 15000000LL : 4000000LL;
         if (s_rx.linked && (now - s_rx.last_rx_us > rx_wd_us)) {
             ESP_LOGW(TAG, "RX watchdog timeout (>%llds silent, ota=%d) -> returning to Rendezvous Ch %d",
-                     (long long)(rx_wd_us / 1000000LL), (int)s_ota_rx.active, FAST_ESPNOW_RENDEZVOUS_CH);
-            if (s_ota_rx.active) {
-                ota_mgr_rx_abort(&s_ota_rx);
-            }
+                     (long long)(rx_wd_us / 1000000LL), (int)ota_service_rx_active(), FAST_ESPNOW_RENDEZVOUS_CH);
+            ota_service_rx_abort();
             s_rx.linked = false;
             fast_espnow_note_idle_activity(now);
             if (s_rx.fec_rx) bench_fec_rx_reset(s_rx.fec_rx);
@@ -1119,9 +1104,13 @@ static void rx_ctrl_task(void *arg) {
             uint32_t dr = rc - last_fb_recov;
             last_fb_drops = d;
             last_fb_recov = rc;
-            double mbps = ((double)(b - last_bytes) * 8.0) / ((double)(now - last_fb_us));
-            tx_tpc_apply_ex(&s_rx.tpc, (int8_t)s_rx.last_rssi, (float)mbps, TAG, "RX");
-            s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
+            int64_t dt_fb = (now > last_fb_us) ? (now - last_fb_us) : 1LL;
+            double mbps = ((double)(b - last_fb_bytes) * 8.0) / (double)dt_fb;
+            last_fb_bytes = b;
+            if (!fb_urgent) {
+                tx_tpc_apply_ex(&s_rx.tpc, (int8_t)s_rx.last_rssi, (float)mbps, TAG, "RX");
+                s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
+            }
 
             uint8_t mb = s_rx.max_burst_drop;
             s_rx.max_burst_drop = 0;
@@ -1209,10 +1198,14 @@ void fast_espnow_start_rx(void) {
         ESP_LOGW(TAG, "retry_counter(0,0) applied rc=%d (undocumented API)", rc);
     }
 #endif
-    espnow_ota_rx_ring_init(&s_ota_rx_ring);
-    if (!s_ota_rx_task) {
-        xTaskCreate(ota_rx_worker_task, "ota_rx", 6144, NULL, 5, &s_ota_rx_task);
-    }
+    ota_service_cfg_t ota_cfg = {
+        .get_peer_mac = bench_ota_get_peer_mac,
+        .get_channel  = bench_ota_get_channel,
+        .on_activity  = bench_ota_on_activity,
+        .enable_rx    = true,
+        .enable_tx    = true,
+    };
+    ota_service_start(&ota_cfg);
     rcfg_ensure_worker_started(false);
     rt_cfg_console_set_remote_hook(fast_espnow_remote_cfg_cmd);
     fast_espnow_init_idle_sleep();
@@ -1263,12 +1256,8 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
             return;
         }
     }
-    if (len >= (int)offsetof(espnow_ota_ack_pkt_t, sack_mask)) {
-        const espnow_ota_ack_pkt_t *ap = (const espnow_ota_ack_pkt_t *)data;
-        if (ap->magic == ESPNOW_OTA_MAGIC && ap->msg_type == (uint8_t)ESPNOW_OTA_MSG_ACK) {
-            ota_mgr_tx_on_ack(&s_ota_tx, data, len);
-            return;
-        }
+    if (ota_service_on_rx_frame((info && info->src_addr) ? info->src_addr : s_tx.peer_mac, data, len)) {
+        return;
     }
     if (len >= (int)sizeof(fast_rtt_pkt_t)) {
         const fast_rtt_pkt_t *rp = (const fast_rtt_pkt_t *)data;
@@ -1307,7 +1296,7 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
 }
 
 static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
-    if (s_ota_tx.active || atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire)) {
+    if (ota_service_is_busy() || atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire)) {
         return; /* Do not decrement bench s_tx.inflight or pollute s_tx.acct during OTA/rcfg */
     }
     /*
@@ -1572,6 +1561,7 @@ static void tx_main_task(void *arg) {
         s_tx.got_fb = false;
         portEXIT_CRITICAL(&s_fb_mux);
         uint32_t epoch_rx_drops = 0;
+        uint32_t epoch_early_fec_drops = 0;
         uint32_t epoch_fec_recov = 0;
         uint32_t epoch_send_err = 0;
         uint32_t epoch_send_nomem = 0;
@@ -1593,7 +1583,7 @@ static void tx_main_task(void *arg) {
 
         while (1) {
             bool rcfg_busy = atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire);
-            if (s_ota_tx.active || rcfg_busy) {
+            if (ota_service_is_busy() || rcfg_busy) {
                 if (rcfg_busy) rcfg_was_paused = true;
                 atomic_store_explicit(&s_tx.inflight, 0, memory_order_release);
                 vTaskDelay(pdMS_TO_TICKS(rcfg_busy ? 20 : 50));
@@ -1806,12 +1796,16 @@ static void tx_main_task(void *arg) {
                 }
 #endif
                 uint16_t drops_u16 = (epoch_rx_drops > 65535U) ? 65535U : (uint16_t)epoch_rx_drops;
+                uint32_t rem_fec_drops = (epoch_rx_drops > epoch_early_fec_drops)
+                    ? (epoch_rx_drops - epoch_early_fec_drops) : 0U;
+                uint16_t fec_drops_u16 = (rem_fec_drops > 65535U) ? 65535U : (uint16_t)rem_fec_drops;
                 uint32_t recov_epoch = epoch_fec_recov;
                 epoch_rx_drops = 0;
+                epoch_early_fec_drops = 0;
                 epoch_fec_recov = 0;
                 epoch_got_fb = false;
                 if (use_fec) {
-                    fec_adapt_update_ex(&fec_adapt, eff_per, drops_u16, recov_epoch, esum.data_ok,
+                    fec_adapt_update_ex(&fec_adapt, eff_per, fec_drops_u16, recov_epoch, esum.data_ok,
 #if CONFIG_BENCH_FEC_ADAPTIVE
                                         true
 #else
@@ -2038,69 +2032,7 @@ static void tx_main_task(void *arg) {
     }
 }
 
-static void ota_tx_task(void *arg) {
-    (void)arg;
-    esp_err_t err = ota_mgr_tx_send_running_image(&s_ota_tx, s_tx.peer_mac, "espnow-ota");
-    ESP_LOGI(TAG, "OTA TX finished: %s", esp_err_to_name(err));
-    vTaskDelete(NULL);
-}
 
-static void fast_espnow_trigger_ota_send(void) {
-    if (s_ota_tx.active) {
-        ESP_LOGW(TAG, "OTA TX already in progress");
-        return;
-    }
-    xTaskCreate(ota_tx_task, "ota_tx", 8192, NULL, 5, NULL);
-}
-
-static void fast_espnow_abort_ota(void) {
-    ota_mgr_tx_abort(&s_ota_tx);
-}
-
-static esp_err_t fast_espnow_ota_push_begin(uint32_t image_size, uint16_t chip_id,
-                                            const uint8_t sha256[32], uint16_t *chunk_size_out) {
-    if (s_ota_tx.active) return ESP_ERR_INVALID_STATE;
-    uint16_t csz = ESPNOW_OTA_B64_CHUNK;
-    if (chunk_size_out) *chunk_size_out = csz;
-    return ota_mgr_tx_begin(&s_ota_tx, s_tx.peer_mac, chip_id, image_size, csz, sha256, "host-push");
-}
-
-static esp_err_t fast_espnow_ota_bpush_begin(uint32_t image_size, uint16_t chip_id,
-                                             const uint8_t sha256[32], uint8_t req_win,
-                                             uint16_t *chunk_size_out, uint8_t *eff_win_out) {
-    if (s_ota_tx.active) return ESP_ERR_INVALID_STATE;
-    uint16_t csz = ESPNOW_OTA_HOST_CHUNK;
-    uint8_t win = espnow_ota_clamp_window(req_win);
-    if (chunk_size_out) *chunk_size_out = csz;
-    if (eff_win_out) *eff_win_out = win;
-    return ota_mgr_tx_begin_ex(&s_ota_tx, s_tx.peer_mac, chip_id, image_size, csz, win, sha256, "host-bpush");
-}
-
-static esp_err_t fast_espnow_ota_bpush_chunk(uint32_t seq, const uint8_t *payload,
-                                             uint16_t len, uint32_t crc32,
-                                             uint32_t *acked_seq_out, uint32_t *acked_off_out,
-                                             bool *advanced_out) {
-    return ota_mgr_tx_send_pipelined(&s_ota_tx, seq, payload, len, crc32,
-                                     acked_seq_out, acked_off_out, advanced_out);
-}
-
-static esp_err_t fast_espnow_ota_bpush_poll(uint32_t *acked_seq_out, uint32_t *acked_off_out,
-                                            bool *advanced_out) {
-    return ota_mgr_tx_poll(&s_ota_tx, acked_seq_out, acked_off_out, advanced_out);
-}
-
-static esp_err_t fast_espnow_ota_bpush_commit(void) {
-    return ota_mgr_tx_commit(&s_ota_tx);
-}
-
-static esp_err_t fast_espnow_ota_push_chunk(uint32_t seq, const uint8_t *payload,
-                                            uint16_t len, uint32_t *next_off_out) {
-    return ota_mgr_tx_send_chunk(&s_ota_tx, seq, payload, len, next_off_out);
-}
-
-static esp_err_t fast_espnow_ota_push_commit(void) {
-    return ota_mgr_tx_commit(&s_ota_tx);
-}
 
 void fast_espnow_start_tx(const uint8_t peer_mac[6]) {
     memcpy(s_tx.peer_mac, peer_mac, 6);
@@ -2123,14 +2055,14 @@ void fast_espnow_start_tx(const uint8_t peer_mac[6]) {
     }
 #endif
     ESP_ERROR_CHECK(esp_now_register_recv_cb(tx_recv_cb));
-    rt_cfg_console_set_ota_hooks(fast_espnow_trigger_ota_send, fast_espnow_abort_ota);
-    rt_cfg_console_set_ota_push_hooks(fast_espnow_ota_push_begin,
-                                      fast_espnow_ota_push_chunk,
-                                      fast_espnow_ota_push_commit);
-    rt_cfg_console_set_ota_bpush_hooks(fast_espnow_ota_bpush_begin,
-                                       fast_espnow_ota_bpush_chunk,
-                                       fast_espnow_ota_bpush_poll,
-                                       fast_espnow_ota_bpush_commit);
+    ota_service_cfg_t ota_cfg = {
+        .get_peer_mac = bench_ota_get_peer_mac,
+        .get_channel  = bench_ota_get_channel,
+        .on_activity  = bench_ota_on_activity,
+        .enable_rx    = true,
+        .enable_tx    = true,
+    };
+    ota_service_start(&ota_cfg);
     rcfg_ensure_worker_started(true);
     rt_cfg_console_set_remote_hook(fast_espnow_remote_cfg_cmd);
     fast_espnow_init_idle_sleep();

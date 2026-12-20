@@ -105,6 +105,16 @@ def main() -> None:
     assert frames2[0]["jpeg"] == jpg3
     assert len(buf) == 0
 
+    # 2b. Unlinked VID_RX [WAIT] ASCII heartbeat lines before a V2 frame are ignored cleanly
+    hb_buf = bytearray(
+        b"VID_RX [WAIT]: listening Ch 11 (fixed=13, fec=ON, ok=0, drop=0)\n"
+        b"VID_RX [WAIT]: listening Ch 11 (fixed=13, fec=ON, ok=0, drop=0)\n"
+    )
+    hb_buf.extend(pkt_v2)
+    hb_frames = viewer.parse_frames_from_buffer(hb_buf)
+    assert len(hb_frames) == 1 and hb_frames[0]["frame_id"] == 11 and hb_frames[0]["jpeg"] == jpg2
+    assert len(hb_buf) == 0
+
     # 3. Relative transport latency fixture (P2-5)
     test_relative_latency_no_double_count()
 

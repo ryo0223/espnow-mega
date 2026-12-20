@@ -284,7 +284,7 @@ def run_serial(args: argparse.Namespace) -> int:
         + (f", csv={csv_path}" if csv_path else "")
         + ")..."
     )
-    tools_dir = str(Path(__file__).resolve().parent.parent.parent / "tools")
+    tools_dir = str(pathlib.Path(__file__).resolve().parent.parent.parent / "tools")
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     from serial_safe import open_serial_safe
