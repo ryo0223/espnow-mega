@@ -1838,20 +1838,34 @@ static void tx_main_task(void *arg) {
 #endif
 
                 if (act != RATE_ACT_HOLD) {
+#if CONFIG_BENCH_FEC_ADAPTIVE
+                    const bool fec_is_adaptive = true;
+#else
+                    const bool fec_is_adaptive = false;
+#endif
                     if (act == RATE_ACT_SLOW_UP || act == RATE_ACT_BW_UP) {
                         pre_probe_olla_cdb = olla_cdb;
+                        if (use_fec) {
+                            fec_adapt_save_pre_probe(&fec_adapt);
+                        }
                     } else if (rc_state.last_was_probe_revert) {
-                        /* Failed probe belongs to the higher rung; restore pre-probe OLLA so known-good rung stays healthy */
+                        /* Failed probe belongs to the higher rung; restore pre-probe OLLA & unicast FEC */
                         portENTER_CRITICAL(&s_acct_mux);
                         s_tx.acct.olla_cdb = pre_probe_olla_cdb;
                         portEXIT_CRITICAL(&s_acct_mux);
+                        if (use_fec) {
+                            fec_adapt_on_rate_down(&fec_adapt, true, fec_is_adaptive);
+                        }
                     } else if (act == RATE_ACT_FAST_DOWN || act == RATE_ACT_BW_DOWN) {
-                        /* Release OLLA debt accumulated at the failed higher rung so the lower rung isn't starved */
+                        /* Release OLLA debt & higher-rung FEC holdoff so clean lower rung sheds parity tax quickly */
                         portENTER_CRITICAL(&s_acct_mux);
                         if (s_tx.acct.olla_cdb < -200) {
                             s_tx.acct.olla_cdb = -200;
                         }
                         portEXIT_CRITICAL(&s_acct_mux);
+                        if (use_fec) {
+                            fec_adapt_on_rate_down(&fec_adapt, false, fec_is_adaptive);
+                        }
                     }
                     int low_wm = 6;
 #if CONFIG_BENCH_TX_BROADCAST

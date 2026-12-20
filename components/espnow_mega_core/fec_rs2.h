@@ -90,6 +90,10 @@ typedef struct {
     uint8_t interleave;      /* Active interleave depth (1 or 2) */
     bool    allow_zero_m;    /* Allow M=0 bypass on clean links (unicast streaming; false for video/still/bcast) */
     bool    bypass;          /* True when M=0 bypass is currently active */
+    bool    fast_return;     /* One-shot post-FAST_DOWN fast step-down (1 clean ep/level, unicast only) */
+    bool    has_pre_probe;   /* Snapshot valid for speculative rate probe revert */
+    uint8_t pre_probe_level; /* Base-rung FEC level saved before SLOW_UP/BW_UP */
+    bool    pre_probe_bypass;/* Base-rung M=0 bypass state saved before SLOW_UP/BW_UP */
 } fec_adapt_state_t;
 
 void fec_adapt_init(fec_adapt_state_t *st, uint8_t init_k, uint8_t max_m,
@@ -97,6 +101,19 @@ void fec_adapt_init(fec_adapt_state_t *st, uint8_t init_k, uint8_t max_m,
 /* Enable/disable M=0 bypass mode (for unicast streaming; video/still/broadcast keep min_m=1). */
 void fec_adapt_set_allow_zero_m(fec_adapt_state_t *st, bool allow_zero_m);
 void fec_adapt_set_level(fec_adapt_state_t *st, uint8_t level);
+
+/*
+ * Cross-layer rate/FEC coordination (unicast allow_zero_m == true only; no-op for video/still/bcast):
+ * - fec_adapt_save_pre_probe(): snapshot base-rung FEC state before a speculative SLOW_UP/BW_UP.
+ * - fec_adapt_on_rate_down():
+ *     * is_probe_revert == true: loss belonged to the failed probe rung -> restore base-rung FEC
+ *       immediately without carrying parity tax back onto the known-good rung.
+ *     * is_probe_revert == false (FAST_DOWN/BW_DOWN): clear stale holdoff from the failed higher
+ *       rung and arm one-shot fast step-down (1 clean epoch per level if the lower rung proves clean;
+ *       aborted immediately if the lower rung also sees loss).
+ */
+void fec_adapt_save_pre_probe(fec_adapt_state_t *st);
+bool fec_adapt_on_rate_down(fec_adapt_state_t *st, bool is_probe_revert, bool adaptive);
 bool fec_adapt_update_ex(fec_adapt_state_t *st, float per_pct,
                          uint32_t rx_drops, uint32_t fec_recovered,
                          uint32_t ok_pkts, bool adaptive);

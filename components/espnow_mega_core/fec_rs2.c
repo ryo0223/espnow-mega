@@ -485,6 +485,8 @@ void fec_adapt_set_allow_zero_m(fec_adapt_state_t *st, bool allow_zero_m) {
         st->bypass = false;
     }
     st->clean_epochs = 0;
+    st->fast_return = false;
+    st->has_pre_probe = false;
     fec_adapt_apply_level(st);
 }
 
@@ -495,7 +497,54 @@ void fec_adapt_set_level(fec_adapt_state_t *st, uint8_t level) {
     st->bypass = false;
     st->level = level;
     st->clean_epochs = 0;
+    st->fast_return = false;
+    st->has_pre_probe = false;
     fec_adapt_apply_level(st);
+}
+
+void fec_adapt_save_pre_probe(fec_adapt_state_t *st) {
+    if (!st || !st->allow_zero_m) {
+        return;
+    }
+    st->pre_probe_level = st->level;
+    st->pre_probe_bypass = st->bypass;
+    st->has_pre_probe = true;
+}
+
+bool fec_adapt_on_rate_down(fec_adapt_state_t *st, bool is_probe_revert, bool adaptive) {
+    if (!st || !adaptive || !st->allow_zero_m || st->max_m == 0U) {
+        return false;
+    }
+    uint8_t prev_k = st->fec_k;
+    uint8_t prev_m = st->fec_m;
+    uint8_t prev_d = st->interleave;
+
+    if (is_probe_revert && st->has_pre_probe) {
+        st->has_pre_probe = false;
+        if (st->pre_probe_bypass) {
+            st->bypass = true;
+            st->level = 0U;
+            st->holdoff_epochs = 0U;
+            st->clean_epochs = 0U;
+            st->fast_return = false;
+        } else if (!st->bypass && st->level > st->pre_probe_level) {
+            st->level = st->pre_probe_level;
+            st->holdoff_epochs = 0U;
+            st->clean_epochs = 0U;
+            st->fast_return = false;
+        }
+        fec_adapt_apply_level(st);
+        return (st->fec_k != prev_k) || (st->fec_m != prev_m) || (st->interleave != prev_d);
+    }
+
+    st->has_pre_probe = false;
+    if (!st->bypass) {
+        /* Clear higher-rung holdoff; let the lower rung step down in 1 clean ep/level if truly clean */
+        st->holdoff_epochs = 0U;
+        st->clean_epochs = 0U;
+        st->fast_return = true;
+    }
+    return false;
 }
 
 bool fec_adapt_update_ex(fec_adapt_state_t *st, float per_pct,
@@ -528,17 +577,20 @@ bool fec_adapt_update_ex(fec_adapt_state_t *st, float per_pct,
             st->level = (max_lvl >= 1U) ? 1U : 0U;
             st->clean_epochs = 0;
             st->holdoff_epochs = 2;
+            st->fast_return = false;
         } else if (rx_drops >= mod_drops || per_pct >= 5.0f) {
             st->bypass = false;
             st->level = 0U;
             st->clean_epochs = 0;
             st->holdoff_epochs = 2;
+            st->fast_return = false;
         }
     } else if (rx_drops >= sev_drops || per_pct >= 25.0f) {
         /* Severe burst loss: step up aggressively (+2 up to ceiling) */
         st->level = (uint8_t)((st->level + 2U <= max_lvl) ? (st->level + 2U) : max_lvl);
         st->clean_epochs = 0;
         st->holdoff_epochs = 2;
+        st->fast_return = false;
     } else if (rx_drops >= mod_drops || per_pct >= 10.0f) {
         /* Moderate loss or burst drops: step up +1 (avoid jumping straight to 50% overhead) */
         if (st->level < max_lvl) {
@@ -546,6 +598,7 @@ bool fec_adapt_update_ex(fec_adapt_state_t *st, float per_pct,
         }
         st->clean_epochs = 0;
         st->holdoff_epochs = 2;
+        st->fast_return = false;
     } else {
         /*
          * Non-escalating epoch (rx_drops < mod_drops and per_pct < 10%):
@@ -577,17 +630,20 @@ bool fec_adapt_update_ex(fec_adapt_state_t *st, float per_pct,
                 st->holdoff_epochs--;
             } else {
                 st->clean_epochs++;
-                if (st->clean_epochs >= 3) {
+                uint8_t req_clean = (st->allow_zero_m && st->fast_return) ? 1U : 3U;
+                if (st->clean_epochs >= req_clean) {
                     if (st->level > 0U) {
                         st->level--;
                     } else if (st->allow_zero_m) {
                         st->bypass = true;
+                        st->fast_return = false;
                     }
                     st->clean_epochs = 0;
                 }
             }
         } else {
             st->clean_epochs = 0;
+            st->fast_return = false;
         }
     }
 

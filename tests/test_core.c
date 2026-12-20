@@ -1816,6 +1816,51 @@ static void test_fec_adapt(void) {
     }
     assert(!st.bypass && st.level == 0 && st.fec_m == 1);
 
+    /* Cross-layer rate-down FEC recovery (allow_zero_m=true):
+     * (A) Failed speculative probe revert restores pre-probe M=0 bypass immediately */
+    fec_adapt_init(&st, 8, 2, 2, true);
+    fec_adapt_set_allow_zero_m(&st, true);
+    assert(st.bypass && st.fec_m == 0);
+    fec_adapt_save_pre_probe(&st);
+    assert(fec_adapt_update_ex(&st, 6.0f, 16, 0, 400, true));
+    assert(!st.bypass && st.level == 1 && st.fec_m == 2);
+    assert(fec_adapt_on_rate_down(&st, true, true));
+    assert(st.bypass && st.fec_m == 0 && !st.fast_return);
+
+    /* (B) Non-probe FAST_DOWN (e.g. MCS7S collapse -> MCS7L): clears holdoff & steps down
+     *     1 level per clean epoch (RS(10,2) -> RS(12,1) -> M=0 in 2 clean epochs instead of 8) */
+    assert(fec_adapt_update_ex(&st, 4.0f, 20, 0, 500, true));
+    assert(!st.bypass && st.level == 1 && st.fec_m == 2 && st.holdoff_epochs == 2);
+    assert(!fec_adapt_on_rate_down(&st, false, true)); /* arms fast_return, does not drop before lower rung proves clean */
+    assert(!st.bypass && st.level == 1 && st.holdoff_epochs == 0 && st.fast_return);
+    assert(fec_adapt_update_ex(&st, 0.0f, 0, 0, 1500, true)); /* 1st clean ep -> Level 0 RS(12,1) */
+    assert(!st.bypass && st.level == 0 && st.fec_m == 1 && st.fast_return);
+    assert(fec_adapt_update_ex(&st, 0.0f, 0, 0, 1500, true)); /* 2nd clean ep -> M=0 bypass */
+    assert(st.bypass && st.fec_m == 0 && !st.fast_return);
+
+    /* (C) Safety: if lower rung STILL has loss after FAST_DOWN, fast_return aborts and normal 3-ep hysteresis applies */
+    assert(fec_adapt_update_ex(&st, 4.0f, 20, 0, 500, true));
+    assert(!st.bypass && st.level == 1 && st.fec_m == 2);
+    fec_adapt_on_rate_down(&st, false, true);
+    assert(st.fast_return);
+    /* Lower rung still sees rx_drops=2 -> fast_return aborted, stays at Level 1 */
+    assert(!fec_adapt_update_ex(&st, 0.5f, 2, 0, 1000, true));
+    assert(!st.bypass && st.level == 1 && !st.fast_return);
+    /* Now requires full 3 clean epochs (not 1) to step down to Level 0 */
+    assert(!fec_adapt_update_ex(&st, 0.0f, 0, 0, 1200, true));
+    assert(!fec_adapt_update_ex(&st, 0.0f, 0, 0, 1200, true));
+    assert(fec_adapt_update_ex(&st, 0.0f, 0, 0, 1200, true));
+    assert(!st.bypass && st.level == 0 && st.fec_m == 1);
+
+    /* (D) allow_zero_m=false (video/still/broadcast) is completely unaffected by fec_adapt_on_rate_down */
+    fec_adapt_init(&st, 8, 2, 2, true);
+    assert(fec_adapt_update_ex(&st, 11.0f, 1, 0, 500, true));
+    assert(st.level == 1 && st.holdoff_epochs == 2);
+    fec_adapt_save_pre_probe(&st);
+    assert(!fec_adapt_on_rate_down(&st, true, true));
+    assert(!fec_adapt_on_rate_down(&st, false, true));
+    assert(st.level == 1 && st.holdoff_epochs == 2 && !st.fast_return && !st.bypass);
+
     /* Fixed (non-adaptive) mode never changes */
     fec_adapt_init(&st, 8, 4, 2, false);
     assert(st.fec_k == 8 && st.fec_m == 4 && st.interleave == 2);
