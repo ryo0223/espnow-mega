@@ -97,6 +97,9 @@ void fec_adapt_init(fec_adapt_state_t *st, uint8_t init_k, uint8_t max_m,
 /* Enable/disable M=0 bypass mode (for unicast streaming; video/still/broadcast keep min_m=1). */
 void fec_adapt_set_allow_zero_m(fec_adapt_state_t *st, bool allow_zero_m);
 void fec_adapt_set_level(fec_adapt_state_t *st, uint8_t level);
+bool fec_adapt_update_ex(fec_adapt_state_t *st, float per_pct,
+                         uint32_t rx_drops, uint32_t fec_recovered,
+                         uint32_t ok_pkts, bool adaptive);
 bool fec_adapt_update(fec_adapt_state_t *st, float per_pct,
                       uint32_t rx_drops, uint32_t fec_recovered,
                       bool adaptive);

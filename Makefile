@@ -21,6 +21,8 @@ TEST_SRCS    = tests/test_core.c \
                components/espnow_mega_core/tx_tpc.c \
                components/espnow_mega_core/link_obs.c \
                components/espnow_mega_core/rt_cfg.c \
+               components/espnow_mega_core/remote_cfg.c \
+               components/espnow_mega_core/idle_sleep.c \
                components/espnow_mega_core/ota_proto.c \
                espnow-live-video/main/vid_adapt.c \
                esp32-p2p-bench/main/latency_stats.c \

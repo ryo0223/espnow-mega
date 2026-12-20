@@ -498,9 +498,9 @@ void fec_adapt_set_level(fec_adapt_state_t *st, uint8_t level) {
     fec_adapt_apply_level(st);
 }
 
-bool fec_adapt_update(fec_adapt_state_t *st, float per_pct,
-                      uint32_t rx_drops, uint32_t fec_recovered,
-                      bool adaptive) {
+bool fec_adapt_update_ex(fec_adapt_state_t *st, float per_pct,
+                         uint32_t rx_drops, uint32_t fec_recovered,
+                         uint32_t ok_pkts, bool adaptive) {
     if (!st || !adaptive || st->max_m == 0) {
         return false;
     }
@@ -553,8 +553,9 @@ bool fec_adapt_update(fec_adapt_state_t *st, float per_pct,
          * - Level 1 (RS(10,2), 20% overhead): step down to RS(12,1) when PER < 2% and rec <= 2
          *   (isolated 1-2 recoveries per epoch are already covered by RS(12,1) pure-XOR parity).
          * - Level 0 (RS(12,1), 8.3% overhead): step down to M=0 bypass when allow_zero_m is
-         *   enabled and PER < 2% with rx_drops == 0 and sparse recoveries (rec <= 3, ~<0.3% of
-         *   traffic where 8.3% FEC parity is strictly net-negative).
+         *   enabled and rx_drops == 0, PER < 1.5%, and recovery rate < 1.0% of ok_pkts
+         *   (fec_recovered * 100 < ok_pkts; falls back to <= 4 when ok_pkts == 0), where
+         *   paying 8.3% FEC parity is strictly net-negative on unicast goodput.
          */
         bool can_step_down = false;
         if (st->level >= 2U) {
@@ -565,7 +566,10 @@ bool fec_adapt_update(fec_adapt_state_t *st, float per_pct,
             uint32_t max_rec = st->allow_zero_m ? 6U : 2U;
             can_step_down = (rx_drops == 0U && per_pct < 2.0f && fec_recovered <= max_rec);
         } else if (st->allow_zero_m) {
-            can_step_down = (rx_drops == 0U && per_pct < 1.5f && fec_recovered <= 4U);
+            bool rec_low = (ok_pkts > 0U)
+                               ? ((uint64_t)fec_recovered * 100ULL < (uint64_t)ok_pkts)
+                               : (fec_recovered <= 4U);
+            can_step_down = (rx_drops == 0U && per_pct < 1.5f && rec_low);
         }
 
         if (can_step_down) {
@@ -589,4 +593,10 @@ bool fec_adapt_update(fec_adapt_state_t *st, float per_pct,
 
     fec_adapt_apply_level(st);
     return (st->fec_k != prev_k) || (st->fec_m != prev_m) || (st->interleave != prev_d);
+}
+
+bool fec_adapt_update(fec_adapt_state_t *st, float per_pct,
+                      uint32_t rx_drops, uint32_t fec_recovered,
+                      bool adaptive) {
+    return fec_adapt_update_ex(st, per_pct, rx_drops, fec_recovered, 0U, adaptive);
 }

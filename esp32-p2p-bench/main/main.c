@@ -370,9 +370,18 @@ void app_main(void) {
         ota_mgr_confirm_boot_health();
         fast_espnow_start_tx(peer_mac);
     } else {
-        ESP_LOGI(TAG, "Role: Self-Negotiating ESP-NOW v2.0 RX (role_src=%s)",
+        uint8_t rx_peer_mac[6];
+        char rx_peer_str[18] = "";
+        bool peer_from_nvs = false;
+        bool has_peer = rt_cfg_load_peer_mac(CONFIG_PEER_MAC, rx_peer_mac, rx_peer_str, &peer_from_nvs);
+        if (has_peer) {
+            fast_espnow_set_configured_peer(rx_peer_mac);
+        }
+        ESP_LOGI(TAG, "Role: Self-Negotiating ESP-NOW v2.0 RX (peer=%s, src=%s; role_src=%s)",
+                 has_peer ? rx_peer_str : "(none)",
+                 has_peer ? (peer_from_nvs ? "nvs" : "kconfig") : "none",
                  role_from_nvs ? "nvs" : "kconfig");
-        rt_cfg_console_configure_bench(false, kconfig_is_tx, CONFIG_PEER_MAC, NULL);
+        rt_cfg_console_configure_bench(false, kconfig_is_tx, CONFIG_PEER_MAC, has_peer ? rx_peer_str : NULL);
         ota_mgr_confirm_boot_health();
         fast_espnow_start_rx();
     }

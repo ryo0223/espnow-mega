@@ -125,6 +125,32 @@ make clean && make
 
 To A/B test whether 16-QAM/64-QAM PA EVM compression on small ceramic antennas limits `MCS3+` at mid-range, adjust `CONFIG_BENCH_MAX_TX_POWER_QDBM` (default `78` = `19.5 dBm`, e.g. `64` = `16.0 dBm`). For A/B isolation of the 10 Hz broadcast Control RTT probe, set `CONFIG_BENCH_RTT_PROBE=n` in `esp32-p2p-bench` (default `y`). For diagnosing 5m drop causes (collisions, EDCA retries, ACK timeouts, FCS/CRC errors, PHY aborts, RX buffer overflows), enable `CONFIG_BENCH_HW_STATS_DEBUG` or `CONFIG_VIDEO_HW_STATS_DEBUG` in `idf.py menuconfig` (**disabled by default**, debug only — disable during throughput benchmarking because per-frame Wi-Fi MAC ISR statistics hooks + 2 s blocking dumps degrade 5 m throughput to `1.4 – 1.8 Mbps` on ESP32-C6). Uses `esp_wifi_he_private.h` (`esp_wifi_get_tx_statistics`, `esp_wifi_get_rx_statistics`, `esp_test_get_rx_error_occurs`, `esp_test_get_hw_rx_statistics`) and is supported on **ESP32-C6 only** (unavailable on ESP32-S3). See [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire protocol, FEC, and adaptive pacing details.
 
+### Runtime Serial Console & Remote Config over ESP-NOW (`esp32-p2p-bench`)
+
+Both bench TX and RX nodes expose a non-blocking USB-Serial-JTAG / UART console (`rt_cfg`) for NVS-backed runtime configuration and peer control over ESP-NOW (`RCFG` v1, ctrl-rate 6 Mbps unicast):
+
+- **Local commands:** `chan <1..13|auto|reset>`, `role <tx|rx|reset>`, `peer <AA:BB:CC:DD:EE:FF|reset>`, `sleep <10..3600|off|usb on|off|reset|show>`, `ota [status|send|rollback|abort]`, `reboot`, `help`
+- **Remote peer commands (TX -> RX and RX -> TX):**
+  - `remote show` — query peer active/next channel, role, idle-sleep timeout, configured peer MAC, and uptime
+  - `remote chan <1..13|auto>` — save peer channel to NVS, ACK, then reboot peer
+  - `remote role <tx|rx>` — save peer bench role to NVS, ACK, then reboot peer
+  - `remote sleep <10..3600|off>` — save peer idle-sleep timeout (`0` = off) to NVS, apply immediately, and ACK (no reboot needed)
+  - `remote reboot` — ACK, then reboot peer
+
+#### Idle Deep Sleep (`sleep <sec|off>`)
+
+To prevent idle boards from heating up between tests, `esp32-p2p-bench` supports NVS-persisted idle deep sleep (default **OFF**):
+
+- `sleep <10..3600>` — enable idle deep sleep after `<sec>` seconds without a peer link (applied immediately and persisted to NVS).
+- `sleep off` (or `sleep 0`) — disable idle deep sleep immediately (escape hatch).
+- `sleep usb on` / `sleep usb off` — optional USB-host sleep inhibit (default **off**, so USB-connected boards such as C6 TX also duty-cycle and stay cool).
+- `sleep show` / `sleep reset` — inspect current state/USB status or clear NVS overrides.
+- **Wake-window duty cycle:** After initial `timeout_s` expires, the board enters deep sleep for `15 s`, wakes on timer for a `6 s` listen window (`10 s` when a USB host is enumerated so Linux `/dev/ttyACM*` re-enumeration + host open has margin; accepting `HELLO`, `remote`, `ota`, or console input), stays awake if any activity occurs, or sleeps again. Because linked boards never sleep, the typical remote workflow is `remote sleep 60` (and optionally `sleep 60` locally), then let the link drop or sender sleep; during any subsequent wake window (`6 s` RF / `10 s` USB), `remote sleep off` disables it again without USB.
+- **Safety & zero hot-path overhead:** Idle sleep is evaluated only at ~1 Hz while unlinked (never during active streaming), and is automatically inhibited while linked, during OTA/remote config, or within `60 s` of console input (`usb_inhibit` is off by default; USB enumeration alone does not prevent sleep).
+- **`/dev/ttyACM*` disconnect/reappear & flashing recovery:** On USB-connected boards, entering deep sleep drops USB-Serial-JTAG (`/dev/ttyACM*` disconnects from the host for `15 s`) and re-enumerates on each timer wake (`10 s` USB listen window, emitting a 1 Hz `TX [WAIT]` / `RX [WAIT]` heartbeat). Sending any console input (or `sleep off`) during the listen window holds the board awake for the `60 s` console grace period (or disables sleep). To wake immediately or re-flash a sleeping board, press **RST** (or **BOOT** on ESP32-S3 where `GPIO0` is armed via `CONFIG_BENCH_SLEEP_WAKE_GPIO=0`), or hold **BOOT** + tap **RST** to enter ROM download mode for `idf.py flash`.
+
+> **Security Note:** Remote config over ESP-NOW is **unauthenticated** and enforces a **source-MAC check against the receiver's configured peer MAC only** (which is spoofable at L2). It assumes a trusted bench / lab RF environment and must not be deployed on untrusted networks without cryptographic authentication.
+
 ## Regulatory Notice
 This project uses only unmodified stock Espressif ESP-IDF Wi-Fi / ESP-NOW APIs and does not patch radio firmware. However, external u.FL antennas (`CONFIG_XIAO_C6_RF_SWITCH`), TX power (`esp_wifi_set_max_tx_power`), channel selection, and HT40 bandwidth must comply with your local RF regulations. In Japan (TELEC / 技適), use only certified module + antenna combinations and configure the appropriate country code via `esp_wifi_set_country()`.
 

@@ -166,4 +166,14 @@ menu "P2P Benchmark Configuration"
             Caps the ESP-NOW data frame size (applies to both raw and streaming FEC
             modes). Lowering to 700..1000 lets you A/B test whether shorter frames
             reduce 64-QAM phase-drift or burst-interference PER at mid-range.
+
+    config BENCH_SLEEP_WAKE_GPIO
+        int "Deep-sleep active-low wakeup GPIO (-1=timer only; S3 default 0=BOOT button)"
+        range -1 48
+        default 0 if IDF_TARGET_ESP32S3
+        default -1
+        help
+            Optional RTC/LP GPIO (active-low) to wake the board early from idle deep sleep.
+            ESP32-S3 GPIO0 (BOOT) is an RTC wake pin; ESP32-C6 BOOT (GPIO9) is not an LP wake
+            pin (LP pins on C6 are GPIO0..7), so C6 defaults to -1 (timer wake + RST button).
 endmenu

@@ -10,6 +10,8 @@
 #include "tx_tpc.h"
 #include "link_obs.h"
 #include "rt_cfg.h"
+#include "remote_cfg.h"
+#include "idle_sleep.h"
 #include "ota_mgr.h"
 
 #include <stddef.h>
@@ -293,6 +295,403 @@ static atomic_bool          s_ota_rx_busy     = false;
 static uint8_t              s_ota_rx_ovf_mac[6];
 static TaskHandle_t         s_ota_rx_task     = NULL;
 
+/* ============================================================================
+ * REMOTE CONFIG OVER ESP-NOW ("RCFG" v1, ctrl-rate unicast, TX<->RX symmetric)
+ * Security note: unauthenticated, peer-MAC check only (bench LAN trust assumption).
+ * ============================================================================ */
+static uint8_t      s_rcfg_peer_mac[6] = {0};
+static bool         s_rcfg_has_peer    = false;
+static bool         s_rcfg_is_tx       = false;
+static atomic_bool  s_rcfg_tx_busy     = false;
+static uint32_t     s_rcfg_seq         = 1U;
+static portMUX_TYPE s_rcfg_mux         = portMUX_INITIALIZER_UNLOCKED;
+
+static bool         s_rcfg_got_ack     = false;
+static remote_cfg_ack_t s_rcfg_last_ack;
+
+static bool         s_rcfg_req_pending = false;
+static uint8_t      s_rcfg_req_src[6]  = {0};
+static uint8_t      s_rcfg_req_buf[sizeof(remote_cfg_req_t)];
+static int          s_rcfg_req_len     = 0;
+static TaskHandle_t s_rcfg_worker_task = NULL;
+
+/* ============================================================================
+ * BENCH IDLE DEEP SLEEP (epoch-level / unlinked-only; ZERO hot-path cost)
+ * ============================================================================ */
+static idle_sleep_state_t s_idle_sleep;
+static portMUX_TYPE       s_idle_sleep_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void fast_espnow_note_idle_activity(int64_t now_us) {
+    portENTER_CRITICAL(&s_idle_sleep_mux);
+    idle_sleep_note_activity(&s_idle_sleep, now_us);
+    portEXIT_CRITICAL(&s_idle_sleep_mux);
+}
+
+static void fast_espnow_on_sleep_cfg_changed(uint16_t timeout_s) {
+    int64_t now_us = esp_timer_get_time();
+    portENTER_CRITICAL(&s_idle_sleep_mux);
+    idle_sleep_set_timeout(&s_idle_sleep, timeout_s, now_us);
+    portEXIT_CRITICAL(&s_idle_sleep_mux);
+}
+
+static void fast_espnow_on_sleep_usb_changed(bool inhibit) {
+    portENTER_CRITICAL(&s_idle_sleep_mux);
+    idle_sleep_set_usb_inhibit(&s_idle_sleep, inhibit);
+    portEXIT_CRITICAL(&s_idle_sleep_mux);
+}
+
+static void fast_espnow_init_idle_sleep(void) {
+    bool from_nvs = false;
+    uint16_t timeout_s = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, &from_nvs);
+    bool usb_inhibit = rt_cfg_load_sleep_usb_inhibit(NULL);
+    bool woke_timer = idle_sleep_woke_from_timer();
+    idle_sleep_cfg_t cfg = {
+        .timeout_s       = timeout_s,
+        .listen_s        = IDLE_SLEEP_LISTEN_WINDOW_S,
+        .usb_listen_s    = IDLE_SLEEP_USB_LISTEN_WINDOW_S,
+        .sleep_s         = IDLE_SLEEP_WAKE_PERIOD_S,
+        .console_grace_s = IDLE_SLEEP_CONSOLE_GRACE_S,
+        .inhibit_on_usb  = usb_inhibit,
+    };
+    portENTER_CRITICAL(&s_idle_sleep_mux);
+    idle_sleep_init(&s_idle_sleep, &cfg, woke_timer, esp_timer_get_time());
+    portEXIT_CRITICAL(&s_idle_sleep_mux);
+    rt_cfg_console_set_sleep_hook(fast_espnow_on_sleep_cfg_changed);
+    rt_cfg_console_set_sleep_usb_hook(fast_espnow_on_sleep_usb_changed);
+    if (timeout_s > 0U) {
+        ESP_LOGI(TAG, "Idle deep sleep: timeout=%us (src=%s, wake=%s, listen=%us/usb=%us, sleep=%us, usb_inhibit=%s)",
+                 (unsigned)timeout_s, from_nvs ? "nvs" : "default",
+                 woke_timer ? "timer" : "boot/reset",
+                 (unsigned)cfg.listen_s, (unsigned)cfg.usb_listen_s, (unsigned)cfg.sleep_s,
+                 usb_inhibit ? "on" : "off");
+    }
+}
+
+/* Called ONLY when unlinked (1 Hz in RX wait log or TX HELLO loop). Zero hot-path cost. */
+static void fast_espnow_check_idle_sleep(void) {
+    int64_t now_us = esp_timer_get_time();
+    int64_t last_con_us = rt_cfg_last_activity_us();
+    /* Never sleep with unread console bytes sitting in the USB-Serial-JTAG RX FIFO */
+    if (rt_cfg_console_has_pending_rx()) {
+        last_con_us = now_us;
+    }
+    idle_sleep_inputs_t in = {
+        .now_us          = now_us,
+        .link_active     = false,
+        .ota_active      = s_ota_rx.active || s_ota_tx.active ||
+                           atomic_load_explicit(&s_ota_rx_busy, memory_order_acquire),
+        .remote_active   = atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire),
+        .usb_connected   = idle_sleep_is_usb_host_connected(),
+        .last_console_us = last_con_us,
+    };
+    idle_sleep_eval_t ev;
+    portENTER_CRITICAL(&s_idle_sleep_mux);
+    idle_sleep_step(&s_idle_sleep, &in, &ev);
+    portEXIT_CRITICAL(&s_idle_sleep_mux);
+
+    if (ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP) {
+        int wake_gpio = -1;
+#ifdef CONFIG_BENCH_SLEEP_WAKE_GPIO
+        wake_gpio = CONFIG_BENCH_SLEEP_WAKE_GPIO;
+#endif
+        idle_sleep_enter_deep_sleep(ev.sleep_s, wake_gpio);
+    }
+}
+
+void fast_espnow_set_configured_peer(const uint8_t peer_mac[6]) {
+    if (!peer_mac) return;
+    portENTER_CRITICAL(&s_rcfg_mux);
+    memcpy(s_rcfg_peer_mac, peer_mac, 6);
+    s_rcfg_has_peer = true;
+    portEXIT_CRITICAL(&s_rcfg_mux);
+}
+
+static uint8_t rcfg_current_channel(void) {
+    uint8_t ch = 0U;
+    wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
+    if (esp_wifi_get_channel(&ch, &sec) == ESP_OK && ch >= 1U && ch <= 13U) {
+        return ch;
+    }
+    return FAST_ESPNOW_RENDEZVOUS_CH;
+}
+
+static void rcfg_on_rx_frame(const uint8_t *src_mac, const uint8_t *data, int len) {
+    if (!data || len < 6) return;
+    uint8_t msg_type = data[5];
+    if (msg_type == (uint8_t)REMOTE_CFG_MSG_ACK) {
+        remote_cfg_ack_t ack;
+        if (remote_cfg_decode_ack(data, (size_t)len, &ack)) {
+            portENTER_CRITICAL(&s_rcfg_mux);
+            s_rcfg_last_ack = ack;
+            s_rcfg_got_ack = true;
+            portEXIT_CRITICAL(&s_rcfg_mux);
+        }
+        return;
+    }
+    if (msg_type == (uint8_t)REMOTE_CFG_MSG_REQ && len >= (int)sizeof(remote_cfg_req_t)) {
+        portENTER_CRITICAL(&s_rcfg_mux);
+        if (!s_rcfg_req_pending) {
+            if (src_mac) {
+                memcpy(s_rcfg_req_src, src_mac, 6);
+            } else {
+                memset(s_rcfg_req_src, 0, 6);
+            }
+            memcpy(s_rcfg_req_buf, data, sizeof(remote_cfg_req_t));
+            s_rcfg_req_len = (int)sizeof(remote_cfg_req_t);
+            s_rcfg_req_pending = true;
+        }
+        portEXIT_CRITICAL(&s_rcfg_mux);
+        if (s_rcfg_worker_task) {
+            xTaskNotifyGive(s_rcfg_worker_task);
+        }
+    }
+}
+
+static void rcfg_worker_task(void *arg) {
+    (void)arg;
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
+
+        uint8_t src_mac[6];
+        uint8_t buf[sizeof(remote_cfg_req_t)];
+        int len = 0;
+        bool has_req = false;
+        uint8_t cfg_peer[6];
+        bool has_cfg_peer = false;
+
+        portENTER_CRITICAL(&s_rcfg_mux);
+        if (s_rcfg_req_pending) {
+            memcpy(src_mac, s_rcfg_req_src, 6);
+            memcpy(buf, s_rcfg_req_buf, sizeof(buf));
+            len = s_rcfg_req_len;
+            s_rcfg_req_pending = false;
+            has_req = true;
+        }
+        memcpy(cfg_peer, s_rcfg_peer_mac, 6);
+        has_cfg_peer = s_rcfg_has_peer;
+        portEXIT_CRITICAL(&s_rcfg_mux);
+
+        if (!has_req) continue;
+
+        remote_cfg_req_t req;
+        if (!remote_cfg_decode_req(buf, (size_t)len, &req)) {
+            ESP_LOGW(TAG, "Remote cfg: invalid/corrupt request dropped");
+            continue;
+        }
+
+        if (!remote_cfg_peer_mac_allowed(src_mac, cfg_peer, has_cfg_peer)) {
+            char src_s[18], exp_s[18];
+            rt_cfg_format_mac(src_mac, src_s);
+            rt_cfg_format_mac(cfg_peer, exp_s);
+            ESP_LOGW(TAG, "Remote cfg REJECTED (untrusted src=%s, configured peer=%s; set with 'peer <MAC>')",
+                     src_s, has_cfg_peer ? exp_s : "(none)");
+            continue;
+        }
+
+        bool kconfig_is_tx = false;
+#if !CONFIG_BENCH_ROLE_AP
+        kconfig_is_tx = true;
+#endif
+        remote_cfg_status_t st = REMOTE_CFG_STATUS_OK;
+        bool will_reboot = false;
+
+        fast_espnow_note_idle_activity(esp_timer_get_time());
+
+        if (req.op == (uint8_t)REMOTE_CFG_OP_SET_CHAN) {
+            if (rt_cfg_save_fixed_ch((uint8_t)req.arg0) == ESP_OK) {
+                will_reboot = true;
+                char ch_s[8];
+                ESP_LOGI(TAG, "Remote cfg: saved chan=%s to NVS (will reboot after ACK)",
+                         rt_cfg_format_ch((uint8_t)req.arg0, ch_s, sizeof(ch_s)));
+            } else {
+                st = REMOTE_CFG_STATUS_ERR_NVS;
+            }
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_ROLE) {
+            rt_cfg_role_t new_role = (req.arg0 == 1U) ? RT_CFG_ROLE_TX : RT_CFG_ROLE_RX;
+            if (rt_cfg_save_bench_role(new_role) == ESP_OK) {
+                will_reboot = true;
+                ESP_LOGI(TAG, "Remote cfg: saved role=%s to NVS (will reboot after ACK)",
+                         rt_cfg_role_name(new_role));
+            } else {
+                st = REMOTE_CFG_STATUS_ERR_NVS;
+            }
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_SLEEP) {
+            if (rt_cfg_save_idle_sleep(req.arg0) == ESP_OK) {
+                fast_espnow_on_sleep_cfg_changed(req.arg0);
+                if (req.arg0 == 0U) {
+                    ESP_LOGI(TAG, "Remote cfg: saved sleep=off to NVS (applied now, no reboot)");
+                } else {
+                    ESP_LOGI(TAG, "Remote cfg: saved sleep=%us to NVS (applied now, no reboot)",
+                             (unsigned)req.arg0);
+                }
+            } else {
+                st = REMOTE_CFG_STATUS_ERR_NVS;
+            }
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_REBOOT) {
+            will_reboot = true;
+            ESP_LOGI(TAG, "Remote cfg: reboot requested (will reboot after ACK)");
+        } else if (req.op != (uint8_t)REMOTE_CFG_OP_SHOW) {
+            st = REMOTE_CFG_STATUS_ERR_UNSUP;
+        }
+
+        bool ch_from_nvs = false;
+        bool role_from_nvs = false;
+        bool sleep_from_nvs = false;
+        uint8_t next_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_from_nvs);
+        rt_cfg_role_t next_role = rt_cfg_load_bench_role(kconfig_is_tx, &role_from_nvs);
+        uint16_t sleep_timeout_s = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, &sleep_from_nvs);
+
+        remote_cfg_ack_t ack;
+        memset(&ack, 0, sizeof(ack));
+        ack.op              = req.op;
+        ack.status          = (uint8_t)st;
+        ack.seq             = req.seq;
+        ack.active_ch       = rcfg_current_channel();
+        ack.next_fixed_ch   = next_ch;
+        ack.active_role     = s_rcfg_is_tx ? (uint8_t)RT_CFG_ROLE_TX : (uint8_t)RT_CFG_ROLE_RX;
+        ack.next_role       = (uint8_t)next_role;
+        if (has_cfg_peer) {
+            memcpy(ack.peer_mac, cfg_peer, 6);
+            ack.flags |= REMOTE_CFG_FLAG_PEER_SET;
+        }
+        if (ch_from_nvs)    ack.flags |= REMOTE_CFG_FLAG_CH_NVS;
+        if (role_from_nvs)  ack.flags |= REMOTE_CFG_FLAG_ROLE_NVS;
+        if (sleep_from_nvs) ack.flags |= REMOTE_CFG_FLAG_SLEEP_NVS;
+        ack.will_reboot     = will_reboot ? 1U : 0U;
+        ack.uptime_ms       = (uint32_t)(esp_timer_get_time() / 1000LL);
+        ack.sleep_timeout_s = sleep_timeout_s;
+
+        uint8_t ack_wire[sizeof(remote_cfg_ack_t)];
+        size_t ack_len = remote_cfg_encode_ack(ack_wire, sizeof(ack_wire), &ack);
+        if (ack_len > 0U) {
+            bool paused_tx = false;
+            if (s_rcfg_is_tx && !atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire)) {
+                atomic_store_explicit(&s_rcfg_tx_busy, true, memory_order_release);
+                paused_tx = true;
+                vTaskDelay(pdMS_TO_TICKS(25));
+            }
+            uint8_t cur_ch = rcfg_current_channel();
+            add_or_update_peer(src_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            esp_now_send(src_mac, ack_wire, ack_len);
+            vTaskDelay(pdMS_TO_TICKS(25));
+            if (paused_tx && !will_reboot) {
+                atomic_store_explicit(&s_rcfg_tx_busy, false, memory_order_release);
+            }
+        }
+
+        if (will_reboot && st == REMOTE_CFG_STATUS_OK) {
+            ESP_LOGI(TAG, "Remote cfg: rebooting now to apply changes...");
+            vTaskDelay(pdMS_TO_TICKS(250));
+            esp_restart();
+        }
+    }
+}
+
+static void rcfg_ensure_worker_started(bool is_tx) {
+    s_rcfg_is_tx = is_tx;
+    if (!s_rcfg_worker_task) {
+        xTaskCreate(rcfg_worker_task, "rcfg_rx", 4096, NULL, 4, &s_rcfg_worker_task);
+    }
+}
+
+static esp_err_t fast_espnow_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
+    uint8_t dst_mac[6];
+    bool has_peer = false;
+    portENTER_CRITICAL(&s_rcfg_mux);
+    memcpy(dst_mac, s_rcfg_peer_mac, 6);
+    has_peer = s_rcfg_has_peer;
+    portEXIT_CRITICAL(&s_rcfg_mux);
+
+    if (!has_peer) {
+        ESP_LOGW(TAG, "Remote cfg: no configured peer MAC (use 'peer <AA:BB:CC:DD:EE:FF>' + 'reboot')");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint32_t seq = s_rcfg_seq++;
+    if (s_rcfg_seq == 0U) s_rcfg_seq = 1U;
+    uint8_t wire[sizeof(remote_cfg_req_t)];
+    size_t wire_len = remote_cfg_encode_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq);
+    if (wire_len == 0U) {
+        ESP_LOGE(TAG, "Remote cfg: invalid op=%u arg=%u", (unsigned)op, (unsigned)arg0);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (s_rcfg_is_tx) {
+        atomic_store_explicit(&s_rcfg_tx_busy, true, memory_order_release);
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+
+    uint8_t cur_ch = rcfg_current_channel();
+    add_or_update_peer(dst_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+
+    remote_cfg_ack_t ack;
+    memset(&ack, 0, sizeof(ack));
+    bool got = false;
+
+    for (int attempt = 0; attempt < 5 && !got; attempt++) {
+        portENTER_CRITICAL(&s_rcfg_mux);
+        s_rcfg_got_ack = false;
+        portEXIT_CRITICAL(&s_rcfg_mux);
+
+        esp_err_t serr = esp_now_send(dst_mac, wire, wire_len);
+        if (serr != ESP_OK) {
+            ESP_LOGW(TAG, "Remote cfg '%s' send err=%s (attempt %d/5)",
+                     remote_cfg_op_name((remote_cfg_op_t)op), esp_err_to_name(serr), attempt + 1);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        for (int w = 0; w < 25; w++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            portENTER_CRITICAL(&s_rcfg_mux);
+            if (s_rcfg_got_ack && s_rcfg_last_ack.seq == seq) {
+                ack = s_rcfg_last_ack;
+                s_rcfg_got_ack = false;
+                got = true;
+            }
+            portEXIT_CRITICAL(&s_rcfg_mux);
+            if (got) break;
+        }
+    }
+
+    if (s_rcfg_is_tx) {
+        atomic_store_explicit(&s_rcfg_tx_busy, false, memory_order_release);
+    }
+
+    if (!got) {
+        char dst_s[18];
+        rt_cfg_format_mac(dst_mac, dst_s);
+        ESP_LOGW(TAG, "Remote cfg '%s' TIMEOUT (peer=%s ch=%u after 5 attempts)",
+                 remote_cfg_op_name((remote_cfg_op_t)op), dst_s, (unsigned)cur_ch);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    char next_ch_s[8], peer_s[18];
+    rt_cfg_format_ch(ack.next_fixed_ch, next_ch_s, sizeof(next_ch_s));
+    if (ack.flags & REMOTE_CFG_FLAG_PEER_SET) {
+        rt_cfg_format_mac(ack.peer_mac, peer_s);
+    } else {
+        snprintf(peer_s, sizeof(peer_s), "(none)");
+    }
+    char sleep_s[16];
+    if (ack.sleep_timeout_s == 0U) {
+        snprintf(sleep_s, sizeof(sleep_s), "off");
+    } else {
+        snprintf(sleep_s, sizeof(sleep_s), "%us", (unsigned)ack.sleep_timeout_s);
+    }
+    ESP_LOGI(TAG, "Remote ACK [%s]: status=%s | ch: active=%u next=%s(%s) | role: active=%s next=%s(%s) | sleep=%s(%s) | peer=%s | uptime=%lu.%03lus%s",
+             remote_cfg_op_name((remote_cfg_op_t)ack.op),
+             remote_cfg_status_name((remote_cfg_status_t)ack.status),
+             (unsigned)ack.active_ch, next_ch_s, (ack.flags & REMOTE_CFG_FLAG_CH_NVS) ? "nvs" : "kconfig",
+             rt_cfg_role_name((rt_cfg_role_t)ack.active_role),
+             rt_cfg_role_name((rt_cfg_role_t)ack.next_role),
+             (ack.flags & REMOTE_CFG_FLAG_ROLE_NVS) ? "nvs" : "kconfig",
+             sleep_s, (ack.flags & REMOTE_CFG_FLAG_SLEEP_NVS) ? "nvs" : "default",
+             peer_s,
+             (unsigned long)(ack.uptime_ms / 1000U), (unsigned long)(ack.uptime_ms % 1000U),
+             ack.will_reboot ? " | REBOOTING" : "");
+    return (ack.status == (uint8_t)REMOTE_CFG_STATUS_OK) ? ESP_OK : ESP_FAIL;
+}
+
 static void ota_rx_send_ack(const uint8_t src_mac[6], const espnow_ota_ack_pkt_t *ack) {
     if (!esp_now_is_peer_exist(src_mac)) {
         add_or_update_peer(src_mac,
@@ -483,6 +882,12 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
     if (len >= 8) {
         uint32_t m = 0U;
         memcpy(&m, data, sizeof(m));
+        if (m == REMOTE_CFG_MAGIC) {
+            s_rx.last_rx_us = now;
+            const uint8_t *src = (info && info->src_addr) ? info->src_addr : s_rx.peer_mac;
+            rcfg_on_rx_frame(src, data, len);
+            return;
+        }
         if (m == ESPNOW_OTA_MAGIC) {
             /* Keep RX link watchdog alive during OTA (bench data frames are paused during OTA) */
             s_rx.last_rx_us = now;
@@ -680,6 +1085,7 @@ static void rx_ctrl_task(void *arg) {
                 ota_mgr_rx_abort(&s_ota_rx);
             }
             s_rx.linked = false;
+            fast_espnow_note_idle_activity(now);
             if (s_rx.fec_rx) bench_fec_rx_reset(s_rx.fec_rx);
             esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
             esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
@@ -737,6 +1143,7 @@ static void rx_ctrl_task(void *arg) {
                          s_rx.last_rssi, s_rx.last_nf, (unsigned long)s_rx.last_cwb);
             } else {
                 ESP_LOGI(TAG, "RX [WAIT]: Listening for HELLO on Rendezvous Ch %d...", FAST_ESPNOW_RENDEZVOUS_CH);
+                fast_espnow_check_idle_sleep();
             }
             last_bytes = b;
             last_pkts = p;
@@ -788,6 +1195,9 @@ void fast_espnow_start_rx(void) {
     if (!s_ota_rx_task) {
         xTaskCreate(ota_rx_worker_task, "ota_rx", 6144, NULL, 5, &s_ota_rx_task);
     }
+    rcfg_ensure_worker_started(false);
+    rt_cfg_console_set_remote_hook(fast_espnow_remote_cfg_cmd);
+    fast_espnow_init_idle_sleep();
     ESP_ERROR_CHECK(esp_now_register_recv_cb(rx_espnow_cb));
     xTaskCreate(rx_ctrl_task, "fast_rx_ctrl", 4096, NULL, 6, NULL);
 }
@@ -826,7 +1236,15 @@ static portMUX_TYPE s_acct_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_fb_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-    (void)info;
+    if (len >= 8) {
+        uint32_t m = 0U;
+        memcpy(&m, data, sizeof(m));
+        if (m == REMOTE_CFG_MAGIC) {
+            const uint8_t *src = (info && info->src_addr) ? info->src_addr : s_tx.peer_mac;
+            rcfg_on_rx_frame(src, data, len);
+            return;
+        }
+    }
     if (len >= (int)offsetof(espnow_ota_ack_pkt_t, sack_mask)) {
         const espnow_ota_ack_pkt_t *ap = (const espnow_ota_ack_pkt_t *)data;
         if (ap->magic == ESPNOW_OTA_MAGIC && ap->msg_type == (uint8_t)ESPNOW_OTA_MSG_ACK) {
@@ -871,8 +1289,8 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
 }
 
 static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
-    if (s_ota_tx.active) {
-        return; /* Do not decrement bench s_tx.inflight or pollute s_tx.acct during OTA */
+    if (s_ota_tx.active || atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire)) {
+        return; /* Do not decrement bench s_tx.inflight or pollute s_tx.acct during OTA/rcfg */
     }
     /*
      * Probe packets use the broadcast peer (FF:FF:FF:FF:FF:FF) while data uses
@@ -957,10 +1375,17 @@ static void tx_main_task(void *arg) {
         s_tx.got_ack = false;
         ESP_LOGI(TAG, "TX (%s v%u): Sending HELLO + channel scores on Ch %d...",
                  chip_model_name(local.chip_model), local.espnow_ver, FAST_ESPNOW_RENDEZVOUS_CH);
+        unsigned hello_ticks = 0U;
         while (!s_tx.got_ack) {
             esp_now_send(s_tx.peer_mac, (const uint8_t *)&hello, sizeof(hello));
             vTaskDelay(pdMS_TO_TICKS(150));
+            if ((++hello_ticks % 7U) == 0U) {
+                ESP_LOGI(TAG, "TX [WAIT]: Sending HELLO on Ch %d (waiting for peer)...", FAST_ESPNOW_RENDEZVOUS_CH);
+                fflush(stdout);
+                fast_espnow_check_idle_sleep();
+            }
         }
+        fast_espnow_note_idle_activity(esp_timer_get_time());
 
         /* STEP 3: Apply Negotiated Config & Synchronized Channel Hop */
         fast_ctrl_pkt_t ack = s_tx.ack_pkt;
@@ -1143,13 +1568,23 @@ static void tx_main_task(void *arg) {
         int64_t last_probe_us = epoch_us;
         uint32_t probe_nonce = 0;
         s_tx.last_fb_us = epoch_us;
+        bool rcfg_was_paused = false;
 
         while (1) {
-            if (s_ota_tx.active) {
+            bool rcfg_busy = atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire);
+            if (s_ota_tx.active || rcfg_busy) {
+                if (rcfg_busy) rcfg_was_paused = true;
                 atomic_store_explicit(&s_tx.inflight, 0, memory_order_release);
-                vTaskDelay(pdMS_TO_TICKS(50));
+                vTaskDelay(pdMS_TO_TICKS(rcfg_busy ? 20 : 50));
                 epoch_us = esp_timer_get_time();
                 continue;
+            }
+            if (rcfg_was_paused) {
+                rcfg_was_paused = false;
+#if !CONFIG_BENCH_TX_BROADCAST
+                add_or_update_peer(s_tx.peer_mac, cur_ch,
+                                   s_phy_ladder[rc_state.rung].mode, s_phy_ladder[rc_state.rung].rate);
+#endif
             }
             int cur = atomic_load_explicit(&s_tx.inflight, memory_order_acquire);
             if (cur < high_wm) {
@@ -1354,11 +1789,11 @@ static void tx_main_task(void *arg) {
                 epoch_fec_recov = 0;
                 epoch_got_fb = false;
                 if (use_fec) {
-                    fec_adapt_update(&fec_adapt, eff_per, drops_u16, recov_epoch,
+                    fec_adapt_update_ex(&fec_adapt, eff_per, drops_u16, recov_epoch, esum.data_ok,
 #if CONFIG_BENCH_FEC_ADAPTIVE
-                                     true
+                                        true
 #else
-                                     false
+                                        false
 #endif
                     );
                 }
@@ -1623,6 +2058,7 @@ static esp_err_t fast_espnow_ota_push_commit(void) {
 
 void fast_espnow_start_tx(const uint8_t peer_mac[6]) {
     memcpy(s_tx.peer_mac, peer_mac, 6);
+    fast_espnow_set_configured_peer(peer_mac);
     bool ch_from_nvs = false;
     s_tx.fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_from_nvs);
     char ch_s[8];
@@ -1648,6 +2084,9 @@ void fast_espnow_start_tx(const uint8_t peer_mac[6]) {
                                        fast_espnow_ota_bpush_chunk,
                                        fast_espnow_ota_bpush_poll,
                                        fast_espnow_ota_bpush_commit);
+    rcfg_ensure_worker_started(true);
+    rt_cfg_console_set_remote_hook(fast_espnow_remote_cfg_cmd);
+    fast_espnow_init_idle_sleep();
     ESP_ERROR_CHECK(esp_now_register_send_cb(tx_send_cb));
     xTaskCreate(tx_main_task, "fast_tx_main", 6144, NULL, 6, NULL);
 }

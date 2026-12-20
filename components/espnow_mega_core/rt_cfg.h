@@ -32,6 +32,8 @@ extern "C" {
 #define RT_CFG_NVS_KEY_CHAN    "fixed_ch"
 #define RT_CFG_NVS_KEY_ROLE    "bench_role"
 #define RT_CFG_NVS_KEY_PEER    "peer_mac"
+#define RT_CFG_NVS_KEY_SLEEP     "idle_slp"
+#define RT_CFG_NVS_KEY_SLEEP_USB "slp_usb"
 
 typedef enum {
     RT_CFG_ROLE_RX = 0,
@@ -59,7 +61,16 @@ typedef enum {
     RT_CFG_CMD_OTA_PUSH   = 17, /* "ota push <size> <chip_id> <sha256_hex>" */
     RT_CFG_CMD_OTA_CHUNK  = 18, /* "ota chunk <seq> <base64>" */
     RT_CFG_CMD_OTA_COMMIT = 19, /* "ota commit" */
-    RT_CFG_CMD_OTA_BPUSH  = 20, /* "ota bpush <size> <chip_id> <sha256_hex> [win]" */
+    RT_CFG_CMD_OTA_BPUSH     = 20, /* "ota bpush <size> <chip_id> <sha256_hex> [win]" */
+    RT_CFG_CMD_REMOTE_SHOW   = 21, /* "remote show" */
+    RT_CFG_CMD_REMOTE_CHAN   = 22, /* "remote chan <1..13|auto>" */
+    RT_CFG_CMD_REMOTE_ROLE   = 23, /* "remote role <tx|rx>" */
+    RT_CFG_CMD_REMOTE_REBOOT = 24, /* "remote reboot" */
+    RT_CFG_CMD_SLEEP_SHOW    = 25, /* "sleep", "sleep show", "sleep ?" */
+    RT_CFG_CMD_SLEEP_SET     = 26, /* "sleep off", "sleep 0", "sleep <10..3600>" */
+    RT_CFG_CMD_SLEEP_CLR     = 27, /* "sleep reset", "sleep default" */
+    RT_CFG_CMD_SLEEP_USB     = 28, /* "sleep usb on", "sleep usb off" */
+    RT_CFG_CMD_REMOTE_SLEEP  = 29, /* "remote sleep <10..3600|off>" */
 } rt_cfg_cmd_type_t;
 
 typedef struct {
@@ -74,6 +85,8 @@ typedef struct {
     uint32_t          ota_seq;     /* Valid when type == RT_CFG_CMD_OTA_CHUNK */
     uint8_t           ota_sha256[32]; /* Valid when type == RT_CFG_CMD_OTA_PUSH */
     const char       *ota_b64;     /* Pointer into input line for RT_CFG_CMD_OTA_CHUNK */
+    uint16_t          sleep_sec;         /* Valid when type == RT_CFG_CMD_SLEEP_SET (0=off, 10..3600) */
+    bool              sleep_usb_inhibit; /* Valid when type == RT_CFG_CMD_SLEEP_USB */
 } rt_cfg_cmd_t;
 
 /* Pure-C resolver: prefers valid NVS value (0 or JP 1..13), else valid Kconfig default, else 0 (auto). */
@@ -98,6 +111,14 @@ esp_err_t rt_cfg_clear_bench_role(void);
 bool rt_cfg_load_peer_mac(const char *kconfig_mac, uint8_t out_mac[6], char out_str[18], bool *from_nvs_out);
 esp_err_t rt_cfg_save_peer_mac(const uint8_t mac[6]);
 esp_err_t rt_cfg_clear_peer_mac(void);
+uint16_t rt_cfg_load_idle_sleep(uint16_t kconfig_default, bool *from_nvs_out);
+esp_err_t rt_cfg_save_idle_sleep(uint16_t timeout_s);
+esp_err_t rt_cfg_clear_idle_sleep(void);
+bool rt_cfg_load_sleep_usb_inhibit(bool *from_nvs_out);
+esp_err_t rt_cfg_save_sleep_usb_inhibit(bool inhibit);
+esp_err_t rt_cfg_clear_sleep_usb_inhibit(void);
+int64_t rt_cfg_last_activity_us(void);
+bool rt_cfg_console_has_pending_rx(void);
 
 /* Persist fixed channel (0 = auto, 1..13 = JP fixed) to NVS. Returns ESP_ERR_INVALID_ARG if invalid. */
 esp_err_t rt_cfg_save_fixed_ch(uint8_t ch);
@@ -135,6 +156,14 @@ void rt_cfg_console_set_ota_bpush_hooks(rt_cfg_ota_bpush_begin_cb_t begin_cb,
                                         rt_cfg_ota_bpush_chunk_cb_t chunk_cb,
                                         rt_cfg_ota_bpush_poll_cb_t poll_cb,
                                         rt_cfg_ota_bpush_commit_cb_t commit_cb);
+
+/* Remote config over ESP-NOW hook (bench TX/RX). */
+typedef esp_err_t (*rt_cfg_remote_cb_t)(uint8_t op, uint16_t arg0);
+void rt_cfg_console_set_remote_hook(rt_cfg_remote_cb_t cb);
+typedef void (*rt_cfg_sleep_cb_t)(uint16_t timeout_s);
+void rt_cfg_console_set_sleep_hook(rt_cfg_sleep_cb_t cb);
+typedef void (*rt_cfg_sleep_usb_cb_t)(bool inhibit);
+void rt_cfg_console_set_sleep_usb_hook(rt_cfg_sleep_usb_cb_t cb);
 void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch);
 #endif
 

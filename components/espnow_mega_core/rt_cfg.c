@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "rt_cfg.h"
+#include "remote_cfg.h"
+#include "idle_sleep.h"
 #include "ota_proto.h"
 #include "ota_mgr.h"
 #include "chan_select.h"
@@ -289,6 +291,153 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
         return out;
     }
 
+    if (ascii_strieq(tok[0], "sleep")) {
+        if (ntok == 1 || (ntok == 2 && (ascii_strieq(tok[1], "show") || strcmp(tok[1], "?") == 0))) {
+            out.type = RT_CFG_CMD_SLEEP_SHOW;
+            return out;
+        }
+        if (ntok == 3 && ascii_strieq(tok[1], "usb")) {
+            if (ascii_strieq(tok[2], "on")) {
+                out.type = RT_CFG_CMD_SLEEP_USB;
+                out.sleep_usb_inhibit = true;
+                return out;
+            }
+            if (ascii_strieq(tok[2], "off")) {
+                out.type = RT_CFG_CMD_SLEEP_USB;
+                out.sleep_usb_inhibit = false;
+                return out;
+            }
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
+        if (ntok != 2) {
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
+        if (ascii_strieq(tok[1], "off")) {
+            out.type = RT_CFG_CMD_SLEEP_SET;
+            out.sleep_sec = 0U;
+            return out;
+        }
+        if (ascii_strieq(tok[1], "reset") || ascii_strieq(tok[1], "default")) {
+            out.type = RT_CFG_CMD_SLEEP_CLR;
+            return out;
+        }
+        const char *s = tok[1];
+        if (*s == '\0') {
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
+        uint32_t val = 0U;
+        for (; *s != '\0'; s++) {
+            if (!isdigit((unsigned char)*s)) {
+                out.type = RT_CFG_CMD_INVALID;
+                return out;
+            }
+            val = val * 10U + (uint32_t)(*s - '0');
+            if (val > IDLE_SLEEP_TIMEOUT_MAX_S) {
+                out.type = RT_CFG_CMD_INVALID;
+                return out;
+            }
+        }
+        if (!idle_sleep_timeout_valid(val)) {
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
+        out.type = RT_CFG_CMD_SLEEP_SET;
+        out.sleep_sec = (uint16_t)val;
+        return out;
+    }
+
+    if (ascii_strieq(tok[0], "remote")) {
+        if (ntok == 1 || (ntok == 2 && (ascii_strieq(tok[1], "show") || strcmp(tok[1], "?") == 0))) {
+            out.type = RT_CFG_CMD_REMOTE_SHOW;
+            return out;
+        }
+        if (ntok == 2 && ascii_strieq(tok[1], "reboot")) {
+            out.type = RT_CFG_CMD_REMOTE_REBOOT;
+            return out;
+        }
+        if (ntok == 3 && ascii_strieq(tok[1], "chan")) {
+            if (ascii_strieq(tok[2], "auto")) {
+                out.type = RT_CFG_CMD_REMOTE_CHAN;
+                out.channel = 0U;
+                return out;
+            }
+            const char *s = tok[2];
+            if (*s == '\0') {
+                out.type = RT_CFG_CMD_INVALID;
+                return out;
+            }
+            unsigned val = 0U;
+            for (; *s != '\0'; s++) {
+                if (!isdigit((unsigned char)*s)) {
+                    out.type = RT_CFG_CMD_INVALID;
+                    return out;
+                }
+                val = val * 10U + (unsigned)(*s - '0');
+                if (val > 255U) {
+                    out.type = RT_CFG_CMD_INVALID;
+                    return out;
+                }
+            }
+            if (!is_valid_cfg_ch((uint8_t)val)) {
+                out.type = RT_CFG_CMD_INVALID;
+                return out;
+            }
+            out.type = RT_CFG_CMD_REMOTE_CHAN;
+            out.channel = (uint8_t)val;
+            return out;
+        }
+        if (ntok == 3 && ascii_strieq(tok[1], "role")) {
+            if (ascii_strieq(tok[2], "tx")) {
+                out.type = RT_CFG_CMD_REMOTE_ROLE;
+                out.role = RT_CFG_ROLE_TX;
+                return out;
+            }
+            if (ascii_strieq(tok[2], "rx")) {
+                out.type = RT_CFG_CMD_REMOTE_ROLE;
+                out.role = RT_CFG_ROLE_RX;
+                return out;
+            }
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
+        if (ntok == 3 && ascii_strieq(tok[1], "sleep")) {
+            if (ascii_strieq(tok[2], "off")) {
+                out.type = RT_CFG_CMD_REMOTE_SLEEP;
+                out.sleep_sec = 0U;
+                return out;
+            }
+            const char *s = tok[2];
+            if (*s == '\0') {
+                out.type = RT_CFG_CMD_INVALID;
+                return out;
+            }
+            uint32_t val = 0U;
+            for (; *s != '\0'; s++) {
+                if (!isdigit((unsigned char)*s)) {
+                    out.type = RT_CFG_CMD_INVALID;
+                    return out;
+                }
+                val = val * 10U + (uint32_t)(*s - '0');
+                if (val > IDLE_SLEEP_TIMEOUT_MAX_S) {
+                    out.type = RT_CFG_CMD_INVALID;
+                    return out;
+                }
+            }
+            if (!idle_sleep_timeout_valid(val)) {
+                out.type = RT_CFG_CMD_INVALID;
+                return out;
+            }
+            out.type = RT_CFG_CMD_REMOTE_SLEEP;
+            out.sleep_sec = (uint16_t)val;
+            return out;
+        }
+        out.type = RT_CFG_CMD_INVALID;
+        return out;
+    }
+
     if (ascii_strieq(tok[0], "peer")) {
         if (ntok == 1) {
             out.type = RT_CFG_CMD_PEER_SHOW;
@@ -418,6 +567,10 @@ static rt_cfg_ota_bpush_begin_cb_t  s_ota_bpush_begin_cb = NULL;
 static rt_cfg_ota_bpush_chunk_cb_t  s_ota_bpush_chunk_cb = NULL;
 static rt_cfg_ota_bpush_poll_cb_t   s_ota_bpush_poll_cb = NULL;
 static rt_cfg_ota_bpush_commit_cb_t s_ota_bpush_commit_cb = NULL;
+static rt_cfg_remote_cb_t           s_remote_cb = NULL;
+static rt_cfg_sleep_cb_t            s_sleep_cb = NULL;
+static rt_cfg_sleep_usb_cb_t        s_sleep_usb_cb = NULL;
+static volatile int64_t             s_last_console_us = -1;
 static bool                         s_ota_push_active = false;
 static bool                         s_ota_bin_mode = false;
 
@@ -550,6 +703,98 @@ esp_err_t rt_cfg_clear_peer_mac(void) {
     return err;
 }
 
+uint16_t rt_cfg_load_idle_sleep(uint16_t kconfig_default, bool *from_nvs_out) {
+    bool has_nvs = false;
+    uint16_t nvs_val = 0U;
+    nvs_handle_t h;
+    if (nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u16(h, RT_CFG_NVS_KEY_SLEEP, &nvs_val) == ESP_OK &&
+            idle_sleep_timeout_valid(nvs_val)) {
+            has_nvs = true;
+        }
+        nvs_close(h);
+    }
+    if (from_nvs_out) *from_nvs_out = has_nvs;
+    return idle_sleep_resolve_timeout(kconfig_default, has_nvs, nvs_val);
+}
+
+esp_err_t rt_cfg_save_idle_sleep(uint16_t timeout_s) {
+    if (!idle_sleep_timeout_valid(timeout_s)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u16(h, RT_CFG_NVS_KEY_SLEEP, timeout_s);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t rt_cfg_clear_idle_sleep(void) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_erase_key(h, RT_CFG_NVS_KEY_SLEEP);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) {
+        esp_err_t e2 = nvs_erase_key(h, RT_CFG_NVS_KEY_SLEEP_USB);
+        if (e2 != ESP_OK && e2 != ESP_ERR_NVS_NOT_FOUND) err = e2;
+    }
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+bool rt_cfg_load_sleep_usb_inhibit(bool *from_nvs_out) {
+    bool has_nvs = false;
+    bool val = IDLE_SLEEP_USB_INHIBIT_DEFAULT;
+    nvs_handle_t h;
+    if (nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        uint8_t raw = 0U;
+        if (nvs_get_u8(h, RT_CFG_NVS_KEY_SLEEP_USB, &raw) == ESP_OK && raw <= 1U) {
+            has_nvs = true;
+            val = (raw != 0U);
+        }
+        nvs_close(h);
+    }
+    if (from_nvs_out) *from_nvs_out = has_nvs;
+    return val;
+}
+
+esp_err_t rt_cfg_save_sleep_usb_inhibit(bool inhibit) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(h, RT_CFG_NVS_KEY_SLEEP_USB, inhibit ? 1U : 0U);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t rt_cfg_clear_sleep_usb_inhibit(void) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_erase_key(h, RT_CFG_NVS_KEY_SLEEP_USB);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+int64_t rt_cfg_last_activity_us(void) {
+    return s_last_console_us;
+}
+
+bool rt_cfg_console_has_pending_rx(void) {
+#if RT_CFG_POLL_USB_JTAG_LL
+    return usb_serial_jtag_ll_rxfifo_data_available();
+#else
+    return false;
+#endif
+}
+
 void rt_cfg_console_set_ota_hooks(rt_cfg_ota_send_cb_t send_cb, void (*abort_cb)(void)) {
     s_ota_send_cb = send_cb;
     s_ota_abort_cb = abort_cb;
@@ -571,6 +816,18 @@ void rt_cfg_console_set_ota_bpush_hooks(rt_cfg_ota_bpush_begin_cb_t begin_cb,
     s_ota_bpush_chunk_cb = chunk_cb;
     s_ota_bpush_poll_cb = poll_cb;
     s_ota_bpush_commit_cb = commit_cb;
+}
+
+void rt_cfg_console_set_remote_hook(rt_cfg_remote_cb_t cb) {
+    s_remote_cb = cb;
+}
+
+void rt_cfg_console_set_sleep_hook(rt_cfg_sleep_cb_t cb) {
+    s_sleep_cb = cb;
+}
+
+void rt_cfg_console_set_sleep_usb_hook(rt_cfg_sleep_usb_cb_t cb) {
+    s_sleep_usb_cb = cb;
 }
 
 void rt_cfg_console_configure_bench(bool is_tx, bool kconfig_is_tx,
@@ -847,9 +1104,109 @@ static void rt_cfg_handle_line(const char *line) {
             (void)ota_mgr_rollback_now();
             return;
 
+        case RT_CFG_CMD_REMOTE_SHOW:
+            if (s_remote_cb) {
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SHOW, 0U);
+            } else {
+                ESP_LOGW(RT_CFG_TAG, "Command 'remote' is not registered on this build");
+            }
+            return;
+
+        case RT_CFG_CMD_REMOTE_CHAN:
+            if (s_remote_cb) {
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_CHAN, cmd.channel);
+            } else {
+                ESP_LOGW(RT_CFG_TAG, "Command 'remote' is not registered on this build");
+            }
+            return;
+
+        case RT_CFG_CMD_REMOTE_ROLE:
+            if (s_remote_cb) {
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_ROLE, (uint8_t)cmd.role);
+            } else {
+                ESP_LOGW(RT_CFG_TAG, "Command 'remote' is not registered on this build");
+            }
+            return;
+
+        case RT_CFG_CMD_REMOTE_REBOOT:
+            if (s_remote_cb) {
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_REBOOT, 0U);
+            } else {
+                ESP_LOGW(RT_CFG_TAG, "Command 'remote' is not registered on this build");
+            }
+            return;
+
+        case RT_CFG_CMD_REMOTE_SLEEP:
+            if (s_remote_cb) {
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_SLEEP, cmd.sleep_sec);
+            } else {
+                ESP_LOGW(RT_CFG_TAG, "Command 'remote' is not registered on this build");
+            }
+            return;
+
+        case RT_CFG_CMD_SLEEP_SHOW: {
+            bool from_nvs = false;
+            bool usb_from_nvs = false;
+            uint16_t t_s = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, &from_nvs);
+            bool usb_inh = rt_cfg_load_sleep_usb_inhibit(&usb_from_nvs);
+            bool usb_conn = idle_sleep_is_usb_host_connected();
+            ESP_LOGI(RT_CFG_TAG, "Idle sleep: timeout=%us (%s, src=%s) | listen=%us(usb=%us) sleep=%us grace=%us | usb_inhibit=%s(%s) usb_host=%s",
+                     (unsigned)t_s, t_s ? "enabled" : "off", from_nvs ? "nvs" : "default",
+                     (unsigned)IDLE_SLEEP_LISTEN_WINDOW_S, (unsigned)IDLE_SLEEP_USB_LISTEN_WINDOW_S,
+                     (unsigned)IDLE_SLEEP_WAKE_PERIOD_S,
+                     (unsigned)IDLE_SLEEP_CONSOLE_GRACE_S,
+                     usb_inh ? "on" : "off", usb_from_nvs ? "nvs" : "default",
+                     usb_conn ? "connected" : "none");
+            return;
+        }
+
+        case RT_CFG_CMD_SLEEP_SET: {
+            esp_err_t err = rt_cfg_save_idle_sleep(cmd.sleep_sec);
+            if (err == ESP_OK) {
+                if (s_sleep_cb) s_sleep_cb(cmd.sleep_sec);
+                if (cmd.sleep_sec == 0U) {
+                    ESP_LOGI(RT_CFG_TAG, "Idle deep sleep DISABLED (saved to NVS, applied now)");
+                } else {
+                    ESP_LOGI(RT_CFG_TAG, "Idle deep sleep ENABLED: timeout=%us (listen=%us / sleep=%us, saved to NVS, applied now)",
+                             (unsigned)cmd.sleep_sec, (unsigned)IDLE_SLEEP_LISTEN_WINDOW_S,
+                             (unsigned)IDLE_SLEEP_WAKE_PERIOD_S);
+                    ESP_LOGW(RT_CFG_TAG, "Note: /dev/ttyACM* disconnects during deep sleep and reappears for %us every %us (console input extends awake by %us; 'sleep usb on' inhibits on USB, 'sleep off' or RST/BOOT to recover)",
+                             (unsigned)IDLE_SLEEP_USB_LISTEN_WINDOW_S, (unsigned)IDLE_SLEEP_WAKE_PERIOD_S,
+                             (unsigned)IDLE_SLEEP_CONSOLE_GRACE_S);
+                }
+            } else {
+                ESP_LOGE(RT_CFG_TAG, "Failed to save idle sleep to NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_SLEEP_USB: {
+            esp_err_t err = rt_cfg_save_sleep_usb_inhibit(cmd.sleep_usb_inhibit);
+            if (err == ESP_OK) {
+                if (s_sleep_usb_cb) s_sleep_usb_cb(cmd.sleep_usb_inhibit);
+                ESP_LOGI(RT_CFG_TAG, "Idle sleep usb_inhibit=%s (saved to NVS, applied now)",
+                         cmd.sleep_usb_inhibit ? "on" : "off");
+            } else {
+                ESP_LOGE(RT_CFG_TAG, "Failed to save sleep usb_inhibit to NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_SLEEP_CLR: {
+            esp_err_t err = rt_cfg_clear_idle_sleep();
+            if (err == ESP_OK) {
+                if (s_sleep_cb) s_sleep_cb(IDLE_SLEEP_TIMEOUT_DEFAULT_S);
+                if (s_sleep_usb_cb) s_sleep_usb_cb(IDLE_SLEEP_USB_INHIBIT_DEFAULT);
+                ESP_LOGI(RT_CFG_TAG, "Cleared NVS idle sleep override -> off, usb_inhibit=off (default, applied now)");
+            } else {
+                ESP_LOGE(RT_CFG_TAG, "Failed to clear idle sleep in NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
         case RT_CFG_CMD_HELP:
             if (s_bench_cfg_enabled) {
-                ESP_LOGI(RT_CFG_TAG, "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'");
+                ESP_LOGI(RT_CFG_TAG, "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'remote <show|chan|role|sleep|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'");
             } else {
                 ESP_LOGI(RT_CFG_TAG, "Commands: 'chan' (show) | 'chan <1..13>' (fixed JP) | 'chan auto' (scan) | 'chan reset' (kconfig default) | 'ota [status|rollback|abort]' | 'reboot'");
             }
@@ -910,6 +1267,7 @@ static void rt_cfg_run_bin_loop(bool stdin_nonblock) {
         int got = rt_cfg_read_serial_chunk(tmp, sizeof(tmp), stdin_nonblock);
         if (got > 0) {
             last_rx_us = esp_timer_get_time();
+            s_last_console_us = last_rx_us;
             empty_spins = 0U;
             for (int i = 0; i < got && s_ota_bin_mode; i++) {
                 uint8_t b = tmp[i];
@@ -1043,6 +1401,7 @@ static void rt_cfg_console_task(void *arg) {
 
         int got = rt_cfg_read_serial_chunk(tmp, sizeof(tmp), stdin_nonblock);
         if (got > 0) {
+            s_last_console_us = esp_timer_get_time();
             empty_spins = 0U;
             for (int i = 0; i < got; i++) {
                 char c = (char)tmp[i];
@@ -1050,6 +1409,7 @@ static void rt_cfg_console_task(void *arg) {
                     if (pos > 0U) {
                         line[pos] = '\0';
                         rt_cfg_handle_line(line);
+                        fflush(stdout);
                         pos = 0U;
                         if (s_ota_bin_mode) {
                             /* Discard any remaining '

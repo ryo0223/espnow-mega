@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Remote runtime configuration over ESP-NOW ("RCFG" v1).
+ *
+ * Allows a local bench board's serial console to inspect or reconfigure its
+ * peer over the existing ESP-NOW link without USB access:
+ *   - remote show
+ *   - remote chan <1..13|auto>
+ *   - remote role <tx|rx>
+ *   - remote sleep <10..3600|off>
+ *   - remote reboot
+ *
+ * SECURITY NOTE:
+ * This protocol is UNAUTHENTICATED. Access control is a source-MAC check
+ * against the receiver's configured peer MAC only (which is spoofable at L2).
+ * It assumes a trusted bench / lab RF environment and must NOT be exposed on
+ * untrusted networks without cryptographic authentication.
+ */
+
+#define REMOTE_CFG_MAGIC    0x52434647U /* "RCFG" */
+#define REMOTE_CFG_VERSION  1U
+
+typedef enum {
+    REMOTE_CFG_MSG_REQ = 1,
+    REMOTE_CFG_MSG_ACK = 2,
+} remote_cfg_msg_type_t;
+
+typedef enum {
+    REMOTE_CFG_OP_SHOW     = 1, /* Query peer chan/role/peer/uptime */
+    REMOTE_CFG_OP_SET_CHAN = 2, /* arg0: 0 = auto, 1..13 = JP fixed */
+    REMOTE_CFG_OP_SET_ROLE  = 3, /* arg0: 0 = rx, 1 = tx */
+    REMOTE_CFG_OP_REBOOT    = 4, /* Reboot peer after ACK */
+    REMOTE_CFG_OP_SET_SLEEP = 5, /* arg0: 0 = off, 10..3600 = idle sleep timeout (s) */
+} remote_cfg_op_t;
+
+typedef enum {
+    REMOTE_CFG_STATUS_OK          = 0,
+    REMOTE_CFG_STATUS_ERR_BAD_ARG = 1,
+    REMOTE_CFG_STATUS_ERR_AUTH    = 2,
+    REMOTE_CFG_STATUS_ERR_NVS     = 3,
+    REMOTE_CFG_STATUS_ERR_UNSUP   = 4,
+} remote_cfg_status_t;
+
+#define REMOTE_CFG_FLAG_CH_NVS   (1U << 0)
+#define REMOTE_CFG_FLAG_ROLE_NVS (1U << 1)
+#define REMOTE_CFG_FLAG_PEER_SET  (1U << 2)
+#define REMOTE_CFG_FLAG_SLEEP_NVS (1U << 3)
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;     /* REMOTE_CFG_MAGIC */
+    uint8_t  version;   /* REMOTE_CFG_VERSION */
+    uint8_t  msg_type;  /* REMOTE_CFG_MSG_REQ */
+    uint8_t  op;        /* remote_cfg_op_t */
+    uint8_t  reserved;  /* 0 */
+    uint16_t arg0;      /* channel (0..13), role (0..1), or sleep_s (0 / 10..3600) */
+    uint16_t reserved2; /* 0 */
+    uint32_t seq;       /* Request sequence number for ACK matching */
+    uint32_t crc32;     /* IEEE 802.3 CRC-32 over preceding 16 bytes */
+} remote_cfg_req_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;         /* REMOTE_CFG_MAGIC */
+    uint8_t  version;       /* REMOTE_CFG_VERSION */
+    uint8_t  msg_type;      /* REMOTE_CFG_MSG_ACK */
+    uint8_t  op;            /* Echoed remote_cfg_op_t */
+    uint8_t  status;        /* remote_cfg_status_t */
+    uint32_t seq;           /* Echoed request seq */
+    uint8_t  active_ch;     /* Current Wi-Fi primary channel (1..13) or 0 */
+    uint8_t  next_fixed_ch; /* Next-boot fixed channel (0=auto, 1..13=JP) */
+    uint8_t  active_role;   /* Current role (0=rx, 1=tx) */
+    uint8_t  next_role;     /* Next-boot role (0=rx, 1=tx) */
+    uint8_t  peer_mac[6];   /* Configured peer MAC on responder */
+    uint8_t  will_reboot;   /* 1 if responder will reboot after sending ACK */
+    uint8_t  flags;         /* REMOTE_CFG_FLAG_* bitmask */
+    uint32_t uptime_ms;       /* Responder uptime in milliseconds */
+    uint16_t sleep_timeout_s; /* Peer idle deep-sleep timeout (0=off, 10..3600=sec) */
+    uint16_t reserved;        /* 0 */
+    uint32_t crc32;           /* IEEE 802.3 CRC-32 over preceding 32 bytes */
+} remote_cfg_ack_t;
+
+/* Pure-C IEEE 802.3 CRC-32 helper. */
+uint32_t remote_cfg_crc32(const uint8_t *data, size_t len);
+
+/* Validate op and arg0 ranges (SET_CHAN: 0..13; SET_ROLE: 0..1; SET_SLEEP: 0 or 10..3600; SHOW/REBOOT: 0). */
+bool remote_cfg_op_valid(uint8_t op, uint16_t arg0);
+
+/* Encode request packet into `buf`. Returns sizeof(remote_cfg_req_t) or 0 on error. */
+size_t remote_cfg_encode_req(uint8_t *buf, size_t buf_len,
+                             remote_cfg_op_t op, uint16_t arg0, uint32_t seq);
+
+/* Decode & validate request packet (magic, version, type, CRC-32, op/arg0). */
+bool remote_cfg_decode_req(const uint8_t *buf, size_t len, remote_cfg_req_t *out);
+
+/* Encode ACK packet into `buf` (populates magic/version/msg_type/crc32). Returns sizeof(remote_cfg_ack_t) or 0. */
+size_t remote_cfg_encode_ack(uint8_t *buf, size_t buf_len, const remote_cfg_ack_t *ack);
+
+/* Decode & validate ACK packet (magic, version, type, CRC-32). */
+bool remote_cfg_decode_ack(const uint8_t *buf, size_t len, remote_cfg_ack_t *out);
+
+/*
+ * Check whether `src_mac` matches the configured peer MAC.
+ * Rejects unset, all-zero, or broadcast (FF:FF:FF:FF:FF:FF) peer MACs.
+ */
+bool remote_cfg_peer_mac_allowed(const uint8_t src_mac[6],
+                                 const uint8_t configured_peer_mac[6],
+                                 bool has_configured_peer);
+
+const char *remote_cfg_op_name(remote_cfg_op_t op);
+const char *remote_cfg_status_name(remote_cfg_status_t st);
+
+#ifdef __cplusplus
+}
+#endif

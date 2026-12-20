@@ -9,8 +9,10 @@ idf_component_register(
         "tx_tpc.c"
         "link_obs.c"
         "rt_cfg.c"
+        "remote_cfg.c"
+        "idle_sleep.c"
         "ota_proto.c"
         "ota_mgr.c"
     INCLUDE_DIRS "."
-    REQUIRES esp_wifi log nvs_flash hal app_update esp_partition mbedtls esp_timer
+    REQUIRES esp_wifi log nvs_flash hal app_update esp_partition mbedtls esp_timer esp_driver_gpio esp_driver_usb_serial_jtag
 )

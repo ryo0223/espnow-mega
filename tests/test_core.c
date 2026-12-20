@@ -15,6 +15,8 @@
 #include "tx_tpc.h"
 #include "link_obs.h"
 #include "rt_cfg.h"
+#include "remote_cfg.h"
+#include "idle_sleep.h"
 #include "ota_proto.h"
 #include "tx_probe_acct.h"
 #include "vid_adapt.h"
@@ -1734,6 +1736,41 @@ static void test_fec_adapt(void) {
     assert(fec_adapt_update(&st, 0.5f, 0, 5, true));
     assert(!st.bypass && st.level == 0 && st.fec_k == 12 && st.fec_m == 1 && st.interleave == 1);
 
+    /* Ratio-based Level 0 -> M=0 bypass (allow_zero_m=true):
+     * High-rate stream (ok=1200) with rec=6 (0.5% < 1.0%) and rx_drops=0 steps down to M=0 bypass */
+    for (int i = 0; i < 2; i++) {
+        assert(!fec_adapt_update_ex(&st, 0.5f, 0, 6, 1200, true));
+    }
+    assert(fec_adapt_update_ex(&st, 0.5f, 0, 6, 1200, true));
+    assert(st.bypass && st.fec_m == 0 && st.interleave == 1);
+
+    /* Re-engage Level 0; verify >= 1.0% recovery (rec=12 / ok=1200) holds RS(12,1) */
+    assert(fec_adapt_update_ex(&st, 1.0f, 8, 0, 1200, true));
+    assert(!st.bypass && st.level == 0 && st.fec_m == 1);
+    for (int i = 0; i < 6; i++) {
+        assert(!fec_adapt_update_ex(&st, 1.0f, 0, 12, 1200, true));
+    }
+    assert(!st.bypass && st.level == 0 && st.fec_m == 1);
+
+    /* Low-rate stream (ok=200) with rec=3 (1.5% >= 1.0%) also stays protected in RS(12,1) */
+    for (int i = 0; i < 6; i++) {
+        assert(!fec_adapt_update_ex(&st, 1.0f, 0, 3, 200, true));
+    }
+    assert(!st.bypass && st.level == 0 && st.fec_m == 1);
+
+    /* Any rx_drops > 0 blocks Level 0 -> M=0 bypass even when rec < 1% */
+    for (int i = 0; i < 6; i++) {
+        assert(!fec_adapt_update_ex(&st, 0.5f, 1, 5, 1200, true));
+    }
+    assert(!st.bypass && st.level == 0 && st.fec_m == 1);
+
+    /* allow_zero_m=false (video/still/broadcast) stays at min_m=1 even with fec_adapt_update_ex */
+    fec_adapt_init(&st, 8, 2, 2, true);
+    for (int i = 0; i < 6; i++) {
+        assert(!fec_adapt_update_ex(&st, 0.0f, 0, 0, 1500, true));
+    }
+    assert(!st.bypass && st.level == 0 && st.fec_m == 1);
+
     /* Fixed (non-adaptive) mode never changes */
     fec_adapt_init(&st, 8, 4, 2, false);
     assert(st.fec_k == 8 && st.fec_m == 4 && st.interleave == 2);
@@ -2196,22 +2233,54 @@ static void test_tx_tpc(void) {
     assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 46, 1.0f, &changed) == 78 && changed);
     assert(tx_tpc.qam64_state == TX_TPC_64QAM_IDLE && tx_tpc.qam64_cooldown == 30 && tx_tpc.qam64_stage == 1);
 
-    /* (D) Cold-start MCS6L (10) -> MCS5L (9) at high SNR probes MCS5L immediately at 62;
-     *     then if MCS6L still fails at 62 with >= +12 dB margin (SNR=54 >= 38+12=50, 1m cold log),
-     *     escalates reversibly to stage 2 (78-26=52 = 13.0 dBm); at 5 m (SNR=45 < 50), stays at 62. */
+    /* (D) Rung-scoped Stage 1 (-4.0 dB) & Stage 2 (-6.5 dB):
+     *     - cap-ch12.out replay: MCS5L (9) healthy at 19.5 dBm (78), MCS7L (11) fails -> ARMS Stage 1
+     *       for rung >= 11 while keeping healthy MCS5L at 19.5 dBm (78)!
+     *     - Re-attempting MCS7L (9 -> 11) probes 62 (15.5 dBm); holding locks Stage 1 for rung >= 11;
+     *       dropping back to MCS5L (11 -> 9) or MCS6L (10) stays at 19.5 dBm (78).
+     *     - If a lower unreduced rung (MCS5L=9) later fails at 19.5 dBm with high SNR, Stage 1 widens
+     *       scope downward to rung >= 9; if that probe fails, reverts scope cleanly back to rung >= 11.
+     *     - Stage 2 escalation: when MCS6L (10) already at Stage 1 (62) fails with >= +12 dB margin
+     *       (SNR=54 >= 38+12=50), ARMS Stage 2 for rung >= 10 while keeping MCS5L at Stage 1 (62)
+     *       (or 78 if Stage 1 scope was >= 10). */
     tx_tpc_init(&tx_tpc, 78, true);
-    assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 48, 2.0f, &changed) == 62 && changed);
+    /* cap-ch12.out: MCS5L healthy at 78, steps up to MCS7L (11) which fails (11 -> 9) */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 11, 60, 0.0f, &changed) == 78 && !changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 11, 9, 59, 5.0f, &changed) == 78 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_ARMED && tx_tpc.qam64_level == 1 && tx_tpc.qam64_stage1_rung == 11);
+    /* Staying on healthy MCS5L (9) or stepping to MCS6L (10) keeps full 19.5 dBm (78) */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 58, 0.0f, &changed) == 78 && !changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 10, 58, 0.0f, &changed) == 78 && !changed);
+    /* Re-attempting MCS7L (10 -> 11) triggers Stage 1 probe at 62 (15.5 dBm); holding locks for >= 11 */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 10, 11, 58, 0.0f, &changed) == 62 && changed);
     assert(tx_tpc.qam64_state == TX_TPC_64QAM_PROBING && tx_tpc.qam64_level == 1);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 11, 11, 54, 0.1f, &changed) == 62 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_level == 1 && tx_tpc.qam64_stage1_rung == 11);
+    /* Dropping back to MCS5L (9) at SNR=48 (< 40+12=52) restores 78 (19.5 dBm), keeping Stage 1 locked for >= 11 */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 11, 9, 48, 0.1f, &changed) == 78 && changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_stage1_rung == 11);
+    /* Widening Stage 1 downward: if MCS5L (9) at 78 fails EVM-limited (9 -> 8), arms scope >= 9 */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 54, 0.2f, &changed) == 78 && !changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_ARMED && tx_tpc.qam64_stage1_rung == 9 && tx_tpc.qam64_prev_stage1_rung == 11);
+    /* Probing MCS5L (8 -> 9) at 62: if it fails (9 -> 8), reverts scope back to >= 11 + cooldown */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 8, 9, 54, 0.2f, &changed) == 62 && changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 50, 1.0f, &changed) == 78 && changed);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_level == 1 &&
+           tx_tpc.qam64_stage1_rung == 11 && tx_tpc.qam64_cooldown == 30);
+
+    /* Stage 2 escalation on rung-scoped Stage 1 (MCS5L locked at Stage 1, MCS6L escalates to Stage 2) */
+    tx_tpc_init(&tx_tpc, 78, true);
+    /* Lock Stage 1 for rung >= 9 (MCS5L failed 9 -> 8, then probed & held 8 -> 9 -> 9 at 62) */
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 48, 2.0f, &changed) == 78 && !changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 8, 9, 48, 0.1f, &changed) == 62 && changed);
     assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 44, 0.1f, &changed) == 62 && !changed);
-    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_level == 1);
+    assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_level == 1 && tx_tpc.qam64_stage1_rung == 9);
     /* 5 m MCS6L failure at SNR=45 (< 38+12=50) must NOT escalate to 13.0 dBm */
     assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 45, 1.5f, &changed) == 62 && !changed);
     assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_level == 1);
-    /* 1 m MCS6L failure at SNR=54 (>= 38+12=50) ARMS stage 2 for rung >= 10 while keeping
-     * healthy MCS5L at Stage 1 (62 = 15.5 dBm, fixing cap-b6-1m L26 false 13 dBm lock on MCS5L) */
+    /* 1 m MCS6L failure at SNR=54 (>= 38+12=50) ARMS stage 2 for rung >= 10 while keeping MCS5L at 62 */
     assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 54, 1.0f, &changed) == 62 && !changed);
     assert(tx_tpc.qam64_state == TX_TPC_64QAM_ARMED && tx_tpc.qam64_level == 2 && tx_tpc.qam64_stage2_rung == 10);
-    /* Staying on MCS5L keeps 15.5 dBm (62) */
     assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 52, 0.2f, &changed) == 62 && !changed);
     /* Re-probing MCS6L (9 -> 10) launches Stage 2 at 52 (13.0 dBm); holding MCS6L locks Stage 2 */
     assert(tx_tpc_on_rate_step(&tx_tpc, 9, 10, 52, 0.2f, &changed) == 52 && changed);
@@ -2220,7 +2289,8 @@ static void test_tx_tpc(void) {
     assert(tx_tpc.qam64_state == TX_TPC_64QAM_LOCKED && tx_tpc.qam64_level == 2);
     /* Failed stage 2 probe on MCS6L (10 -> 9) reverts cleanly to Stage 1 (62 = 15.5 dBm) + 30-ep cooldown */
     tx_tpc_init(&tx_tpc, 78, true);
-    assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 48, 2.0f, &changed) == 62 && changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 9, 8, 48, 2.0f, &changed) == 78 && !changed);
+    assert(tx_tpc_on_rate_step(&tx_tpc, 8, 9, 48, 0.1f, &changed) == 62 && changed);
     assert(tx_tpc_on_rate_step(&tx_tpc, 9, 9, 48, 0.1f, &changed) == 62 && !changed);
     assert(tx_tpc_on_rate_step(&tx_tpc, 10, 9, 54, 1.0f, &changed) == 62 && !changed);
     assert(tx_tpc_on_rate_step(&tx_tpc, 9, 10, 52, 0.2f, &changed) == 52 && changed);
@@ -2637,6 +2707,285 @@ static void test_ota_proto(void) {
     assert(aw.cwnd == 3U);
 }
 
+static void test_remote_cfg(void) {
+    /* 1. CRC-32 IEEE 802.3 known vector */
+    const uint8_t vec[] = "123456789";
+    assert(remote_cfg_crc32(vec, 9) == 0xCBF43926U);
+
+    /* 2. Request encode/decode round-trip for all valid ops */
+    uint8_t buf[64];
+    remote_cfg_req_t req;
+    size_t n = remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_CHAN, 6, 42);
+    assert(n == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, n, &req));
+    assert(req.magic == REMOTE_CFG_MAGIC && req.version == REMOTE_CFG_VERSION &&
+           req.msg_type == REMOTE_CFG_MSG_REQ && req.op == REMOTE_CFG_OP_SET_CHAN &&
+           req.arg0 == 6 && req.seq == 42);
+
+    /* Auto channel (0), role tx/rx, show, reboot */
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_CHAN, 0, 1) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) && req.arg0 == 0);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_ROLE, 1, 2) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) && req.op == REMOTE_CFG_OP_SET_ROLE && req.arg0 == 1);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SHOW, 0, 3) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) && req.op == REMOTE_CFG_OP_SHOW);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_REBOOT, 0, 4) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) && req.op == REMOTE_CFG_OP_REBOOT);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_SLEEP, 60, 5) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) &&
+           req.op == REMOTE_CFG_OP_SET_SLEEP && req.arg0 == 60 && req.seq == 5);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_SLEEP, 3600, 6) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) &&
+           req.op == REMOTE_CFG_OP_SET_SLEEP && req.arg0 == 3600);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_SLEEP, 0, 7) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) &&
+           req.op == REMOTE_CFG_OP_SET_SLEEP && req.arg0 == 0);
+
+    /* 3. Request validation rejects invalid ops/args, bad CRC, bad magic, bad version, short buf */
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_CHAN, 14, 5) == 0U);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_ROLE, 2, 5) == 0U);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_SLEEP, 9, 5) == 0U);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_SLEEP, 3601, 5) == 0U);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SHOW, 1, 5) == 0U);
+    assert(remote_cfg_encode_req(buf, 4, REMOTE_CFG_OP_SHOW, 0, 5) == 0U);
+
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_CHAN, 13, 99) == sizeof(remote_cfg_req_t));
+    assert(!remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t) - 1U, &req));
+    buf[7] ^= 0x01U; /* corrupt arg0 -> CRC mismatch */
+    assert(!remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req));
+    buf[7] ^= 0x01U;
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req));
+    buf[0] ^= 0xFFU; /* bad magic */
+    assert(!remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req));
+
+    /* 4. ACK encode/decode round-trip + CRC check */
+    remote_cfg_ack_t ack_in, ack_out;
+    memset(&ack_in, 0, sizeof(ack_in));
+    ack_in.op = REMOTE_CFG_OP_SHOW;
+    ack_in.status = REMOTE_CFG_STATUS_OK;
+    ack_in.seq = 42;
+    ack_in.active_ch = 13;
+    ack_in.next_fixed_ch = 6;
+    ack_in.active_role = 0;
+    ack_in.next_role = 1;
+    uint8_t pmac[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60 };
+    memcpy(ack_in.peer_mac, pmac, 6);
+    ack_in.will_reboot = 1;
+    ack_in.flags = REMOTE_CFG_FLAG_CH_NVS | REMOTE_CFG_FLAG_PEER_SET | REMOTE_CFG_FLAG_SLEEP_NVS;
+    ack_in.uptime_ms = 123456U;
+    ack_in.sleep_timeout_s = 600U;
+    n = remote_cfg_encode_ack(buf, sizeof(buf), &ack_in);
+    assert(n == sizeof(remote_cfg_ack_t));
+    assert(remote_cfg_decode_ack(buf, n, &ack_out));
+    assert(ack_out.op == REMOTE_CFG_OP_SHOW && ack_out.status == REMOTE_CFG_STATUS_OK &&
+           ack_out.seq == 42 && ack_out.active_ch == 13 && ack_out.next_fixed_ch == 6 &&
+           ack_out.active_role == 0 && ack_out.next_role == 1 && ack_out.will_reboot == 1 &&
+           ack_out.uptime_ms == 123456U && ack_out.sleep_timeout_s == 600U &&
+           (ack_out.flags & REMOTE_CFG_FLAG_SLEEP_NVS) != 0 &&
+           memcmp(ack_out.peer_mac, pmac, 6) == 0);
+    buf[20] ^= 0x80U; /* corrupt payload -> CRC fail */
+    assert(!remote_cfg_decode_ack(buf, n, &ack_out));
+
+    /* 5. Peer-MAC access control check */
+    uint8_t other[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x61 };
+    uint8_t zero[6]  = { 0, 0, 0, 0, 0, 0 };
+    uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    assert(remote_cfg_peer_mac_allowed(pmac, pmac, true));
+    assert(!remote_cfg_peer_mac_allowed(other, pmac, true));
+    assert(!remote_cfg_peer_mac_allowed(pmac, pmac, false));
+    assert(!remote_cfg_peer_mac_allowed(zero, zero, true));
+    assert(!remote_cfg_peer_mac_allowed(bcast, bcast, true));
+
+    /* 6. Console parser: remote show / chan / role / reboot */
+    rt_cfg_cmd_t rc = rt_cfg_parse_line("remote show");
+    assert(rc.type == RT_CFG_CMD_REMOTE_SHOW);
+    rc = rt_cfg_parse_line("remote");
+    assert(rc.type == RT_CFG_CMD_REMOTE_SHOW);
+    rc = rt_cfg_parse_line("REMOTE CHAN 6");
+    assert(rc.type == RT_CFG_CMD_REMOTE_CHAN && rc.channel == 6);
+    rc = rt_cfg_parse_line("remote chan auto");
+    assert(rc.type == RT_CFG_CMD_REMOTE_CHAN && rc.channel == 0);
+    rc = rt_cfg_parse_line("remote chan 0");
+    assert(rc.type == RT_CFG_CMD_REMOTE_CHAN && rc.channel == 0);
+    rc = rt_cfg_parse_line("remote role tx");
+    assert(rc.type == RT_CFG_CMD_REMOTE_ROLE && rc.role == RT_CFG_ROLE_TX);
+    rc = rt_cfg_parse_line("remote role rx");
+    assert(rc.type == RT_CFG_CMD_REMOTE_ROLE && rc.role == RT_CFG_ROLE_RX);
+    rc = rt_cfg_parse_line("remote reboot");
+    assert(rc.type == RT_CFG_CMD_REMOTE_REBOOT);
+    rc = rt_cfg_parse_line("remote sleep 60");
+    assert(rc.type == RT_CFG_CMD_REMOTE_SLEEP && rc.sleep_sec == 60U);
+    rc = rt_cfg_parse_line("REMOTE SLEEP OFF");
+    assert(rc.type == RT_CFG_CMD_REMOTE_SLEEP && rc.sleep_sec == 0U);
+    rc = rt_cfg_parse_line("remote sleep 0");
+    assert(rc.type == RT_CFG_CMD_REMOTE_SLEEP && rc.sleep_sec == 0U);
+    rc = rt_cfg_parse_line("remote sleep 3600");
+    assert(rc.type == RT_CFG_CMD_REMOTE_SLEEP && rc.sleep_sec == 3600U);
+    assert(rt_cfg_parse_line("remote sleep 5").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("remote sleep 3601").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("remote sleep").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("remote chan 14").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("remote chan").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("remote role ap").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("remote foo").type == RT_CFG_CMD_INVALID);
+}
+
+static void test_idle_sleep(void) {
+    /* 1. Timeout validation & NVS/Kconfig resolution */
+    assert(idle_sleep_timeout_valid(0U));
+    assert(!idle_sleep_timeout_valid(1U));
+    assert(!idle_sleep_timeout_valid(9U));
+    assert(idle_sleep_timeout_valid(10U));
+    assert(idle_sleep_timeout_valid(60U));
+    assert(idle_sleep_timeout_valid(3600U));
+    assert(!idle_sleep_timeout_valid(3601U));
+
+    assert(idle_sleep_resolve_timeout(0, false, 0) == 0U);
+    assert(idle_sleep_resolve_timeout(0, true, 120) == 120U);
+    assert(idle_sleep_resolve_timeout(60, true, 0) == 0U);      /* explicit NVS off overrides default */
+    assert(idle_sleep_resolve_timeout(60, true, 5) == 60U);     /* invalid NVS falls back to default */
+
+    /* 2. Console parser: sleep show / off / <sec> / reset / invalid */
+    rt_cfg_cmd_t sc = rt_cfg_parse_line("sleep");
+    assert(sc.type == RT_CFG_CMD_SLEEP_SHOW);
+    sc = rt_cfg_parse_line("sleep show");
+    assert(sc.type == RT_CFG_CMD_SLEEP_SHOW);
+    sc = rt_cfg_parse_line("SLEEP OFF");
+    assert(sc.type == RT_CFG_CMD_SLEEP_SET && sc.sleep_sec == 0U);
+    sc = rt_cfg_parse_line("sleep 0");
+    assert(sc.type == RT_CFG_CMD_SLEEP_SET && sc.sleep_sec == 0U);
+    sc = rt_cfg_parse_line("sleep 60");
+    assert(sc.type == RT_CFG_CMD_SLEEP_SET && sc.sleep_sec == 60U);
+    sc = rt_cfg_parse_line("sleep reset");
+    assert(sc.type == RT_CFG_CMD_SLEEP_CLR);
+    sc = rt_cfg_parse_line("sleep usb on");
+    assert(sc.type == RT_CFG_CMD_SLEEP_USB && sc.sleep_usb_inhibit == true);
+    sc = rt_cfg_parse_line("SLEEP USB OFF");
+    assert(sc.type == RT_CFG_CMD_SLEEP_USB && sc.sleep_usb_inhibit == false);
+    assert(rt_cfg_parse_line("sleep usb maybe").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("sleep usb").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("sleep 5").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("sleep 9999").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("sleep abc").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("sleep 60 extra").type == RT_CFG_CMD_INVALID);
+
+    /* 3. Disabled state never sleeps (default usb_inhibit = false) */
+    assert(IDLE_SLEEP_USB_INHIBIT_DEFAULT == false);
+    idle_sleep_cfg_t cfg = {
+        .timeout_s = 0, .listen_s = IDLE_SLEEP_LISTEN_WINDOW_S,
+        .usb_listen_s = IDLE_SLEEP_USB_LISTEN_WINDOW_S,
+        .sleep_s = 15, .console_grace_s = 60,
+        .inhibit_on_usb = IDLE_SLEEP_USB_INHIBIT_DEFAULT
+    };
+    idle_sleep_state_t st;
+    idle_sleep_eval_t ev;
+    idle_sleep_init(&st, &cfg, false, 0);
+    idle_sleep_inputs_t in = {
+        .now_us = 100000000LL, .link_active = false, .ota_active = false,
+        .remote_active = false, .usb_connected = false, .last_console_us = -1
+    };
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_DISABLED);
+
+    /* 4. Normal boot with timeout=30s: waits 30s, then enters deep sleep for 15s */
+    cfg.timeout_s = 30;
+    idle_sleep_init(&st, &cfg, false, 1000000LL);
+    in.now_us = 20000000LL; /* 19s elapsed */
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_WAITING_TIMEOUT && ev.remaining_s == 11U);
+    in.now_us = 31000000LL; /* 30s elapsed */
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP && ev.reason == IDLE_SLEEP_REASON_IDLE_EXPIRED && ev.sleep_s == 15U);
+
+    /* 5. Timer wake: RF-only uses listen_s (6s); USB-connected uses extended usb_listen_s (10s) */
+    idle_sleep_init(&st, &cfg, true, 0LL);
+    in.usb_connected = false;
+    in.now_us = 2000000LL; /* 2s elapsed */
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_WAITING_LISTEN_WINDOW && ev.remaining_s == 4U);
+    in.now_us = 6000000LL; /* 6s elapsed -> RF-only sleeps */
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP && ev.sleep_s == 15U);
+
+    /* 5b. Timer wake with USB host enumerated (inhibit_on_usb=false): stays awake at 6s, sleeps at 10s */
+    idle_sleep_init(&st, &cfg, true, 0LL);
+    in.usb_connected = true;
+    in.now_us = 6000000LL;
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_WAITING_LISTEN_WINDOW && ev.remaining_s == 4U);
+    in.now_us = 10000000LL; /* 10s elapsed -> USB-connected still sleeps to cool down */
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP && ev.sleep_s == 15U);
+    /* Console input during USB listen window promotes to 60s grace */
+    in.now_us = 7000000LL;
+    in.last_console_us = 7000000LL;
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_CONSOLE_RECENT && !st.in_listen_window);
+    in.last_console_us = -1;
+    in.usb_connected = false;
+
+    /* 6. Inhibitors & promotion out of listen window: link, OTA, remote, USB, console grace */
+    idle_sleep_init(&st, &cfg, true, 0LL);
+    in.now_us = 1000000LL;
+    in.link_active = true;
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_LINK_ACTIVE);
+    assert(!st.in_listen_window); /* Promoted out of short listen window */
+    in.link_active = false;
+    in.now_us = 6000000LL; /* 5s after link ended: must wait full 30s, not 4s */
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_WAITING_TIMEOUT && ev.remaining_s == 25U);
+
+    in.ota_active = true;
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_OTA_ACTIVE);
+    in.ota_active = false;
+
+    in.remote_active = true;
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_REMOTE_ACTIVE);
+    in.remote_active = false;
+
+    /* Default (inhibit_on_usb=false): USB enumeration alone does NOT inhibit sleep */
+    in.usb_connected = true;
+    in.now_us = 40000000LL; /* >30s idle since link ended at 1s */
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP && ev.reason == IDLE_SLEEP_REASON_IDLE_EXPIRED);
+    /* Optional opt-in (sleep usb on): USB host DOES inhibit sleep */
+    idle_sleep_set_usb_inhibit(&st, true);
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_USB_CONNECTED);
+    /* Turning usb_inhibit back off restores sleeping on USB */
+    idle_sleep_set_usb_inhibit(&st, false);
+    in.now_us = 70000000LL; /* 30s after last inhibited tick at 40s */
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP && ev.reason == IDLE_SLEEP_REASON_IDLE_EXPIRED);
+    in.usb_connected = false;
+    in.now_us = 6000000LL;
+
+    /* Console grace (60s): still inhibits even when usb_connected=true & inhibit_on_usb=false */
+    in.usb_connected = true;
+    in.now_us = 10000000LL;
+    in.last_console_us = 10000000LL;
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_CONSOLE_RECENT);
+    in.now_us = 69000000LL; /* 59s since console */
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_CONSOLE_RECENT && ev.remaining_s == 1U);
+    in.now_us = 70000000LL; /* 60s since console: grace expired, now waiting timeout_s (30s) from 69s */
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_WAITING_TIMEOUT);
+    in.now_us = 99000000LL; /* 30s after last inhibited tick (69s) -> sleep */
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP);
+
+    /* 7. Live set_timeout(0) disables immediately */
+    idle_sleep_set_timeout(&st, 0U, 100000000LL);
+    in.now_us = 200000000LL;
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_DISABLED);
+}
+
 int main(void) {
     test_fec_rs2_block(8, 256);
     test_fec_rs2_block(10, 197);
@@ -2648,6 +2997,8 @@ int main(void) {
     test_link_obs();
     test_rt_cfg();
     test_ota_proto();
+    test_remote_cfg();
+    test_idle_sleep();
     test_tx_probe_acct();
     test_vid_adapt();
     test_latency_stats();

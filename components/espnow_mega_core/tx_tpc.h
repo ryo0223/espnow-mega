@@ -63,9 +63,9 @@ extern "C" {
  * - Clean-PA boards run 64-QAM at full max_pwr with zero backoff.
  * - Only when a 64-QAM rung regresses at low PER (< 10%) despite >= 8 dB thermal
  *   SNR margin above its min_snr_db does TX arm a relative -4.0 dB (16 qdBm) backoff
- *   probe for the next 64-QAM attempt.
- * - If 64-QAM holds at backed-off power, lock backoff for 64-QAM rungs (releasing
- *   immediately on MCS0..4 or if thermal margin falls < +4 dB).
+ *   probe scoped to `rung >= prev_rung` (healthy lower 64-QAM rungs keep max_pwr).
+ * - If the target 64-QAM rung holds at backed-off power, lock Stage 1 for
+ *   `rung >= qam64_stage1_rung` (releasing on lower rungs, MCS0..4, or thermal dip).
  * - If 64-QAM still fails at backed-off power, abort and back off 30 -> 60 -> 120 ep.
  */
 #define TX_TPC_64QAM_BACKOFF_QDBM        16    /* Stage 1: relative -4.0 dB PA backoff from max_pwr */
@@ -113,9 +113,11 @@ typedef struct {
     uint16_t             qam64_cooldown; /* Backoff epochs after failed 64-QAM power probe */
     uint8_t              qam64_stage;    /* Exponential backoff stage (0..2) */
     uint8_t              qam64_low_snr_cnt; /* Consecutive thermal-limited epochs in LOCKED */
-    uint8_t              qam64_level;       /* 0=none, 1=-4.0 dB, 2=-6.5 dB */
-    uint8_t              qam64_prev_level;  /* Previous confirmed level to restore on failed probe */
-    int8_t               qam64_stage2_rung; /* Min rung where Stage 2 (-6.5 dB) applies (e.g. MCS6L=10) */
+    uint8_t              qam64_level;            /* 0=none, 1=-4.0 dB, 2=-6.5 dB */
+    uint8_t              qam64_prev_level;       /* Previous confirmed level to restore on failed probe */
+    int8_t               qam64_stage1_rung;      /* Min rung where Stage 1 (-4.0 dB) applies */
+    int8_t               qam64_prev_stage1_rung; /* Previous confirmed Stage 1 min rung */
+    int8_t               qam64_stage2_rung;      /* Min rung where Stage 2 (-6.5 dB) applies */
     int8_t               cur_rung;          /* Latest active TX rate rung */
     bool                 is_64qam;       /* Active TX modulation is 64-QAM (MCS5..7) */
     bool                 reduced;        /* True when cur_pwr_qdbm < max_pwr_qdbm */

@@ -86,6 +86,9 @@ typedef struct __attribute__((packed)) {
     uint32_t tx_ts_us;                   /* Low 32 bits of TX timestamp in us */
 } fast_data_hdr_t;
 
+/* Set configured peer MAC for remote config validation/commands (used on RX before start_rx). */
+void fast_espnow_set_configured_peer(const uint8_t peer_mac[6]);
+
 /* Start the self-negotiating RX node (listens on rendezvous ch, negotiates, receives & sends feedback) */
 void fast_espnow_start_rx(void);
 
