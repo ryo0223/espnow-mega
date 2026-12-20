@@ -572,6 +572,7 @@ static rt_cfg_ota_bpush_commit_cb_t s_ota_bpush_commit_cb = NULL;
 static rt_cfg_remote_cb_t           s_remote_cb = NULL;
 static rt_cfg_sleep_cb_t            s_sleep_cb = NULL;
 static rt_cfg_sleep_usb_cb_t        s_sleep_usb_cb = NULL;
+static rt_cfg_custom_cmd_cb_t       s_custom_cmd_cb = NULL;
 static volatile int64_t             s_last_console_us = -1;
 static bool                         s_ota_push_active = false;
 static bool                         s_ota_bin_mode = false;
@@ -889,6 +890,10 @@ void rt_cfg_console_set_sleep_hook(rt_cfg_sleep_cb_t cb) {
 
 void rt_cfg_console_set_sleep_usb_hook(rt_cfg_sleep_usb_cb_t cb) {
     s_sleep_usb_cb = cb;
+}
+
+void rt_cfg_console_set_custom_cmd_hook(rt_cfg_custom_cmd_cb_t cb) {
+    s_custom_cmd_cb = cb;
 }
 
 void rt_cfg_console_configure_bench(bool is_tx, bool kconfig_is_tx,
@@ -1252,24 +1257,27 @@ static void rt_cfg_handle_line(const char *line) {
             if (err == ESP_OK) {
                 if (s_sleep_cb) s_sleep_cb(IDLE_SLEEP_TIMEOUT_DEFAULT_S);
                 if (s_sleep_usb_cb) s_sleep_usb_cb(IDLE_SLEEP_USB_INHIBIT_DEFAULT);
-                ESP_LOGI(RT_CFG_TAG, "Cleared NVS idle sleep override -> off, usb_inhibit=off (default, applied now)");
+                rt_cfg_console_reply('I', "Cleared NVS idle sleep override -> off, usb_inhibit=off (default, applied now)");
             } else {
-                ESP_LOGE(RT_CFG_TAG, "Failed to clear idle sleep in NVS: 0x%x", (unsigned)err);
+                rt_cfg_console_reply('E', "Failed to clear idle sleep in NVS: 0x%x", (unsigned)err);
             }
             return;
         }
 
         case RT_CFG_CMD_HELP:
             if (s_bench_cfg_enabled) {
-                ESP_LOGI(RT_CFG_TAG, "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'remote <show|chan|role|sleep|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'");
+                rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'remote <show|chan|role|sleep|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'");
             } else {
-                ESP_LOGI(RT_CFG_TAG, "Commands: 'chan' (show) | 'chan <1..13>' (fixed JP) | 'chan auto' (scan) | 'chan reset' (kconfig default) | 'ota [status|rollback|abort]' | 'reboot'");
+                rt_cfg_console_reply('I', "Commands: 'chan' (show) | 'chan <1..13>' (fixed JP) | 'chan auto' (scan) | 'chan reset' (kconfig default) | 'ota [status|send|rollback|abort]' | 'reboot'");
             }
             return;
 
         case RT_CFG_CMD_INVALID:
         default:
-            ESP_LOGW(RT_CFG_TAG, "Invalid command '%s' (type 'help' for usage; JP channels 1..13 or 'auto')", line);
+            if (s_custom_cmd_cb && s_custom_cmd_cb(line)) {
+                return;
+            }
+            rt_cfg_console_reply('W', "Invalid command '%s' (type 'help' for usage; JP channels 1..13 or 'auto')", line);
             return;
     }
 }

@@ -28,6 +28,10 @@
 #include "tx_tpc.h"
 #include "rt_cfg.h"
 #include "async_log.h"
+#include "ota_mgr.h"
+#include "ota_service.h"
+#include "rx_fb_trig.h"
+#include "vid_flash_rec.h" /* Optional (CONFIG_VIDEO_FLASH_REC=n by default); removal guide in vid_flash_rec.h */
 
 #if CONFIG_VIDEO_ROLE_TX
 #include "esp_camera.h"
@@ -922,8 +926,13 @@ static void camera_tx_task(void *arg) {
                              (unsigned)cur_sec, per_pct, mbps);
                 }
 
+                uint32_t avg_frame_bytes = (frames_sent > 0U)
+                    ? (uint32_t)(bytes_sent / (uint64_t)frames_sent) : 0U;
 #if CONFIG_VIDEO_DYNAMIC_QUALITY
-                vid_adapt_action_t vact = vid_adapt_update(&vid_st, per_pct, s_tx_fb.rx_fps_x10, stale_drops, rc.rung);
+                bool rx_recording = (s_tx_fb.fb_flags & VID_FB_FLAG_RECORDING) != 0U;
+                vid_adapt_action_t vact = vid_adapt_update_mode(
+                    &vid_st, per_pct, s_tx_fb.rx_fps_x10, stale_drops, rc.rung,
+                    avg_frame_bytes, max_frame_bytes, rx_recording);
                 if (vact.changed_tier || vact.changed_quality) {
                     sensor_t *s = esp_camera_sensor_get();
                     if (s) {
@@ -1381,13 +1390,31 @@ static void usb_video_tx_task(void *arg) {
     esp_log_level_set("*", ESP_LOG_NONE);
 
     usb_serial_jtag_driver_config_t ucfg = {
-        .rx_buffer_size = 256,
+        .rx_buffer_size = 4096,
         .tx_buffer_size = 8192,
     };
     usb_serial_jtag_driver_install(&ucfg);
+    /* Start CLI/OTA console after USB-Serial-JTAG driver install (driver-mode RX, silent until host sends) */
+    rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, s_rx_fixed_ch);
+    ota_service_cfg_t ota_cfg = {
+        .get_peer_mac = vid_rx_ota_get_peer,
+        .get_channel  = vid_rx_ota_get_channel,
+        .on_activity  = vid_rx_ota_on_activity,
+        .enable_rx    = true,
+        .enable_tx    = true,
+    };
+    ota_service_start(&ota_cfg);
+    vid_flash_rec_init(s_usb_task, s_rx_ctrl_task);
 
+    int64_t last_wait_hb_us = 0;
     while (1) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(vid_flash_rec_is_recording() ? 10 : 100));
+        if (ota_service_tx_active()) {
+            /* Pause binary JPEG USB output so OTA_HOST_* replies never collide with JPEG framing */
+            s_usb_ready_idx = -1;
+            continue;
+        }
+        vid_flash_rec_service();
         int idx = s_usb_ready_idx;
         if (idx >= 0) {
             vid_usb_hdr_t hdr = {
@@ -1404,22 +1431,46 @@ static void usb_video_tx_task(void *arg) {
             const uint8_t *buf = s_rx_buf[idx];
             size_t flen = hdr.frame_len;
 
-            usb_serial_jtag_write_bytes((const char *)&hdr, sizeof(hdr), pdMS_TO_TICKS(50));
-            size_t sent = 0;
-            while (sent < flen) {
-                size_t chunk = flen - sent;
-                if (chunk > 4096) chunk = 4096;
-                int w = usb_serial_jtag_write_bytes((const char *)(buf + sent), chunk, pdMS_TO_TICKS(50));
-                if (w <= 0) break;
-                sent += (size_t)w;
+            if (vid_flash_rec_is_recording()) {
+                vid_flash_rec_append_frame(&hdr, sizeof(hdr), buf, flen);
+            } else if (!vid_flash_rec_owns_usb()) {
+                usb_serial_jtag_write_bytes((const char *)&hdr, sizeof(hdr), pdMS_TO_TICKS(50));
+                size_t sent = 0;
+                while (sent < flen && !ota_service_tx_active() && !vid_flash_rec_owns_usb()) {
+                    size_t chunk = flen - sent;
+                    if (chunk > 4096) chunk = 4096;
+                    int w = usb_serial_jtag_write_bytes((const char *)(buf + sent), chunk, pdMS_TO_TICKS(50));
+                    if (w <= 0) break;
+                    sent += (size_t)w;
+                }
             }
             s_usb_ready_idx = -1;
+        } else if (!s_rx_linked && !vid_flash_rec_owns_usb() && usb_serial_jtag_is_connected()) {
+            /* While unlinked, emit a 2s ASCII heartbeat (viewer.py ignores non-sync bytes)
+             * so USB host can distinguish alive-waiting RX from a hung or ROM-mode board.
+             * Stops completely once linked so binary JPEG framing stays 100% clean. */
+            int64_t now_us = esp_timer_get_time();
+            if (last_wait_hb_us == 0 || (now_us - last_wait_hb_us) >= 2000000LL) {
+                char hb[128];
+                int n = snprintf(hb, sizeof(hb),
+                                 "VID_RX [WAIT]: listening Ch %u (fixed=%u, fec=%s, ok=%lu, drop=%lu)\n",
+                                 (unsigned)VID_RENDEZVOUS_CH, (unsigned)s_rx_fixed_ch,
+                                 s_rx_fec_enabled ? "ON" : "OFF",
+                                 (unsigned long)s_rx_frames_ok, (unsigned long)s_rx_frames_drop);
+                if (n > 0) {
+                    size_t wlen = ((size_t)n < sizeof(hb)) ? (size_t)n : (sizeof(hb) - 1U);
+                    usb_serial_jtag_write_bytes(hb, wlen, pdMS_TO_TICKS(50));
+                }
+                last_wait_hb_us = now_us;
+            }
         }
     }
 }
 
 static void rx_ctrl_task(void *arg) {
     (void)arg;
+    s_rx_ctrl_task = xTaskGetCurrentTaskHandle();
+    vid_flash_rec_set_rx_ctrl_task(s_rx_ctrl_task);
     if (s_rx_fixed_ch > 0U) {
         memset(s_local_scores, 0, sizeof(s_local_scores));
     } else {
@@ -1489,29 +1540,51 @@ static void rx_ctrl_task(void *arg) {
         }
 
         int64_t now = esp_timer_get_time();
-        if (s_rx_linked && (now - s_last_rx_us > 4000000)) {
+        int64_t rx_wd_us = (ota_service_is_busy() || vid_flash_rec_is_busy()) ? 15000000LL : 4000000LL;
+        if (s_rx_linked && (now - s_last_rx_us > rx_wd_us)) {
+            ota_service_rx_abort();
             s_rx_linked = false;
             esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
             esp_wifi_set_channel(VID_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
             tx_tpc_apply_reset(&s_rx_tpc, TAG, "RX");
         }
 
-        if (s_rx_linked && (now - last_fb_us >= 500000)) {
+        bool fb_urgent = false;
+        bool fb_due = false;
+        if (s_rx_linked) {
+            if (vid_flash_rec_consume_fb_notify()) {
+                fb_due = true;
+                fb_urgent = true;
+                portENTER_CRITICAL(&s_rx_fb_trig_mux);
+                rx_fb_trig_mark_sent(&s_rx_fb_trig, now);
+                portEXIT_CRITICAL(&s_rx_fb_trig_mux);
+            } else {
+                portENTER_CRITICAL(&s_rx_fb_trig_mux);
+                fb_due = rx_fb_trig_should_send(&s_rx_fb_trig, now, &fb_urgent);
+                if (fb_due) {
+                    rx_fb_trig_mark_sent(&s_rx_fb_trig, now);
+                }
+                portEXIT_CRITICAL(&s_rx_fb_trig_mux);
+            }
+        }
+        if (fb_due) {
             uint32_t f = s_rx_frames_ok;
             uint32_t d = s_rx_frames_drop;
             uint32_t r = s_rx_fec_total;
             uint32_t c_ok = s_rx_chunks_ok;
             uint32_t c_lost = s_rx_chunks_lost;
-            double fps = ((double)(f - last_frames) * 1e6) / (double)(now - last_fb_us);
-            s_rx_fps_x10 = (uint16_t)(fps * 10.0);
-            last_frames = f;
-
-            uint32_t dc_ok = c_ok - last_c_ok;
-            float rx_mbps = (dc_ok >= 50U && now > last_fb_us)
-                ? (float)(((double)dc_ok * (double)VID_CHUNK_PAYLOAD_MAX * 8.0) / (double)(now - last_fb_us))
-                : 0.0f;
-            tx_tpc_apply_ex(&s_rx_tpc, (int8_t)s_last_rssi, rx_mbps, TAG, "RX");
-            s_target_pwr = tx_tpc_current(&s_rx_tpc);
+            int64_t dt_fb = (now > last_fb_us) ? (now - last_fb_us) : 1LL;
+            if (!fb_urgent || dt_fb >= 250000LL) {
+                double fps = ((double)(f - last_frames) * 1e6) / (double)dt_fb;
+                s_rx_fps_x10 = (uint16_t)(fps * 10.0);
+                last_frames = f;
+                uint32_t dc_ok = c_ok - last_c_ok;
+                float rx_mbps = (dc_ok >= 50U)
+                    ? (float)(((double)dc_ok * (double)VID_CHUNK_PAYLOAD_MAX * 8.0) / (double)dt_fb)
+                    : 0.0f;
+                tx_tpc_apply_ex(&s_rx_tpc, (int8_t)s_last_rssi, rx_mbps, TAG, "RX");
+                s_target_pwr = tx_tpc_current(&s_rx_tpc);
+            }
             vid_ctrl_pkt_t fb = {
                 .magic             = VID_CTRL_MAGIC,
                 .msg_type          = VID_MSG_FEEDBACK,
@@ -1524,6 +1597,7 @@ static void rx_ctrl_task(void *arg) {
                 .rx_reasm_p95_ms   = compute_reasm_p95(now),
                 .rx_chunks_ok      = (uint16_t)(c_ok - last_c_ok),
                 .rx_chunks_lost    = (uint16_t)(c_lost - last_c_lost),
+                .fb_flags          = vid_flash_rec_want_high_budget() ? VID_FB_FLAG_RECORDING : 0U,
             };
             last_drops = d;
             last_fec = r;

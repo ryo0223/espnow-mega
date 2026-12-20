@@ -164,6 +164,8 @@ typedef void (*rt_cfg_sleep_cb_t)(uint16_t timeout_s);
 void rt_cfg_console_set_sleep_hook(rt_cfg_sleep_cb_t cb);
 typedef void (*rt_cfg_sleep_usb_cb_t)(bool inhibit);
 void rt_cfg_console_set_sleep_usb_hook(rt_cfg_sleep_usb_cb_t cb);
+typedef bool (*rt_cfg_custom_cmd_cb_t)(const char *line);
+void rt_cfg_console_set_custom_cmd_hook(rt_cfg_custom_cmd_cb_t cb);
 void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch);
 #endif
 

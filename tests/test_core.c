@@ -18,9 +18,12 @@
 #include "remote_cfg.h"
 #include "idle_sleep.h"
 #include "ota_proto.h"
+#include "ota_service.h"
+#include "rx_fb_trig.h"
 #include "async_log.h"
 #include "tx_probe_acct.h"
 #include "vid_adapt.h"
+#include "vid_flash_rec.h"
 #include "vid_pacing.h"
 
 static void test_fec_rs2_block(size_t k, size_t len) {
@@ -1141,21 +1144,74 @@ static void test_vid_adapt(void) {
     vid_adapt_state_t st;
     vid_adapt_init(&st, VID_TIER_FHD, 16);
 
-    /* Congestion raises Q first without dropping resolution immediately */
+    /* 1. RF congestion raises Q (+4) first without dropping resolution immediately */
     vid_adapt_action_t a = vid_adapt_update(&st, 15.0f, 40, 2, 4);
-    assert(a.changed_quality && !a.changed_tier && a.new_quality == 19);
+    assert(a.changed_quality && !a.changed_tier && a.new_quality == 20);
 
-    /* Saturate Q and trigger 3 bad epochs -> downgrade 1080p -> 720p */
-    for (int i = 0; i < 5 && st.tier == VID_TIER_FHD; i++) {
+    /* Saturate Q (16 -> 36) and trigger bad epochs -> downgrade 1080p -> 720p */
+    for (int i = 0; i < 8 && st.tier == VID_TIER_FHD; i++) {
         a = vid_adapt_update(&st, 18.0f, 35, 3, 3);
     }
-    assert(st.tier == VID_TIER_HD);
+    assert(st.tier == VID_TIER_HD && st.jpeg_quality == 20);
 
-    /* Clean high-rung epochs improve Q first, then upgrade back to 1080p */
-    for (int i = 0; i < 20 && st.tier == VID_TIER_HD; i++) {
+    /* Clean high-rung epochs improve Q first, then upgrade back to 1080p conservatively (Q=24) */
+    for (int i = 0; i < 25 && st.tier == VID_TIER_HD; i++) {
         vid_adapt_update(&st, 0.5f, 200, 0, 8);
     }
-    assert(st.tier == VID_TIER_FHD);
+    assert(st.tier == VID_TIER_FHD && st.jpeg_quality == 24);
+
+    /* 2. Frame-size budget control (USB CDC ~710 KB/s ceiling, 18..28 KB target deadband):
+     *    Clean RF (PER=0%, rung=12, rx_fps=13.9) with 38 KB avg / 103 KB max spike MUST raise Q */
+    vid_adapt_init(&st, VID_TIER_FHD, 20);
+    a = vid_adapt_update_ex(&st, 0.0f, 139, 0, 12, 38300U, 103500U);
+    assert(a.changed_quality && !a.changed_tier && a.new_quality == 24);
+
+    /* Moderate overshoot (30 KB avg, 42 KB max) steps Q gently (+2) */
+    a = vid_adapt_update_ex(&st, 0.0f, 210, 0, 12, 30000U, 42000U);
+    assert(a.changed_quality && !a.changed_tier && a.new_quality == 26);
+
+    /* Target deadband (22 KB avg, 30 KB max, 25 FPS): holds Q steady without oscillating */
+    for (int i = 0; i < 10; i++) {
+        a = vid_adapt_update_ex(&st, 0.0f, 250, 0, 12, 22000U, 30000U);
+        assert(!a.changed_quality && !a.changed_tier && st.jpeg_quality == 26);
+    }
+
+    /* Simple scene below lower bound (14 KB avg, 20 KB max, 25 FPS): improves Q (-2) after 3 clean epochs */
+    for (int i = 0; i < 2; i++) {
+        a = vid_adapt_update_ex(&st, 0.0f, 250, 0, 12, 14000U, 20000U);
+        assert(!a.changed_quality);
+    }
+    a = vid_adapt_update_ex(&st, 0.0f, 250, 0, 12, 14000U, 20000U);
+    assert(a.changed_quality && a.new_quality == 24);
+
+    /* Persistent oversized frames saturating q_max=36 on 1080p downgrade to 720p to preserve FPS */
+    vid_adapt_init(&st, VID_TIER_FHD, 36);
+    for (int i = 0; i < 2; i++) {
+        a = vid_adapt_update_ex(&st, 0.0f, 130, 0, 12, 36000U, 50000U);
+        assert(!a.changed_tier);
+    }
+    a = vid_adapt_update_ex(&st, 0.0f, 130, 0, 12, 36000U, 50000U);
+    assert(a.changed_tier && a.new_tier == VID_TIER_HD && a.new_quality == 20);
+
+    /* 3. High-budget (RX flash recording) mode: lifts USB 28 KB cap & locks 1080p tier */
+    vid_adapt_init(&st, VID_TIER_FHD, 20);
+    a = vid_adapt_update_mode(&st, 0.0f, 120, 0, 12, 45000U, 65000U, true);
+    assert(!a.changed_quality && !a.changed_tier && st.jpeg_quality == 20 && st.tier == VID_TIER_FHD);
+    /* Even if Q saturates at 36 on 90 KB frames during recording, resolution tier must NOT drop */
+    vid_adapt_init(&st, VID_TIER_FHD, 36);
+    for (int i = 0; i < 5; i++) {
+        a = vid_adapt_update_mode(&st, 0.0f, 120, 0, 12, 90000U, 98000U, true);
+        assert(!a.changed_tier && st.tier == VID_TIER_FHD);
+    }
+
+    /* 4. Flash recorder header CRC & bounds validation */
+    vid_rec_hdr_t rh;
+    vid_flash_rec_hdr_init(&rh, 512000U, 75U, 3000U);
+    assert(vid_flash_rec_hdr_valid(&rh, 0x1E0000U));
+    assert(!vid_flash_rec_hdr_valid(&rh, 4096U));          /* Partition too small */
+    assert(!vid_flash_rec_hdr_valid(&rh, 512000U));        /* data_bytes > part_size - 4096 */
+    rh.frame_count = 76U;                                  /* Tamper breaks CRC */
+    assert(!vid_flash_rec_hdr_valid(&rh, 0x1E0000U));
 }
 
 static void test_latency_stats(void) {

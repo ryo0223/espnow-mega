@@ -24,8 +24,11 @@ TEST_SRCS    = tests/test_core.c \
                components/espnow_mega_core/remote_cfg.c \
                components/espnow_mega_core/idle_sleep.c \
                components/espnow_mega_core/ota_proto.c \
+               components/espnow_mega_core/ota_service.c \
                components/espnow_mega_core/async_log.c \
+               components/espnow_mega_core/rx_fb_trig.c \
                espnow-live-video/main/vid_adapt.c \
+               espnow-live-video/main/vid_flash_rec.c \
                esp32-p2p-bench/main/latency_stats.c \
                esp32-p2p-bench/main/tx_probe_acct.c \
                examples/still-photo-test/main/still_session.c

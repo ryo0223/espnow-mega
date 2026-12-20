@@ -15,6 +15,7 @@
 #define VID_FLAG_PARITY       (1U << 0)
 #define VID_FLAG_PARITY_P1    (1U << 1)
 #define VID_FLAG_RS4          (1U << 2) /* Cauchy RS(K,M) parity (pidx = chunk_idx & 0x3, M <= 4) */
+#define VID_FB_FLAG_RECORDING (1U << 0) /* RX is recording to flash (lift USB 5.7 Mbps dynamic-Q cap) */
 
 #define VID_CHUNK_PAYLOAD_MAX (ESP_NOW_MAX_DATA_LEN_V2 - 24) /* 1446 bytes */
 #define VID_MAX_FRAME_BYTES   (104 * 1024)
@@ -45,6 +46,7 @@ typedef struct __attribute__((packed)) {
     uint16_t rx_reasm_p95_ms;  /* 95th percentile RX reassembly latency (ms) */
     uint16_t rx_chunks_ok;     /* Data chunks received on-air in last 500ms (for broadcast PER) */
     uint16_t rx_chunks_lost;   /* Missing data chunks detected by RX in last 500ms */
+    uint8_t  fb_flags;         /* VID_FB_FLAG_* (e.g. flash recording active on RX) */
 } vid_ctrl_pkt_t;
 
 typedef struct __attribute__((packed)) {

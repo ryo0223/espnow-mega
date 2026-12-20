@@ -105,6 +105,15 @@ menu "ESP-NOW Live Video Config"
         help
             Abort transmitting an in-progress frame if it exceeds this deadline so the next latest frame is sent.
 
+    config VIDEO_FLASH_REC
+        bool "Enable RX flash burst recording (record/dump/erase console commands, experimental)"
+        depends on VIDEO_ROLE_RX
+        default n
+        help
+            Records received V2 JPEG frames to flash (vid_rec partition or inactive OTA slot)
+            to bypass the ~5.7 Mbps USB-Serial-JTAG limit, then dumps them over USB via
+            tools/video_flash_dump.py. Disabled by default (zero flash/RAM overhead when off).
+
     config VIDEO_HW_STATS_DEBUG
         bool "Enable ESP32-C6 Wi-Fi HW TX/RX debug statistics (debug only)"
         depends on IDF_TARGET_ESP32C6
