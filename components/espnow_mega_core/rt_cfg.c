@@ -536,7 +536,9 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
  * usb_serial_jtag read() ignores fcntl(O_NONBLOCK) and blocks until the full
  * requested byte count arrives, which previously hung short commands like 'help'.
  */
+#include <stdarg.h>
 #if SOC_USB_SERIAL_JTAG_SUPPORTED && (defined(CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG) || defined(CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED) || defined(CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG))
+#include "driver/usb_serial_jtag.h"
 #include "hal/usb_serial_jtag_ll.h"
 #define RT_CFG_POLL_USB_JTAG_LL 1
 #else
@@ -787,9 +789,68 @@ int64_t rt_cfg_last_activity_us(void) {
     return s_last_console_us;
 }
 
+static void rt_cfg_write_host(const char *buf, size_t len) {
+    if (!buf || len == 0U) {
+        return;
+    }
+#if RT_CFG_POLL_USB_JTAG_LL
+    if (usb_serial_jtag_is_driver_installed()) {
+        usb_serial_jtag_write_bytes(buf, len, pdMS_TO_TICKS(200));
+        return;
+    }
+#endif
+    fwrite(buf, 1, len, stdout);
+    fflush(stdout);
+}
+
+static void rt_cfg_host_reply(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void rt_cfg_host_reply(const char *fmt, ...) {
+    char buf[384];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        return;
+    }
+    size_t len = ((size_t)n < sizeof(buf)) ? (size_t)n : (sizeof(buf) - 1U);
+    rt_cfg_write_host(buf, len);
+}
+
+/*
+ * Emit a console command reply directly via rt_cfg_write_host() (bypassing ESP_LOG
+ * global level filtering so replies remain visible even on Video/Still RX where
+ * esp_log_level_set("*", ESP_LOG_NONE) silences background logs).
+ */
+static void rt_cfg_console_reply(char level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void rt_cfg_console_reply(char level, const char *fmt, ...) {
+    char buf[384];
+    int hdr = snprintf(buf, sizeof(buf), "%c (%lu) %s: ",
+                       level, (unsigned long)esp_log_timestamp(), RT_CFG_TAG);
+    if (hdr < 0 || (size_t)hdr >= sizeof(buf) - 2U) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int body = vsnprintf(buf + hdr, sizeof(buf) - (size_t)hdr - 1U, fmt, ap);
+    va_end(ap);
+    if (body < 0) {
+        return;
+    }
+    size_t pos = (size_t)hdr + (size_t)body;
+    if (pos >= sizeof(buf) - 1U) {
+        pos = sizeof(buf) - 2U;
+    }
+    if (pos == 0U || buf[pos - 1U] != '\n') {
+        buf[pos++] = '\n';
+    }
+    buf[pos] = '\0';
+    rt_cfg_write_host(buf, pos);
+}
+
 bool rt_cfg_console_has_pending_rx(void) {
 #if RT_CFG_POLL_USB_JTAG_LL
-    return usb_serial_jtag_ll_rxfifo_data_available();
+    return s_ota_push_active || usb_serial_jtag_ll_rxfifo_data_available();
 #else
     return false;
 #endif
@@ -859,22 +920,22 @@ static void rt_cfg_handle_line(const char *line) {
         case RT_CFG_CMD_SHOW: {
             bool from_nvs = false;
             uint8_t next_ch = rt_cfg_load_fixed_ch(s_kconfig_default, &from_nvs);
-            ESP_LOGI(RT_CFG_TAG, "Channel: active=%s | next_boot=%s (src=%s, kconfig=%s)",
-                     rt_cfg_format_ch(s_active_fixed_ch, act_s, sizeof(act_s)),
-                     rt_cfg_format_ch(next_ch, nvs_s, sizeof(nvs_s)),
-                     from_nvs ? "nvs" : "kconfig",
-                     rt_cfg_format_ch(s_kconfig_default, kc_s, sizeof(kc_s)));
+            rt_cfg_console_reply('I', "Channel: active=%s | next_boot=%s (src=%s, kconfig=%s)",
+                                 rt_cfg_format_ch(s_active_fixed_ch, act_s, sizeof(act_s)),
+                                 rt_cfg_format_ch(next_ch, nvs_s, sizeof(nvs_s)),
+                                 from_nvs ? "nvs" : "kconfig",
+                                 rt_cfg_format_ch(s_kconfig_default, kc_s, sizeof(kc_s)));
             return;
         }
 
         case RT_CFG_CMD_SET: {
             esp_err_t err = rt_cfg_save_fixed_ch(cmd.channel);
             if (err == ESP_OK) {
-                ESP_LOGI(RT_CFG_TAG, "Saved chan=%s to NVS (type 'reboot' or reset to apply; active=%s)",
-                         rt_cfg_format_ch(cmd.channel, nvs_s, sizeof(nvs_s)),
-                         rt_cfg_format_ch(s_active_fixed_ch, act_s, sizeof(act_s)));
+                rt_cfg_console_reply('I', "Saved chan=%s to NVS (type 'reboot' or reset to apply; active=%s)",
+                                     rt_cfg_format_ch(cmd.channel, nvs_s, sizeof(nvs_s)),
+                                     rt_cfg_format_ch(s_active_fixed_ch, act_s, sizeof(act_s)));
             } else {
-                ESP_LOGE(RT_CFG_TAG, "Failed to save chan to NVS: 0x%x", (unsigned)err);
+                rt_cfg_console_reply('E', "Failed to save chan to NVS: 0x%x", (unsigned)err);
             }
             return;
         }
@@ -882,127 +943,129 @@ static void rt_cfg_handle_line(const char *line) {
         case RT_CFG_CMD_CLEAR: {
             esp_err_t err = rt_cfg_clear_fixed_ch();
             if (err == ESP_OK) {
-                ESP_LOGI(RT_CFG_TAG, "Cleared NVS channel override -> next_boot=%s (kconfig default; type 'reboot' to apply)",
-                         rt_cfg_format_ch(s_kconfig_default, kc_s, sizeof(kc_s)));
+                rt_cfg_console_reply('I', "Cleared NVS channel override -> next_boot=%s (kconfig default; type 'reboot' to apply)",
+                                     rt_cfg_format_ch(s_kconfig_default, kc_s, sizeof(kc_s)));
             } else {
-                ESP_LOGE(RT_CFG_TAG, "Failed to clear NVS channel: 0x%x", (unsigned)err);
+                rt_cfg_console_reply('E', "Failed to clear NVS channel: 0x%x", (unsigned)err);
             }
             return;
         }
 
         case RT_CFG_CMD_REBOOT:
-            ESP_LOGI(RT_CFG_TAG, "Rebooting to apply runtime config...");
+            rt_cfg_console_reply('I', "Rebooting to apply runtime config...");
             vTaskDelay(pdMS_TO_TICKS(100));
             esp_restart();
             return;
 
         case RT_CFG_CMD_ROLE_SHOW: {
             if (!s_bench_cfg_enabled) {
-                ESP_LOGW(RT_CFG_TAG, "Command 'role' is only supported on p2p_bench");
+                rt_cfg_console_reply('W', "Command 'role' is only supported on p2p_bench");
                 return;
             }
             bool from_nvs = false;
             rt_cfg_role_t next_r = rt_cfg_load_bench_role(s_kconfig_role_is_tx, &from_nvs);
-            ESP_LOGI(RT_CFG_TAG, "Role: active=%s | next_boot=%s (src=%s, kconfig=%s)",
-                     rt_cfg_role_name(s_active_role), rt_cfg_role_name(next_r),
-                     from_nvs ? "nvs" : "kconfig",
-                     rt_cfg_role_name(s_kconfig_role_is_tx ? RT_CFG_ROLE_TX : RT_CFG_ROLE_RX));
+            rt_cfg_console_reply('I', "Role: active=%s | next_boot=%s (src=%s, kconfig=%s)",
+                                 rt_cfg_role_name(s_active_role), rt_cfg_role_name(next_r),
+                                 from_nvs ? "nvs" : "kconfig",
+                                 rt_cfg_role_name(s_kconfig_role_is_tx ? RT_CFG_ROLE_TX : RT_CFG_ROLE_RX));
             return;
         }
 
         case RT_CFG_CMD_ROLE_SET: {
             if (!s_bench_cfg_enabled) {
-                ESP_LOGW(RT_CFG_TAG, "Command 'role' is only supported on p2p_bench");
+                rt_cfg_console_reply('W', "Command 'role' is only supported on p2p_bench");
                 return;
             }
             esp_err_t err = rt_cfg_save_bench_role(cmd.role);
             if (err == ESP_OK) {
-                ESP_LOGI(RT_CFG_TAG, "Saved role=%s to NVS (type 'reboot' to apply; active=%s)",
-                         rt_cfg_role_name(cmd.role), rt_cfg_role_name(s_active_role));
+                rt_cfg_console_reply('I', "Saved role=%s to NVS (type 'reboot' to apply; active=%s)",
+                                     rt_cfg_role_name(cmd.role), rt_cfg_role_name(s_active_role));
             } else {
-                ESP_LOGE(RT_CFG_TAG, "Failed to save role to NVS: 0x%x", (unsigned)err);
+                rt_cfg_console_reply('E', "Failed to save role to NVS: 0x%x", (unsigned)err);
             }
             return;
         }
 
         case RT_CFG_CMD_ROLE_CLR: {
             if (!s_bench_cfg_enabled) {
-                ESP_LOGW(RT_CFG_TAG, "Command 'role' is only supported on p2p_bench");
+                rt_cfg_console_reply('W', "Command 'role' is only supported on p2p_bench");
                 return;
             }
             esp_err_t err = rt_cfg_clear_bench_role();
             if (err == ESP_OK) {
-                ESP_LOGI(RT_CFG_TAG, "Cleared NVS role override -> next_boot=%s (kconfig default; type 'reboot' to apply)",
-                         rt_cfg_role_name(s_kconfig_role_is_tx ? RT_CFG_ROLE_TX : RT_CFG_ROLE_RX));
+                rt_cfg_console_reply('I', "Cleared NVS role override -> next_boot=%s (kconfig default; type 'reboot' to apply)",
+                                     rt_cfg_role_name(s_kconfig_role_is_tx ? RT_CFG_ROLE_TX : RT_CFG_ROLE_RX));
             } else {
-                ESP_LOGE(RT_CFG_TAG, "Failed to clear role in NVS: 0x%x", (unsigned)err);
+                rt_cfg_console_reply('E', "Failed to clear role in NVS: 0x%x", (unsigned)err);
             }
             return;
         }
 
         case RT_CFG_CMD_PEER_SHOW: {
             if (!s_bench_cfg_enabled) {
-                ESP_LOGW(RT_CFG_TAG, "Command 'peer' is only supported on p2p_bench");
+                rt_cfg_console_reply('W', "Command 'peer' is only supported on p2p_bench");
                 return;
             }
             char next_s[18] = "";
             bool from_nvs = false;
             rt_cfg_load_peer_mac(s_kconfig_peer_mac, NULL, next_s, &from_nvs);
-            ESP_LOGI(RT_CFG_TAG, "Peer: active=%s | next_boot=%s (src=%s, kconfig=%s)",
-                     s_active_peer_mac[0] ? s_active_peer_mac : "(none)",
-                     next_s[0] ? next_s : "(none)",
-                     from_nvs ? "nvs" : "kconfig",
-                     s_kconfig_peer_mac[0] ? s_kconfig_peer_mac : "(none)");
+            rt_cfg_console_reply('I', "Peer: active=%s | next_boot=%s (src=%s, kconfig=%s)",
+                                 s_active_peer_mac[0] ? s_active_peer_mac : "(none)",
+                                 next_s[0] ? next_s : "(none)",
+                                 from_nvs ? "nvs" : "kconfig",
+                                 s_kconfig_peer_mac[0] ? s_kconfig_peer_mac : "(none)");
             return;
         }
 
         case RT_CFG_CMD_PEER_SET: {
             if (!s_bench_cfg_enabled) {
-                ESP_LOGW(RT_CFG_TAG, "Command 'peer' is only supported on p2p_bench");
+                rt_cfg_console_reply('W', "Command 'peer' is only supported on p2p_bench");
                 return;
             }
             esp_err_t err = rt_cfg_save_peer_mac(cmd.mac);
             if (err == ESP_OK) {
-                ESP_LOGI(RT_CFG_TAG, "Saved peer=%s to NVS (type 'reboot' to apply; active=%s)",
-                         cmd.mac_str, s_active_peer_mac[0] ? s_active_peer_mac : "(none)");
+                rt_cfg_console_reply('I', "Saved peer=%s to NVS (type 'reboot' to apply; active=%s)",
+                                     cmd.mac_str, s_active_peer_mac[0] ? s_active_peer_mac : "(none)");
             } else {
-                ESP_LOGE(RT_CFG_TAG, "Failed to save peer to NVS: 0x%x", (unsigned)err);
+                rt_cfg_console_reply('E', "Failed to save peer to NVS: 0x%x", (unsigned)err);
             }
             return;
         }
 
         case RT_CFG_CMD_PEER_CLR: {
             if (!s_bench_cfg_enabled) {
-                ESP_LOGW(RT_CFG_TAG, "Command 'peer' is only supported on p2p_bench");
+                rt_cfg_console_reply('W', "Command 'peer' is only supported on p2p_bench");
                 return;
             }
             esp_err_t err = rt_cfg_clear_peer_mac();
             if (err == ESP_OK) {
-                ESP_LOGI(RT_CFG_TAG, "Cleared NVS peer override -> next_boot=%s (kconfig default; type 'reboot' to apply)",
-                         s_kconfig_peer_mac[0] ? s_kconfig_peer_mac : "(none)");
+                rt_cfg_console_reply('I', "Cleared NVS peer override -> next_boot=%s (kconfig default; type 'reboot' to apply)",
+                                     s_kconfig_peer_mac[0] ? s_kconfig_peer_mac : "(none)");
             } else {
-                ESP_LOGE(RT_CFG_TAG, "Failed to clear peer in NVS: 0x%x", (unsigned)err);
+                rt_cfg_console_reply('E', "Failed to clear peer in NVS: 0x%x", (unsigned)err);
             }
             return;
         }
 
-        case RT_CFG_CMD_OTA_STATUS:
-            ota_mgr_log_partition_status(RT_CFG_TAG);
+        case RT_CFG_CMD_OTA_STATUS: {
+            char st_buf[160];
+            ota_mgr_format_partition_status(st_buf, sizeof(st_buf));
+            rt_cfg_console_reply('I', "%s", st_buf);
             return;
+        }
 
         case RT_CFG_CMD_OTA_SEND:
             if (s_ota_send_cb) {
-                ESP_LOGI(RT_CFG_TAG, "Starting ESP-NOW OTA TX of running image...");
+                rt_cfg_console_reply('I', "Starting ESP-NOW OTA TX of running image...");
                 s_ota_send_cb();
             } else {
-                ESP_LOGW(RT_CFG_TAG, "OTA TX not registered on this role");
+                rt_cfg_console_reply('W', "OTA TX not registered on this role");
             }
             return;
 
         case RT_CFG_CMD_OTA_BPUSH: {
             if (!s_ota_bpush_begin_cb) {
-                printf("OTA_HOST_ERR NO_BPUSH_HOOK\n");
-                fflush(stdout);
+                rt_cfg_host_reply("\nOTA_HOST_ERR NO_BPUSH_HOOK\n");
                 return;
             }
             uint16_t chunk_sz = ESPNOW_OTA_HOST_CHUNK;
@@ -1087,11 +1150,11 @@ static void rt_cfg_handle_line(const char *line) {
             s_ota_push_active = false;
             s_ota_bin_mode = false;
             if (s_ota_abort_cb) s_ota_abort_cb();
-            ESP_LOGI(RT_CFG_TAG, "OTA abort requested");
+            rt_cfg_console_reply('I', "OTA abort requested");
             return;
 
         case RT_CFG_CMD_OTA_ROLLBACK:
-            ESP_LOGW(RT_CFG_TAG, "Requesting OTA rollback to previous valid partition...");
+            rt_cfg_console_reply('W', "Requesting OTA rollback to previous valid partition...");
             vTaskDelay(pdMS_TO_TICKS(100));
             (void)ota_mgr_rollback_now();
             return;
@@ -1100,7 +1163,7 @@ static void rt_cfg_handle_line(const char *line) {
             if (s_remote_cb) {
                 (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SHOW, 0U);
             } else {
-                ESP_LOGW(RT_CFG_TAG, "Command 'remote' is not registered on this build");
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
             }
             return;
 
@@ -1108,7 +1171,7 @@ static void rt_cfg_handle_line(const char *line) {
             if (s_remote_cb) {
                 (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_CHAN, cmd.channel);
             } else {
-                ESP_LOGW(RT_CFG_TAG, "Command 'remote' is not registered on this build");
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
             }
             return;
 
@@ -1116,7 +1179,7 @@ static void rt_cfg_handle_line(const char *line) {
             if (s_remote_cb) {
                 (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_ROLE, (uint8_t)cmd.role);
             } else {
-                ESP_LOGW(RT_CFG_TAG, "Command 'remote' is not registered on this build");
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
             }
             return;
 
@@ -1124,7 +1187,7 @@ static void rt_cfg_handle_line(const char *line) {
             if (s_remote_cb) {
                 (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_REBOOT, 0U);
             } else {
-                ESP_LOGW(RT_CFG_TAG, "Command 'remote' is not registered on this build");
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
             }
             return;
 
@@ -1132,7 +1195,7 @@ static void rt_cfg_handle_line(const char *line) {
             if (s_remote_cb) {
                 (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_SLEEP, cmd.sleep_sec);
             } else {
-                ESP_LOGW(RT_CFG_TAG, "Command 'remote' is not registered on this build");
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
             }
             return;
 
@@ -1142,13 +1205,13 @@ static void rt_cfg_handle_line(const char *line) {
             uint16_t t_s = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, &from_nvs);
             bool usb_inh = rt_cfg_load_sleep_usb_inhibit(&usb_from_nvs);
             bool usb_conn = idle_sleep_is_usb_host_connected();
-            ESP_LOGI(RT_CFG_TAG, "Idle sleep: timeout=%us (%s, src=%s) | listen=%us(usb=%us) sleep=%us grace=%us | usb_inhibit=%s(%s) usb_host=%s",
-                     (unsigned)t_s, t_s ? "enabled" : "off", from_nvs ? "nvs" : "default",
-                     (unsigned)IDLE_SLEEP_LISTEN_WINDOW_S, (unsigned)IDLE_SLEEP_USB_LISTEN_WINDOW_S,
-                     (unsigned)IDLE_SLEEP_WAKE_PERIOD_S,
-                     (unsigned)IDLE_SLEEP_CONSOLE_GRACE_S,
-                     usb_inh ? "on" : "off", usb_from_nvs ? "nvs" : "default",
-                     usb_conn ? "connected" : "none");
+            rt_cfg_console_reply('I', "Idle sleep: timeout=%us (%s, src=%s) | listen=%us(usb=%us) sleep=%us grace=%us | usb_inhibit=%s(%s) usb_host=%s",
+                                 (unsigned)t_s, t_s ? "enabled" : "off", from_nvs ? "nvs" : "default",
+                                 (unsigned)IDLE_SLEEP_LISTEN_WINDOW_S, (unsigned)IDLE_SLEEP_USB_LISTEN_WINDOW_S,
+                                 (unsigned)IDLE_SLEEP_WAKE_PERIOD_S,
+                                 (unsigned)IDLE_SLEEP_CONSOLE_GRACE_S,
+                                 usb_inh ? "on" : "off", usb_from_nvs ? "nvs" : "default",
+                                 usb_conn ? "connected" : "none");
             return;
         }
 
@@ -1157,17 +1220,17 @@ static void rt_cfg_handle_line(const char *line) {
             if (err == ESP_OK) {
                 if (s_sleep_cb) s_sleep_cb(cmd.sleep_sec);
                 if (cmd.sleep_sec == 0U) {
-                    ESP_LOGI(RT_CFG_TAG, "Idle deep sleep DISABLED (saved to NVS, applied now)");
+                    rt_cfg_console_reply('I', "Idle deep sleep DISABLED (saved to NVS, applied now)");
                 } else {
-                    ESP_LOGI(RT_CFG_TAG, "Idle deep sleep ENABLED: timeout=%us (listen=%us / sleep=%us, saved to NVS, applied now)",
-                             (unsigned)cmd.sleep_sec, (unsigned)IDLE_SLEEP_LISTEN_WINDOW_S,
-                             (unsigned)IDLE_SLEEP_WAKE_PERIOD_S);
-                    ESP_LOGW(RT_CFG_TAG, "Note: /dev/ttyACM* disconnects during deep sleep and reappears for %us every %us (console input extends awake by %us; 'sleep usb on' inhibits on USB, 'sleep off' or RST/BOOT to recover)",
-                             (unsigned)IDLE_SLEEP_USB_LISTEN_WINDOW_S, (unsigned)IDLE_SLEEP_WAKE_PERIOD_S,
-                             (unsigned)IDLE_SLEEP_CONSOLE_GRACE_S);
+                    rt_cfg_console_reply('I', "Idle deep sleep ENABLED: timeout=%us (listen=%us / sleep=%us, saved to NVS, applied now)",
+                                         (unsigned)cmd.sleep_sec, (unsigned)IDLE_SLEEP_LISTEN_WINDOW_S,
+                                         (unsigned)IDLE_SLEEP_WAKE_PERIOD_S);
+                    rt_cfg_console_reply('W', "Note: /dev/ttyACM* disconnects during deep sleep and reappears for %us every %us (console input extends awake by %us; 'sleep usb on' inhibits on USB, 'sleep off' or RST/BOOT to recover)",
+                                         (unsigned)IDLE_SLEEP_USB_LISTEN_WINDOW_S, (unsigned)IDLE_SLEEP_WAKE_PERIOD_S,
+                                         (unsigned)IDLE_SLEEP_CONSOLE_GRACE_S);
                 }
             } else {
-                ESP_LOGE(RT_CFG_TAG, "Failed to save idle sleep to NVS: 0x%x", (unsigned)err);
+                rt_cfg_console_reply('E', "Failed to save idle sleep to NVS: 0x%x", (unsigned)err);
             }
             return;
         }
@@ -1176,10 +1239,10 @@ static void rt_cfg_handle_line(const char *line) {
             esp_err_t err = rt_cfg_save_sleep_usb_inhibit(cmd.sleep_usb_inhibit);
             if (err == ESP_OK) {
                 if (s_sleep_usb_cb) s_sleep_usb_cb(cmd.sleep_usb_inhibit);
-                ESP_LOGI(RT_CFG_TAG, "Idle sleep usb_inhibit=%s (saved to NVS, applied now)",
-                         cmd.sleep_usb_inhibit ? "on" : "off");
+                rt_cfg_console_reply('I', "Idle sleep usb_inhibit=%s (saved to NVS, applied now)",
+                                     cmd.sleep_usb_inhibit ? "on" : "off");
             } else {
-                ESP_LOGE(RT_CFG_TAG, "Failed to save sleep usb_inhibit to NVS: 0x%x", (unsigned)err);
+                rt_cfg_console_reply('E', "Failed to save sleep usb_inhibit to NVS: 0x%x", (unsigned)err);
             }
             return;
         }
@@ -1215,7 +1278,9 @@ static int rt_cfg_read_serial_chunk(uint8_t *dst, size_t max_len, bool stdin_non
     (void)stdin_nonblock;
     int got = 0;
 #if RT_CFG_POLL_USB_JTAG_LL
-    if (usb_serial_jtag_ll_rxfifo_data_available()) {
+    if (usb_serial_jtag_is_driver_installed()) {
+        got = usb_serial_jtag_read_bytes(dst, max_len, 0);
+    } else if (usb_serial_jtag_ll_rxfifo_data_available()) {
         got = usb_serial_jtag_ll_read_rxfifo(dst, max_len);
     }
 #endif

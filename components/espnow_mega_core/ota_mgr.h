@@ -48,6 +48,7 @@ typedef struct {
 void      ota_mgr_init_boot_health(void);
 esp_err_t ota_mgr_confirm_boot_health(void);
 esp_err_t ota_mgr_rollback_now(void);
+void      ota_mgr_format_partition_status(char *out, size_t out_len);
 void      ota_mgr_log_partition_status(const char *tag);
 void      ota_mgr_rx_abort(ota_mgr_rx_state_t *st);
 

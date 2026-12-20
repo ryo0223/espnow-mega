@@ -75,16 +75,23 @@ esp_err_t ota_mgr_rollback_now(void) {
     return err;
 }
 
-void ota_mgr_log_partition_status(const char *tag) {
+void ota_mgr_format_partition_status(char *out, size_t out_len) {
+    if (!out || out_len == 0U) return;
     const esp_partition_t *running = esp_ota_get_running_partition();
     const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
     esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
     if (running) esp_ota_get_state_partition(running, &st);
-    ESP_LOGI(tag ? tag : TAG, "OTA slots: running=%s (%lu KB, state=%d) | next_target=%s (%lu KB)",
+    snprintf(out, out_len, "OTA slots: running=%s (%lu KB, state=%d) | next_target=%s (%lu KB)",
              running ? running->label : "none",
              running ? (unsigned long)(running->size / 1024U) : 0U, (int)st,
              next ? next->label : "none",
              next ? (unsigned long)(next->size / 1024U) : 0U);
+}
+
+void ota_mgr_log_partition_status(const char *tag) {
+    char buf[160];
+    ota_mgr_format_partition_status(buf, sizeof(buf));
+    ESP_LOGI(tag ? tag : TAG, "%s", buf);
 }
 
 void ota_mgr_rx_abort(ota_mgr_rx_state_t *st) {
