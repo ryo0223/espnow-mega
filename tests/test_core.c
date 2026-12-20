@@ -617,6 +617,51 @@ static void test_rate_ctrl(void) {
         assert(cap.rung_ewma_mbps[9] == 0.0f && cap.cap_fail_cnt[10] == 0);
     }
 
+    /* Adaptive cap (2b): TX-power-compensated max-power-equivalent SNR prevents false unlock on TPC restore */
+    {
+        assert(rate_ctrl_equiv_max_pwr_snr(60, 78, 78) == 60); /* 19.5 dBm -> 0 dB offset */
+        assert(rate_ctrl_equiv_max_pwr_snr(60, 62, 78) == 64); /* 15.5 dBm -> +4.0 dB offset */
+        assert(rate_ctrl_equiv_max_pwr_snr(59, 52, 78) == 66); /* 13.0 dBm -> +6.5 dB -> +7 dB rounded */
+        assert(rate_ctrl_equiv_max_pwr_snr(59, 0, 78) == 59);  /* invalid/zero -> unchanged */
+
+        rate_ctrl_state_t pcap;
+        rate_ctrl_init(&pcap, 11, true); /* HT40 MCS7L */
+        pcap.fast_ramp_epochs = 0;
+        uint32_t ref11 = rate_ctrl_ctrl_rtt_ref_us(11);
+        uint32_t ref12 = rate_ctrl_ctrl_rtt_ref_us(12);
+        int eq_max = rate_ctrl_equiv_max_pwr_snr(66, 78, 78); /* 66 dB at 19.5 dBm */
+        int eq_s2  = rate_ctrl_equiv_max_pwr_snr(59, 52, 78); /* 59 + 7 = 66 dB at 13.0 dBm */
+
+        /* 2 failures on MCS7S (rung 12) while at 13.0 dBm (eff_snr=59, equiv=66) lower soft_cap to 11 */
+        for (int f = 0; f < 2; f++) {
+            int wait_ep = (f == 0) ? 3 : 10;
+            for (int i = 0; i < wait_ep; i++) {
+                assert(rate_ctrl_step_ex(&pcap, 66, 0.0f, 38.0f, 3500, 30, ref11, eq_max) == RATE_ACT_HOLD);
+            }
+            assert(rate_ctrl_step_ex(&pcap, 66, 0.0f, 38.0f, 3500, 30, ref11, eq_max) == RATE_ACT_SLOW_UP);
+            assert(pcap.rung == 12);
+            assert(rate_ctrl_step_ex(&pcap, 59, 4.0f, 12.0f, 4000, 30, ref12, eq_s2) == RATE_ACT_FAST_DOWN);
+        }
+        assert(pcap.rung == 11 && pcap.soft_cap_rung == 11 && pcap.cap_probe_timer == 30 && pcap.cap_snr_db == 66);
+
+        /* Returning to 19.5 dBm (eff_snr=66, +7 dB raw jump over 59, but equiv=66 == cap_snr_db)
+         * MUST NOT trigger false SNR early-unlock! */
+        for (int i = 0; i < 10; i++) {
+            assert(rate_ctrl_step_ex(&pcap, 66, 0.0f, 38.0f, 3500, 30, ref11, eq_max) == RATE_ACT_HOLD);
+            assert(pcap.rung == 11 && pcap.cap_snr_improve_epochs == 0);
+        }
+        assert(pcap.cap_probe_timer == 20);
+
+        /* True +6 dB propagation improvement (equiv = 72 >= 66 + 6) for 4 clean epochs DOES unlock early */
+        int eq_better = rate_ctrl_equiv_max_pwr_snr(72, 78, 78);
+        for (int i = 0; i < 3; i++) {
+            assert(rate_ctrl_step_ex(&pcap, 72, 0.0f, 38.0f, 3500, 30, ref11, eq_better) == RATE_ACT_HOLD);
+            assert(pcap.cap_probe_timer > 0);
+        }
+        assert(rate_ctrl_step_ex(&pcap, 72, 0.0f, 38.0f, 3500, 30, ref11, eq_better) == RATE_ACT_HOLD);
+        assert(pcap.cap_probe_timer == 0);
+    }
+
     /* Adaptive cap (3): near-range upper rungs maintaining goodput must NOT lower soft_cap_rung */
     {
         rate_ctrl_state_t nr;

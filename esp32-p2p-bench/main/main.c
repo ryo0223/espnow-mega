@@ -12,6 +12,9 @@
 #include "esp_now.h"
 #include "fast_espnow.h"
 #include "soc/soc_caps.h"
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+#include "soc/usb_serial_jtag_struct.h"
+#endif
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -328,6 +331,12 @@ static void stats_task(void *arg) {
 #endif
 
 void app_main(void) {
+#if SOC_USB_SERIAL_JTAG_SUPPORTED && CONFIG_BENCH_USB_IGNORE_DTR_RTS_RESET
+    /* Volatile register (not eFuse): block host USB DTR/RTS reset/download glitches */
+    USB_SERIAL_JTAG.chip_rst.usb_uart_chip_rst_dis = 1;
+    USB_SERIAL_JTAG.config_update.config_update = 1;
+    ESP_LOGW(TAG, "USB-Serial-JTAG DTR/RTS auto-reset DISABLED (volatile; hold BOOT+RST to flash over USB)");
+#endif
     ota_mgr_init_boot_health();
     wifi_init_common();
 

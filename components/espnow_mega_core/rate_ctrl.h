@@ -54,7 +54,7 @@ typedef struct {
     uint8_t  cap_fail_cnt[RATE_CTRL_LADDER_LEN];    /* Consecutive probe/goodput-reversal failures per rung */
     uint16_t cap_probe_timer;                       /* Epochs remaining before re-probing soft_cap_rung + 1 */
     uint8_t  cap_backoff_stage;                     /* 0: 30 ep (15s), 1: 60 ep (30s), 2: 120 ep (60s) */
-    int      cap_snr_db;                            /* Effective SNR (dB) when soft cap was lowered/re-failed */
+    int      cap_snr_db;                            /* Max-power-equivalent SNR (dB) when soft cap was lowered/re-failed */
     float    cap_gp_mbps;                           /* Base rung EWMA goodput when soft cap was lowered/re-failed */
     uint8_t  cap_snr_improve_epochs;                /* Consecutive clean epochs with SNR >= cap_snr_db + 6 dB */
     uint8_t  cap_gp_recover_epochs;                 /* Consecutive clean epochs with goodput >= cap_gp_mbps * 1.25 */
@@ -89,6 +89,9 @@ void     rate_ctrl_set_max_rung(rate_ctrl_state_t *st, int max_rung);
 /* Re-arm fast ramp and reset adaptive cap state (e.g. after runtime channel retreat). */
 void     rate_ctrl_trigger_fast_ramp(rate_ctrl_state_t *st);
 
+/* Normalize observed SNR to max-power equivalent so TPC power changes do not trigger false cap SNR unlocks. */
+int      rate_ctrl_equiv_max_pwr_snr(int snr_db, int8_t tx_pwr_qdbm, int8_t max_pwr_qdbm);
+
 /*
  * Evaluate one 500 ms epoch with LGI-first ladder, fast startup ramp, fast-down /
  * slow-up hysteresis, exponential probe backoff, and learned adaptive upper-rung cap.
@@ -116,6 +119,15 @@ void     rate_ctrl_trigger_fast_ramp(rate_ctrl_state_t *st);
  * - Steady-state `SLOW_UP`: 4 consecutive clean epochs (PER < 2% AND eff_snr >= next.min_snr_db + 3 dB)
  *   when `probe_cooldown[next] == 0`. Never gated on ctrl_rtt_p95_us.
  */
+rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
+                                     int eff_snr_db,
+                                     float per_pct,
+                                     float goodput_mbps,
+                                     uint32_t ctrl_rtt_p95_us,
+                                     uint32_t ctrl_rtt_samples,
+                                     uint32_t ctrl_rtt_ref_us,
+                                     int cap_snr_db);
+
 rate_ctrl_action_t rate_ctrl_step(rate_ctrl_state_t *st,
                                   int eff_snr_db,
                                   float per_pct,

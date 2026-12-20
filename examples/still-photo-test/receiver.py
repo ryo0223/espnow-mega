@@ -284,8 +284,13 @@ def run_serial(args: argparse.Namespace) -> int:
         + (f", csv={csv_path}" if csv_path else "")
         + ")..."
     )
+    tools_dir = str(Path(__file__).resolve().parent.parent.parent / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from serial_safe import open_serial_safe
+
     try:
-        with serial.Serial(args.port, args.baud, timeout=0.2) as ser:
+        with open_serial_safe(args.port, baudrate=args.baud, timeout=0.2, serial_mod=serial) as ser:
             while True:
                 if deadline is not None and time.monotonic() >= deadline:
                     print("Host timeout reached; stopping.", flush=True)

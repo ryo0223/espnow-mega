@@ -147,9 +147,12 @@ def serial_reader(
     output_mp4: str | None,
     csv_path: str | None,
 ):
-    ser = serial.Serial(port, 115200, timeout=0.05)
-    ser.dtr = False
-    ser.rts = False
+    tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from serial_safe import open_serial_safe
+
+    ser = open_serial_safe(port, baudrate=115200, timeout=0.05, serial_mod=serial)
     buf = bytearray()
     frames = 0
     bytes_in = 0

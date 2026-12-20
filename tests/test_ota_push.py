@@ -270,8 +270,110 @@ def test_real_bins_if_present() -> None:
             assert info.chip_id == expected_chip, f"{rel}: got 0x{info.chip_id:04X}"
 
 
+def test_open_serial_safe_atomic_dtr_rts() -> None:
+    import serial_safe
+
+    events = []
+
+    class FakeSerial:
+        def __init__(self, *args, **kwargs):
+            assert not args and not kwargs, "Must not pass port to Serial() constructor"
+            self.port = None
+            self.baudrate = 9600
+            self.timeout = None
+            self.write_timeout = None
+            self.dsrdtr = False
+            self.rtscts = False
+            self._dtr_state = True
+            self._rts_state = True
+            self._opened = False
+
+        @property
+        def dtr(self):
+            return self._dtr_state
+
+        @dtr.setter
+        def dtr(self, val):
+            events.append(("dtr_setter", val))
+            self._dtr_state = val
+
+        @property
+        def rts(self):
+            return self._rts_state
+
+        @rts.setter
+        def rts(self, val):
+            events.append(("rts_setter", val))
+            self._rts_state = val
+
+        def open(self):
+            assert self._dtr_state is True and self._rts_state is True
+            self._opened = True
+            events.append(("open", self.port, self.baudrate))
+
+        def fileno(self):
+            return 42
+
+    class FakeSerialMod:
+        Serial = FakeSerial
+
+    class FakeTermios:
+        HUPCL = 0x0400
+        TCSANOW = 0
+        TIOCMGET = 0x5415
+        TIOCMSET = 0x5418
+        TIOCM_DTR = 0x002
+        TIOCM_RTS = 0x004
+
+        def __init__(self):
+            self.attrs = [0, 0, 0x0400 | 0x0030, 0, 0, 0, []]
+
+        def tcgetattr(self, fd):
+            assert fd == 42
+            return list(self.attrs)
+
+        def tcsetattr(self, fd, when, attrs):
+            assert fd == 42 and when == self.TCSANOW
+            self.attrs = list(attrs)
+            events.append(("tcsetattr_hupcl", bool(attrs[2] & self.HUPCL)))
+
+    class FakeFcntl:
+        def __init__(self):
+            self.modem_bits = 0x002 | 0x004 | 0x020  # DTR | RTS | CTS
+
+        def ioctl(self, fd, req, arg):
+            assert fd == 42
+            if req == FakeTermios.TIOCMGET:
+                return struct.pack("I", self.modem_bits)
+            if req == FakeTermios.TIOCMSET:
+                self.modem_bits = struct.unpack("I", arg)[0]
+                events.append(("tiocmset", self.modem_bits))
+                return struct.pack("I", self.modem_bits)
+            raise AssertionError(f"unexpected ioctl {req}")
+
+    ft = FakeTermios()
+    ff = FakeFcntl()
+    ser = serial_safe.open_serial_safe(
+        "/dev/ttyACM0",
+        baudrate=115200,
+        timeout=0.05,
+        write_timeout=5.0,
+        serial_mod=FakeSerialMod,
+        termios_mod=ft,
+        fcntl_mod=ff,
+    )
+    assert ser._opened is True
+    # Must NOT have called separate dtr/rts property setters
+    assert not any(e[0] in ("dtr_setter", "rts_setter") for e in events), events
+    # HUPCL must be cleared and DTR+RTS must be cleared atomically in one TIOCMSET
+    assert ("tcsetattr_hupcl", False) in events
+    assert ("tiocmset", 0x020) in events
+    assert ser._dtr_state is False and ser._rts_state is False
+
+
 def main() -> None:
     test_inspect_firmware_bytes()
+    test_open_serial_safe_atomic_dtr_rts()
     test_parse_host_response()
     test_push_firmware_binary_pipelined()
     test_push_firmware_binary_error_sends_abort()

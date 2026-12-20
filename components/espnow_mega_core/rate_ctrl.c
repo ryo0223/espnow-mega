@@ -200,7 +200,16 @@ static int cap_base_rung(const rate_ctrl_state_t *st) {
     return st->soft_cap_rung;
 }
 
-static void record_rung_cap_failure(rate_ctrl_state_t *st, int failed_rung, int eff_snr_db) {
+int rate_ctrl_equiv_max_pwr_snr(int snr_db, int8_t tx_pwr_qdbm, int8_t max_pwr_qdbm) {
+    if (tx_pwr_qdbm <= 0 || max_pwr_qdbm <= 0) {
+        return snr_db;
+    }
+    int delta_qdbm = (int)max_pwr_qdbm - (int)tx_pwr_qdbm;
+    int delta_db = (delta_qdbm >= 0) ? ((delta_qdbm + 2) / 4) : ((delta_qdbm - 2) / 4);
+    return snr_db + delta_db;
+}
+
+static void record_rung_cap_failure(rate_ctrl_state_t *st, int failed_rung, int cap_snr_db) {
     if (failed_rung <= 0 || failed_rung >= RATE_CTRL_LADDER_LEN) {
         return;
     }
@@ -222,7 +231,7 @@ static void record_rung_cap_failure(rate_ctrl_state_t *st, int failed_rung, int 
             st->cap_backoff_stage++;
         }
         st->cap_probe_timer = (uint16_t)(RATE_CAP_BASE_BACKOFF_EPOCHS << st->cap_backoff_stage);
-        st->cap_snr_db = eff_snr_db;
+        st->cap_snr_db = cap_snr_db;
         st->cap_gp_mbps = st->rung_ewma_mbps[cap_base_rung(st)];
         st->cap_snr_improve_epochs = 0U;
         st->cap_gp_recover_epochs = 0U;
@@ -240,7 +249,7 @@ static void record_rung_cap_failure(rate_ctrl_state_t *st, int failed_rung, int 
             st->soft_cap_rung = new_cap;
             st->cap_backoff_stage = 0U;
             st->cap_probe_timer = (uint16_t)RATE_CAP_BASE_BACKOFF_EPOCHS;
-            st->cap_snr_db = eff_snr_db;
+            st->cap_snr_db = cap_snr_db;
             st->cap_gp_mbps = st->rung_ewma_mbps[cap_base_rung(st)];
             st->cap_snr_improve_epochs = 0U;
             st->cap_gp_recover_epochs = 0U;
@@ -249,7 +258,7 @@ static void record_rung_cap_failure(rate_ctrl_state_t *st, int failed_rung, int 
                 st->cap_backoff_stage++;
             }
             st->cap_probe_timer = (uint16_t)(RATE_CAP_BASE_BACKOFF_EPOCHS << st->cap_backoff_stage);
-            st->cap_snr_db = eff_snr_db;
+            st->cap_snr_db = cap_snr_db;
             st->cap_gp_mbps = st->rung_ewma_mbps[cap_base_rung(st)];
             st->cap_snr_improve_epochs = 0U;
             st->cap_gp_recover_epochs = 0U;
@@ -289,13 +298,14 @@ static void update_rung_ewma(rate_ctrl_state_t *st, int rung, float goodput_mbps
     st->rung_ewma_age[rung] = 0U;
 }
 
-rate_ctrl_action_t rate_ctrl_step(rate_ctrl_state_t *st,
-                                  int eff_snr_db,
-                                  float per_pct,
-                                  float goodput_mbps,
-                                  uint32_t ctrl_rtt_p95_us,
-                                  uint32_t ctrl_rtt_samples,
-                                  uint32_t ctrl_rtt_ref_us) {
+rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
+                                     int eff_snr_db,
+                                     float per_pct,
+                                     float goodput_mbps,
+                                     uint32_t ctrl_rtt_p95_us,
+                                     uint32_t ctrl_rtt_samples,
+                                     uint32_t ctrl_rtt_ref_us,
+                                     int cap_snr_db) {
     int prev = st->rung;
     bool prev_ht40 = g_rate_ladder_meta[prev].is_ht40;
     bool was_probe = st->just_stepped_up;
@@ -323,7 +333,7 @@ rate_ctrl_action_t rate_ctrl_step(rate_ctrl_state_t *st,
     if (st->soft_cap_rung < st->max_rung && st->cap_probe_timer > 0U && !st->cap_probe_active) {
         st->cap_probe_timer--;
         bool unlock_now = (st->cap_probe_timer == 0U);
-        if (per_pct < RATE_UP_MAX_PER_PCT && eff_snr_db >= (st->cap_snr_db + RATE_CAP_SNR_UNLOCK_DB)) {
+        if (per_pct < RATE_UP_MAX_PER_PCT && cap_snr_db >= (st->cap_snr_db + RATE_CAP_SNR_UNLOCK_DB)) {
             st->cap_snr_improve_epochs++;
             if (st->cap_snr_improve_epochs >= RATE_CAP_SNR_UNLOCK_EPOCHS) {
                 unlock_now = true;
@@ -412,7 +422,7 @@ rate_ctrl_action_t rate_ctrl_step(rate_ctrl_state_t *st,
                 st->probe_fail_cnt[prev]++;
             }
             st->probe_cooldown[prev] = (uint8_t)(RATE_PROBE_BASE_COOLDOWN << (st->probe_fail_cnt[prev] - 1U));
-            record_rung_cap_failure(st, prev, eff_snr_db);
+            record_rung_cap_failure(st, prev, cap_snr_db);
             st->rung = next;
             st->clean_epochs = 0;
             st->gp_rev_epochs = 0;
@@ -505,7 +515,7 @@ rate_ctrl_action_t rate_ctrl_step(rate_ctrl_state_t *st,
             next = 4; /* HT20 MCS4L */
         }
         if (st->cap_probe_active) {
-            record_rung_cap_failure(st, prev, eff_snr_db);
+            record_rung_cap_failure(st, prev, cap_snr_db);
         }
         st->rung = next;
         st->clean_epochs = 0;
@@ -523,7 +533,7 @@ rate_ctrl_action_t rate_ctrl_step(rate_ctrl_state_t *st,
          */
         int next = (prev == RATE_CTRL_FIRST_HT40_RUNG) ? 4 : (prev - 1);
         if (st->cap_probe_active) {
-            record_rung_cap_failure(st, prev, eff_snr_db);
+            record_rung_cap_failure(st, prev, cap_snr_db);
         }
         st->rung = next;
         st->clean_epochs = 0;
@@ -560,7 +570,7 @@ rate_ctrl_action_t rate_ctrl_step(rate_ctrl_state_t *st,
                     st->probe_fail_cnt[prev]++;
                 }
                 st->probe_cooldown[prev] = (uint8_t)(RATE_PROBE_BASE_COOLDOWN << (st->probe_fail_cnt[prev] - 1U));
-                record_rung_cap_failure(st, prev, eff_snr_db);
+                record_rung_cap_failure(st, prev, cap_snr_db);
                 st->rung = next;
                 st->clean_epochs = 0;
                 st->gp_rev_epochs = 0;
@@ -608,7 +618,7 @@ rate_ctrl_action_t rate_ctrl_step(rate_ctrl_state_t *st,
             st->cap_probe_bad_epochs++;
             if (st->cap_probe_bad_epochs >= RATE_CAP_PROBE_MAX_BAD_EPOCHS && prev > 0) {
                 int next = (base_r >= 0 && base_r < prev) ? base_r : (prev - 1);
-                record_rung_cap_failure(st, prev, eff_snr_db);
+                record_rung_cap_failure(st, prev, cap_snr_db);
                 st->rung = next;
                 st->clean_epochs = 0;
                 st->gp_rev_epochs = 0;
@@ -743,6 +753,18 @@ rate_ctrl_action_t rate_ctrl_step(rate_ctrl_state_t *st,
     }
 
     return RATE_ACT_HOLD;
+}
+
+rate_ctrl_action_t rate_ctrl_step(rate_ctrl_state_t *st,
+                                  int eff_snr_db,
+                                  float per_pct,
+                                  float goodput_mbps,
+                                  uint32_t ctrl_rtt_p95_us,
+                                  uint32_t ctrl_rtt_samples,
+                                  uint32_t ctrl_rtt_ref_us) {
+    return rate_ctrl_step_ex(st, eff_snr_db, per_pct, goodput_mbps,
+                             ctrl_rtt_p95_us, ctrl_rtt_samples, ctrl_rtt_ref_us,
+                             eff_snr_db);
 }
 
 const char *rate_ctrl_action_name(rate_ctrl_action_t act) {

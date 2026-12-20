@@ -176,4 +176,15 @@ menu "P2P Benchmark Configuration"
             Optional RTC/LP GPIO (active-low) to wake the board early from idle deep sleep.
             ESP32-S3 GPIO0 (BOOT) is an RTC wake pin; ESP32-C6 BOOT (GPIO9) is not an LP wake
             pin (LP pins on C6 are GPIO0..7), so C6 defaults to -1 (timer wake + RST button).
+
+    config BENCH_USB_IGNORE_DTR_RTS_RESET
+        bool "Ignore USB-Serial-JTAG DTR/RTS auto-reset while firmware runs (volatile)"
+        default n
+        help
+            Sets USB_SERIAL_JTAG.chip_rst.usb_uart_chip_rst_dis=1 (+ config_update=1)
+            on boot so host serial open/close DTR/RTS glitches cannot reset the chip
+            or drop it into ROM download mode. This is a volatile register (NOT an
+            eFuse) cleared on power-cycle or RST. Keep disabled (n) if you want
+            automatic `idf.py flash` without pressing BOOT+RST; enable (y) on
+            unattended bench hosts and use BOOT+RST when USB flashing.
 endmenu

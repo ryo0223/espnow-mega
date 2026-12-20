@@ -1830,9 +1830,11 @@ static void tx_main_task(void *arg) {
 #endif
                 uint32_t ctrl_rtt_ref = rtt_gating_active ? rate_ctrl_ctrl_rtt_ref_us(prev_rung) : 0U;
                 float rc_gp_mbps = (esum.data_ok > 0U) ? (float)air_mbps : 0.0f;
-                rate_ctrl_action_t act = rate_ctrl_step(&rc_state, eff_snr, eff_per,
-                                                        rc_gp_mbps,
-                                                        pct.p95_us, pct.count, ctrl_rtt_ref);
+                int cap_snr_equiv = rate_ctrl_equiv_max_pwr_snr(eff_snr, tx_pwr, tx_tpc.max_pwr_qdbm);
+                rate_ctrl_action_t act = rate_ctrl_step_ex(&rc_state, eff_snr, eff_per,
+                                                           rc_gp_mbps,
+                                                           pct.p95_us, pct.count, ctrl_rtt_ref,
+                                                           cap_snr_equiv);
 #endif
 
                 if (act != RATE_ACT_HOLD) {

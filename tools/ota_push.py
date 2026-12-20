@@ -117,7 +117,13 @@ class SerialTransport:
             raise OtaPushError(
                 "pyserial is required for serial port access (pip install pyserial)"
             ) from exc
-        self._ser = serial.Serial(port, baudrate=baud, timeout=0.05, write_timeout=5.0)
+        tools_dir = str(Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from serial_safe import open_serial_safe
+        self._ser = open_serial_safe(
+            port, baudrate=baud, timeout=0.05, write_timeout=5.0, serial_mod=serial
+        )
         self._ser.reset_input_buffer()
         self._rx_buf = bytearray()
 

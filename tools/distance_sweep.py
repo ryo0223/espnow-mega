@@ -82,7 +82,12 @@ def iter_lines(port: str | None, baud: int, input_path: str | None, duration_s: 
 
     import serial  # deferred so offline --input mode works without pyserial
 
-    ser = serial.Serial(port, baud, timeout=0.2)
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from serial_safe import open_serial_safe
+
+    ser = open_serial_safe(port, baudrate=baud, timeout=0.2, serial_mod=serial)
     deadline = time.monotonic() + duration_s if duration_s > 0 else None
     try:
         while True:
