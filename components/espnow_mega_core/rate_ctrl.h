@@ -61,6 +61,7 @@ typedef struct {
     bool     cap_probe_active;                      /* True while evaluating rung > soft_cap_rung */
     uint8_t  cap_probe_good_epochs;                 /* Consecutive qualifying epochs during cap re-probe */
     uint8_t  cap_probe_bad_epochs;                  /* Consecutive non-qualifying epochs during cap re-probe */
+    bool     retry_regime_hint;                     /* One-shot link_obs LINK_OBS_RETRY hint for next step */
 } rate_ctrl_state_t;
 
 extern const rate_ctrl_rung_meta_t g_rate_ladder_meta[RATE_CTRL_LADDER_LEN];
@@ -94,6 +95,14 @@ void     rate_ctrl_trigger_fast_ramp(rate_ctrl_state_t *st);
 
 /* Normalize observed SNR to max-power equivalent so TPC power changes do not trigger false cap SNR unlocks. */
 int      rate_ctrl_equiv_max_pwr_snr(int snr_db, int8_t tx_pwr_qdbm, int8_t max_pwr_qdbm);
+
+/*
+ * Optional one-shot hint from link_obs: set true when the current epoch was classified
+ * as LINK_OBS_RETRY (airtime inflation >= 1.5x with low RTT or high HW retry ratio,
+ * excluding external CCA). Consumed by the next rate_ctrl_step/step_ex call to allow
+ * a reversible 1-epoch down-probe subject to down_probe_cooldown and probe_tax budget.
+ */
+void     rate_ctrl_note_retry_regime(rate_ctrl_state_t *st, bool retry_regime);
 
 /*
  * Evaluate one 500 ms epoch with LGI-first ladder, fast startup ramp, fast-down /

@@ -1025,6 +1025,53 @@ static void test_rate_ctrl(void) {
         assert(rate_ctrl_step(&dp_col, 46, 45.8f, 0.61f, 0, 0, ref11) == RATE_ACT_FAST_DOWN);
         assert(dp_col.rung == 9); /* Severe PER (>=35%) drops 11 -> 9, never up to 12 */
 
+        /* (G2) Candidate 3: RETRY-regime down-probe (link_obs LINK_OBS_RETRY hint):
+         * - CLEAN/CCA (retry_regime=false) never triggers down-probe when gp >= 0.50*nominal(dr)
+         * - 2 consecutive LINK_OBS_RETRY epochs trigger a reversible 1-ep down-probe
+         * - Lower rung win (>=95%) keeps lower rung & backs off upper rung
+         * - Lower rung loss reverts immediately & sets exponential down_probe_cooldown + tax */
+        {
+            rate_ctrl_state_t rdp;
+            rate_ctrl_init(&rdp, 9, true); /* HT40 MCS5L (dr=MCS4L nominal ~25.4M, 50%=12.7M) */
+            rate_ctrl_set_max_rung(&rdp, 9); /* Isolate down-probe behavior from steady-state SLOW_UP */
+            rdp.fast_ramp_epochs = 0;
+            uint32_t r9 = rate_ctrl_ctrl_rtt_ref_us(9);
+            uint32_t r8 = rate_ctrl_ctrl_rtt_ref_us(8);
+
+            for (int i = 0; i < 4; i++) {
+                rate_ctrl_note_retry_regime(&rdp, false);
+                assert(rate_ctrl_step(&rdp, 52, 0.0f, 15.8f, 3500, 28, r9) == RATE_ACT_HOLD);
+                assert(rdp.rung == 9 && !rdp.just_probed_down);
+            }
+
+            rate_ctrl_note_retry_regime(&rdp, true);
+            assert(rate_ctrl_step(&rdp, 52, 0.0f, 15.8f, 3500, 28, r9) == RATE_ACT_HOLD);
+            assert(rdp.rung == 9 && rdp.down_probe_epochs == 1);
+            rate_ctrl_note_retry_regime(&rdp, true);
+            assert(rate_ctrl_step(&rdp, 52, 0.0f, 15.8f, 3500, 28, r9) == RATE_ACT_FAST_DOWN);
+            assert(rdp.rung == 8 && rdp.just_probed_down && rdp.pre_probe_rung == 9);
+
+            assert(rate_ctrl_step(&rdp, 52, 0.0f, 20.5f, 3200, 28, r8) == RATE_ACT_HOLD);
+            assert(rdp.rung == 8 && rdp.probe_cooldown[9] == 8 && rdp.down_probe_cooldown[8] == 8);
+
+            rate_ctrl_state_t rdp2;
+            rate_ctrl_init(&rdp2, 9, true);
+            rate_ctrl_set_max_rung(&rdp2, 9);
+            rdp2.fast_ramp_epochs = 0;
+            rate_ctrl_note_retry_regime(&rdp2, true);
+            assert(rate_ctrl_step(&rdp2, 52, 0.0f, 16.0f, 3500, 28, r9) == RATE_ACT_HOLD);
+            rate_ctrl_note_retry_regime(&rdp2, true);
+            assert(rate_ctrl_step(&rdp2, 52, 0.0f, 16.0f, 3500, 28, r9) == RATE_ACT_FAST_DOWN);
+            assert(rdp2.rung == 8 && rdp2.just_probed_down);
+            assert(rate_ctrl_step(&rdp2, 52, 0.0f, 11.0f, 3500, 28, r8) == RATE_ACT_SLOW_UP);
+            assert(rdp2.rung == 9 && rdp2.last_was_probe_revert);
+            assert(rdp2.down_probe_fail_cnt[9] == 1 && rdp2.down_probe_cooldown[9] == 8);
+            assert(rdp2.probe_tax_debt_mbps > 0.0f && !rdp2.retry_regime_hint);
+            rate_ctrl_note_retry_regime(&rdp2, true);
+            assert(rate_ctrl_step(&rdp2, 52, 0.0f, 16.0f, 3500, 28, r9) == RATE_ACT_HOLD);
+            assert(rdp2.rung == 9);
+        }
+
         /* (H) Robust HT20 up-probe under 0%-PER CCA jitter (espnow-b4-300 L16-17: MCS3L 6.36M -> MCS4L 5.13M)
          *     must NOT revert on mild 19% CCA dip, while severe >35% collapse still reverts. */
         rate_ctrl_state_t h20p;

@@ -1813,6 +1813,17 @@ static void tx_main_task(void *arg) {
 #endif
                     );
                 }
+                uint32_t hw_rty = 0U, hw_cnt = 0U;
+                hw_debug_stats_peek_tx_retry(&hw_rty, &hw_cnt);
+                uint32_t obs_rtt_ref = rtt_gating_active ? rate_ctrl_ctrl_rtt_ref_us(prev_rung) : 0U;
+                link_obs_t obs = link_obs_compute(
+                    prev_rung, esum.data_ok, esum.data_fail,
+                    (now > epoch_us) ? (uint64_t)(now - epoch_us) : 0ULL,
+                    eff_per,
+                    rtt_gating_active ? pct.p50_us : 0U,
+                    rtt_gating_active ? pct.count : 0U,
+                    obs_rtt_ref,
+                    hw_rty, hw_cnt);
 #if defined(CONFIG_BENCH_FIXED_RUNG) && (CONFIG_BENCH_FIXED_RUNG >= 0)
                 (void)rtt_gating_active;
                 rate_ctrl_action_t act = RATE_ACT_HOLD;
@@ -1829,6 +1840,7 @@ static void tx_main_task(void *arg) {
                 uint32_t ctrl_rtt_ref = rtt_gating_active ? rate_ctrl_ctrl_rtt_ref_us(prev_rung) : 0U;
                 float rc_gp_mbps = (esum.data_ok > 0U) ? (float)air_mbps : 0.0f;
                 int cap_snr_equiv = rate_ctrl_equiv_max_pwr_snr(eff_snr, tx_pwr, tx_tpc.max_pwr_qdbm);
+                rate_ctrl_note_retry_regime(&rc_state, obs.regime == LINK_OBS_RETRY);
                 rate_ctrl_action_t act = rate_ctrl_step_ex(&rc_state, eff_snr, eff_per,
                                                            rc_gp_mbps,
                                                            pct.p95_us, pct.count, ctrl_rtt_ref,
@@ -1949,17 +1961,6 @@ static void tx_main_task(void *arg) {
                 epoch_send_other = 0;
                 epoch_last_err = ESP_OK;
 
-                uint32_t hw_rty = 0U, hw_cnt = 0U;
-                hw_debug_stats_peek_tx_retry(&hw_rty, &hw_cnt);
-                uint32_t obs_rtt_ref = rtt_gating_active ? rate_ctrl_ctrl_rtt_ref_us(prev_rung) : 0U;
-                link_obs_t obs = link_obs_compute(
-                    prev_rung, esum.data_ok, esum.data_fail,
-                    (now > epoch_us) ? (uint64_t)(now - epoch_us) : 0ULL,
-                    eff_per,
-                    rtt_gating_active ? pct.p50_us : 0U,
-                    rtt_gating_active ? pct.count : 0U,
-                    obs_rtt_ref,
-                    hw_rty, hw_cnt);
                 /* Adapt RTT probe cadence (10 Hz anomaly/warmup -> 4 Hz -> 2 Hz clean steady state) */
                 cur_probe_interval_us = (int64_t)rtt_probe_ctrl_update(
                     &rtt_probe_ctrl, obs.regime, eff_per, (rc_state.rung != prev_rung),

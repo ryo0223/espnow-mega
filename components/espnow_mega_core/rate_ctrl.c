@@ -181,6 +181,7 @@ void rate_ctrl_trigger_fast_ramp(rate_ctrl_state_t *st) {
     st->cap_probe_active = false;
     st->cap_probe_good_epochs = 0;
     st->cap_probe_bad_epochs = 0;
+    st->retry_regime_hint = false;
     memset(st->probe_cooldown, 0, sizeof(st->probe_cooldown));
     memset(st->probe_fail_cnt, 0, sizeof(st->probe_fail_cnt));
     memset(st->down_probe_cooldown, 0, sizeof(st->down_probe_cooldown));
@@ -201,6 +202,11 @@ static int cap_base_rung(const rate_ctrl_state_t *st) {
         return RATE_HT20_ROBUST_BASE_RUNG;
     }
     return st->soft_cap_rung;
+}
+
+void rate_ctrl_note_retry_regime(rate_ctrl_state_t *st, bool retry_regime) {
+    if (!st) return;
+    st->retry_regime_hint = retry_regime;
 }
 
 int rate_ctrl_equiv_max_pwr_snr(int snr_db, int8_t tx_pwr_qdbm, int8_t max_pwr_qdbm) {
@@ -317,6 +323,8 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
     if (st->fast_ramp_epochs > 0U) {
         st->fast_ramp_epochs--;
     }
+    bool retry_hint = st->retry_regime_hint;
+    st->retry_regime_hint = false;
     st->just_stepped_up = false;
     st->just_probed_down = false;
     st->last_was_probe_revert = false;
@@ -658,7 +666,9 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
         int dr = step_down_target(prev);
         bool dr_fresh = (st->rung_ewma_mbps[dr] > RATE_GP_MIN_REF_MBPS) &&
                         (st->rung_ewma_age[dr] <= RATE_EWMA_MAX_AGE_EPOCHS);
-        if (!dr_fresh && (goodput_mbps < rate_ctrl_nominal_mbps(dr) * RATE_DOWN_PROBE_EFF_RATIO)) {
+        bool eff_under = !dr_fresh && (goodput_mbps < rate_ctrl_nominal_mbps(dr) * RATE_DOWN_PROBE_EFF_RATIO);
+        bool retry_under = retry_hint && (st->probe_tax_debt_mbps <= 0.0f);
+        if (eff_under || retry_under) {
             st->down_probe_epochs++;
             if (st->down_probe_epochs >= RATE_DOWN_PROBE_EPOCHS_REQ) {
                 st->pre_probe_rung = prev;
@@ -718,7 +728,7 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
                          (st->rung_ewma_mbps[prev] <= RATE_GP_MIN_REF_MBPS) ||
                          (goodput_mbps >= st->rung_ewma_mbps[prev] * RATE_PROBE_GP_REGRESS_RATIO);
         int req_clean = in_fast_ramp ? RATE_FAST_RAMP_CLEAN_EPOCHS : RATE_UP_CLEAN_EPOCHS;
-        if (cooldown_ok && per_pct < RATE_UP_MAX_PER_PCT && snr_ok) {
+        if (cooldown_ok && per_pct < RATE_UP_MAX_PER_PCT && snr_ok && !retry_hint) {
             if (st->clean_epochs < req_clean) {
                 st->clean_epochs++;
             }
