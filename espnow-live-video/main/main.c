@@ -620,16 +620,36 @@ static void camera_tx_task(void *arg) {
         uint32_t frames_sent = 0;
         uint32_t stale_drops = 0;
         uint64_t bytes_sent = 0;
+        uint32_t max_frame_bytes = 0;
+        uint32_t epoch_rx_drops = 0;
+        uint32_t epoch_early_fec_drops = 0;
+        uint32_t epoch_rx_fec_rec = 0;
+        uint32_t epoch_rx_c_ok = 0;
+        uint32_t epoch_rx_c_lost = 0;
         int64_t last_log = esp_timer_get_time();
         int64_t next_pace_us = last_log;
 
         while (1) {
+            if (ota_service_is_busy()) {
+                atomic_store_explicit(&s_inflight, 0, memory_order_release);
+                vTaskDelay(pdMS_TO_TICKS(20));
+                int64_t ota_now = esp_timer_get_time();
+                last_fb_rx_us = ota_now;
+                last_log = ota_now;
+                continue;
+            }
             camera_fb_t *fb = esp_camera_fb_get();
             if (!fb) {
                 vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
             }
-            if (fb->len > 0 && fb->len <= VID_MAX_FRAME_BYTES) {
+            if (fb->len > max_frame_bytes) {
+                max_frame_bytes = (uint32_t)fb->len;
+            }
+            if (fb->len > VID_MAX_FRAME_BYTES) {
+                /* Oversized JPEG exceeds buffer ceiling: count as stale drop so vid_adapt raises Q */
+                stale_drops++;
+            } else if (fb->len > 0) {
                 int64_t frame_start_us = esp_timer_get_time();
                 int64_t deadline_us = frame_start_us + ((int64_t)CONFIG_VIDEO_FRAME_DEADLINE_MS * 1000LL);
                 uint32_t tx_ts_ms = (uint32_t)(frame_start_us / 1000LL);
@@ -917,20 +937,29 @@ static void camera_tx_task(void *arg) {
                 }
 #endif
 
-                fec_adapt_update(&fec_st, per_pct, s_tx_fb.rx_frames_dropped,
-                                 s_tx_fb.rx_fec_recovered, adaptive_fec);
+                uint32_t rem_rx_drops = (epoch_rx_drops > epoch_early_fec_drops)
+                    ? (epoch_rx_drops - epoch_early_fec_drops) : 0U;
+                fec_adapt_update(&fec_st, per_pct, rem_rx_drops,
+                                 epoch_rx_fec_rec, adaptive_fec);
 
-                async_log_info(TAG, "CAM TX [%s Ch%u %s Q%d RS(%u,%u)D%u]: %lu FPS (stale=%lu) | %.2f Mbps | PER=%.1f%% | pwr=%.1fdBm | rx_fps=%.1f fec=%u reasm_p95=%ums",
+                async_log_info(TAG, "CAM TX [%s Ch%u %s Q%d RS(%u,%u)D%u]: %lu FPS (stale=%lu, f=%.1f/%.1fKB) | %.2f Mbps | PER=%.1f%% | pwr=%.1fdBm | rx_fps=%.1f fec=%lu reasm_p95=%ums",
                                g_rate_ladder_meta[prev_rung].name, cur_ch,
                          vid_adapt_tier_name(vid_st.tier), vid_st.jpeg_quality,
                          (unsigned)fec_st.fec_k, (unsigned)fec_st.fec_m, (unsigned)fec_st.interleave,
                          (unsigned long)frames_sent, (unsigned long)stale_drops,
+                         avg_frame_bytes / 1024.0f, max_frame_bytes / 1024.0f,
                          mbps, per_pct, tx_pwr / 4.0f,
-                         s_tx_fb.rx_fps_x10 / 10.0f, (unsigned)s_tx_fb.rx_fec_recovered,
+                         s_tx_fb.rx_fps_x10 / 10.0f, (unsigned long)epoch_rx_fec_rec,
                          (unsigned)rx_p95_ms);
                 frames_sent = 0;
                 stale_drops = 0;
                 bytes_sent = 0;
+                max_frame_bytes = 0;
+                epoch_rx_drops = 0;
+                epoch_early_fec_drops = 0;
+                epoch_rx_fec_rec = 0;
+                epoch_rx_c_ok = 0;
+                epoch_rx_c_lost = 0;
                 last_log = now;
             }
         }

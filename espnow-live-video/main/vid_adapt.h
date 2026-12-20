@@ -14,9 +14,31 @@ typedef enum {
     VID_TIER_FHD = 2, /* 1920x1080 close-range high detail */
 } vid_res_tier_t;
 
+/*
+ * Transport-budget frame-size targets (derived from ~5.7 Mbps / ~710 KB/s USB-Serial-JTAG
+ * CDC ceiling at ~25 FPS = ~28 KB/frame budget, with an 18..28 KB deadband to prevent Q hunting):
+ * - Above HI (28 KB avg) or SPIKE (48 KB max): increase Q (more compression) so USB/RX
+ *   double-buffer does not stall (>70 ms writes drop incoming frames and collapse FPS).
+ * - Below LO (18 KB avg and <36 KB max) on a clean link: decrease Q (better visual quality).
+ */
+#define VID_ADAPT_TARGET_FRAME_LO_B     18000U
+#define VID_ADAPT_TARGET_FRAME_HI_B     28000U
+#define VID_ADAPT_SEVERE_FRAME_AVG_B    40000U
+#define VID_ADAPT_SPIKE_FRAME_B         48000U
+#define VID_ADAPT_SEVERE_SPIKE_FRAME_B  60000U
+#define VID_ADAPT_IMPROVE_MAX_FRAME_B   36000U
+
+/* High-budget (flash recording) frame-size targets: lift USB 5.7 Mbps cap while staying safely below 104 KB buffer */
+#define VID_ADAPT_REC_FRAME_LO_B        36000U
+#define VID_ADAPT_REC_FRAME_HI_B        64000U
+#define VID_ADAPT_REC_SEVERE_AVG_B      84000U
+#define VID_ADAPT_REC_SPIKE_FRAME_B     88000U
+#define VID_ADAPT_REC_SEVERE_SPIKE_B    96000U
+#define VID_ADAPT_REC_IMPROVE_MAX_B     72000U
+
 typedef struct {
     vid_res_tier_t tier;
-    int            jpeg_quality;      /* OV2640/OV3660: lower = better quality (12..28) */
+    int            jpeg_quality;      /* OV2640/OV3660: lower = better quality (12..36) */
     int            q_min;
     int            q_max;
     int            bad_epochs;
@@ -40,6 +62,34 @@ void vid_adapt_init(vid_adapt_state_t *st, vid_res_tier_t init_tier, int init_qu
  * - `stale_drops`: number of stale frames aborted/dropped in this epoch
  * - `tx_rung`: current rate ladder index (0..7)
  */
+/*
+ * Frame-size-aware closed-loop video quality & resolution controller.
+ * - `avg_frame_bytes`: mean JPEG size in the 500 ms epoch (0 if unavailable/no frames)
+ * - `max_frame_bytes`: largest JPEG size in the 500 ms epoch (0 if unavailable)
+ */
+/*
+ * Full frame-size-aware controller with optional high-budget mode (e.g. RX flash recording).
+ * When `high_budget` is true, USB 28 KB frame limits are lifted to VID_ADAPT_REC_* and
+ * resolution tier downgrade is inhibited (preserving 1080p during recording).
+ */
+vid_adapt_action_t vid_adapt_update_mode(vid_adapt_state_t *st,
+                                         float per_pct,
+                                         uint16_t rx_fps_x10,
+                                         uint32_t stale_drops,
+                                         int tx_rung,
+                                         uint32_t avg_frame_bytes,
+                                         uint32_t max_frame_bytes,
+                                         bool high_budget);
+
+vid_adapt_action_t vid_adapt_update_ex(vid_adapt_state_t *st,
+                                       float per_pct,
+                                       uint16_t rx_fps_x10,
+                                       uint32_t stale_drops,
+                                       int tx_rung,
+                                       uint32_t avg_frame_bytes,
+                                       uint32_t max_frame_bytes);
+
+/* Backward-compatible wrapper (equivalent to avg_frame_bytes=0, max_frame_bytes=0). */
 vid_adapt_action_t vid_adapt_update(vid_adapt_state_t *st,
                                     float per_pct,
                                     uint16_t rx_fps_x10,
