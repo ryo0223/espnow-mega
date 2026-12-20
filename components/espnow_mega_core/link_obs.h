@@ -62,6 +62,47 @@ link_obs_t link_obs_compute(int rung,
 
 const char *link_obs_regime_name(link_obs_regime_t r);
 
+/*
+ * Dynamic control RTT probe cadence (QUIC ACK Frequency style):
+ * - ACTIVE  (10 Hz / 100 ms): startup warmup (6 epochs = 3 s), post-retreat, or any anomaly
+ *   (rate step, PER >= 1.0%, non-CLEAN regime, or ctrl_rtt p95 > 2 * ref).
+ * - RELAXED ( 4 Hz / 250 ms): after 4 consecutive clean epochs (keeps >= 12 samples / 3 s
+ *   window for chan_retreat and link_obs).
+ * - QUIET   ( 2 Hz / 500 ms): after 12 consecutive clean epochs (keeps >= 6 samples / 3 s
+ *   window >= LINK_OBS_MIN_RTT_SAMPLES=3 so sudden CCA/RETRY inflation immediately snaps
+ *   back to ACTIVE 10 Hz).
+ */
+#define RTT_PROBE_ACTIVE_US        100000U /* 10 Hz */
+#define RTT_PROBE_RELAXED_US       250000U /*  4 Hz */
+#define RTT_PROBE_QUIET_US         500000U /*  2 Hz */
+#define RTT_PROBE_WARMUP_EPOCHS    6U      /* 3.0 s initial 10 Hz fill */
+#define RTT_PROBE_RELAXED_EPOCHS   4U      /* 2.0 s clean -> 4 Hz */
+#define RTT_PROBE_QUIET_EPOCHS     12U     /* 6.0 s clean -> 2 Hz */
+#define RTT_PROBE_CLEAN_PER_PCT    1.0f    /* PER >= 1.0% snaps back to 10 Hz */
+
+typedef enum {
+    RTT_PROBE_MODE_ACTIVE  = 0, /* 10 Hz (100 ms) */
+    RTT_PROBE_MODE_RELAXED = 1, /*  4 Hz (250 ms) */
+    RTT_PROBE_MODE_QUIET   = 2, /*  2 Hz (500 ms) */
+} rtt_probe_mode_t;
+
+typedef struct {
+    rtt_probe_mode_t mode;
+    uint8_t          warmup_epochs;
+    uint8_t          clean_epochs;
+} rtt_probe_ctrl_t;
+
+void        rtt_probe_ctrl_init(rtt_probe_ctrl_t *st);
+void        rtt_probe_ctrl_reset(rtt_probe_ctrl_t *st);
+uint32_t    rtt_probe_ctrl_interval_us(const rtt_probe_ctrl_t *st);
+uint32_t    rtt_probe_ctrl_update(rtt_probe_ctrl_t *st,
+                                  link_obs_regime_t regime,
+                                  float per_pct,
+                                  bool rate_changed,
+                                  uint32_t ctrl_rtt_p95_us,
+                                  uint32_t ctrl_rtt_ref_us);
+const char *rtt_probe_mode_name(rtt_probe_mode_t m);
+
 #ifdef __cplusplus
 }
 #endif

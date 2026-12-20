@@ -27,6 +27,7 @@
 #include "rate_ctrl.h"
 #include "tx_tpc.h"
 #include "rt_cfg.h"
+#include "async_log.h"
 
 #if CONFIG_VIDEO_ROLE_TX
 #include "esp_camera.h"
@@ -498,6 +499,7 @@ static void camera_tx_task(void *arg) {
              rt_cfg_format_ch(fixed_ch, ch_s, sizeof(ch_s)),
              ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
     rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, fixed_ch);
+    async_log_start();
 
     while (1) {
         /* 1. NAN-style channel scan (skipped when runtime fixed_ch > 0) */
@@ -890,8 +892,8 @@ static void camera_tx_task(void *arg) {
                 fec_adapt_update(&fec_st, per_pct, s_tx_fb.rx_frames_dropped,
                                  s_tx_fb.rx_fec_recovered, adaptive_fec);
 
-                ESP_LOGI(TAG, "CAM TX [%s Ch%u %s Q%d RS(%u,%u)D%u]: %lu FPS (stale=%lu) | %.2f Mbps | PER=%.1f%% | pwr=%.1fdBm | rx_fps=%.1f fec=%u reasm_p95=%ums",
-                         g_rate_ladder_meta[prev_rung].name, cur_ch,
+                async_log_info(TAG, "CAM TX [%s Ch%u %s Q%d RS(%u,%u)D%u]: %lu FPS (stale=%lu) | %.2f Mbps | PER=%.1f%% | pwr=%.1fdBm | rx_fps=%.1f fec=%u reasm_p95=%ums",
+                               g_rate_ladder_meta[prev_rung].name, cur_ch,
                          vid_adapt_tier_name(vid_st.tier), vid_st.jpeg_quality,
                          (unsigned)fec_st.fec_k, (unsigned)fec_st.fec_m, (unsigned)fec_st.interleave,
                          (unsigned long)frames_sent, (unsigned long)stale_drops,

@@ -70,10 +70,13 @@ bool     rate_ctrl_rung_is_ht40(int rung);
 bool     rate_ctrl_rung_is_64qam(int rung);
 
 /*
- * Rung-scaled TX inflight watermarks:
- * - rung >= 3 (HT20 MCS3L..HT40 MCS7S): 16 / 6 (full pipelining for 18-35+ Mbps)
- * - rung 1..2 (HT20 MCS1L..MCS2L):       8 / 3 (avoids TX starvation while bounding FIFO)
- * - rung 0    (HT20 MCS0L):              4 / 2 (avoids 25-40 ms FIFO bloat at 6.5 Mbps)
+ * Rung-scaled TX inflight watermarks (~4-6 ms MAC HW queue floor across all rungs
+ * to absorb single-core task preemption without starving the radio, while bounding
+ * FIFO latency and staying well within TX_BUFFER_NUM >= 32 across bench/video/still):
+ * - rung >= 8 (HT40 MCS4L..MCS7S): 20 / 12 (~3.8-5.5 ms floor, 8-pkt refill burst)
+ * - rung 3..7 (HT20 MCS3L..MCS7L): 16 /  8 (~4.1-6.8 ms floor)
+ * - rung 1..2 (HT20 MCS1L..MCS2L):  8 /  4 (~4.2-5.4 ms floor)
+ * - rung 0    (HT20 MCS0L):         4 /  2 (avoids 25-40 ms FIFO bloat at 6.5 Mbps)
  */
 void     rate_ctrl_watermarks(int rung, int *high_wm, int *low_wm);
 

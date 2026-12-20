@@ -100,12 +100,15 @@ bool rate_ctrl_rung_is_64qam(int rung) {
 
 void rate_ctrl_watermarks(int rung, int *high_wm, int *low_wm) {
     int hi, lo;
-    if (rung >= 3) {
+    if (rung >= RATE_CTRL_FIRST_HT40_RUNG) {
+        hi = 20;
+        lo = 12;
+    } else if (rung >= 3) {
         hi = 16;
-        lo = 6;
+        lo = 8;
     } else if (rung >= 1) {
         hi = 8;
-        lo = 3;
+        lo = 4;
     } else {
         hi = 4;
         lo = 2;

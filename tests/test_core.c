@@ -18,6 +18,7 @@
 #include "remote_cfg.h"
 #include "idle_sleep.h"
 #include "ota_proto.h"
+#include "async_log.h"
 #include "tx_probe_acct.h"
 #include "vid_adapt.h"
 #include "vid_pacing.h"
@@ -363,16 +364,16 @@ static void test_rate_ctrl(void) {
         assert(leg.rung == 7);
     }
 
-    /* Rung-scaled watermarks: 16/6 (3..12), 8/3 (1..2), 4/2 (0) */
+    /* Rung-scaled watermarks: 20/12 (HT40 8..12), 16/8 (HT20 3..7), 8/4 (1..2), 4/2 (0) */
     {
         int hi = 0, lo = 0;
-        rate_ctrl_watermarks(12, &hi, &lo); assert(hi == 16 && lo == 6);
-        rate_ctrl_watermarks( 8, &hi, &lo); assert(hi == 16 && lo == 6);
-        rate_ctrl_watermarks( 7, &hi, &lo); assert(hi == 16 && lo == 6);
-        rate_ctrl_watermarks( 3, &hi, &lo); assert(hi == 16 && lo == 6);
-        rate_ctrl_watermarks( 2, &hi, &lo); assert(hi ==  8 && lo == 3);
-        rate_ctrl_watermarks( 1, &hi, &lo); assert(hi ==  8 && lo == 3);
-        rate_ctrl_watermarks( 0, &hi, &lo); assert(hi ==  4 && lo == 2);
+        rate_ctrl_watermarks(12, &hi, &lo); assert(hi == 20 && lo == 12);
+        rate_ctrl_watermarks( 8, &hi, &lo); assert(hi == 20 && lo == 12);
+        rate_ctrl_watermarks( 7, &hi, &lo); assert(hi == 16 && lo ==  8);
+        rate_ctrl_watermarks( 3, &hi, &lo); assert(hi == 16 && lo ==  8);
+        rate_ctrl_watermarks( 2, &hi, &lo); assert(hi ==  8 && lo ==  4);
+        rate_ctrl_watermarks( 1, &hi, &lo); assert(hi ==  8 && lo ==  4);
+        rate_ctrl_watermarks( 0, &hi, &lo); assert(hi ==  4 && lo ==  2);
     }
 
     /* 5m field regression (MCS2 startup collapse must NEVER skip MCS1 to MCS0) */
@@ -439,8 +440,8 @@ static void test_rate_ctrl(void) {
     rate_ctrl_state_t st;
     rate_ctrl_init(&st, 10, true); /* HT40 MCS6L */
     st.fast_ramp_epochs = 0;
-    uint32_t ref10 = rate_ctrl_ctrl_rtt_ref_us(10); /* 16*380 + 2000 = 8080 */
-    assert(ref10 == 8080);
+    uint32_t ref10 = rate_ctrl_ctrl_rtt_ref_us(10); /* 20*380 + 2000 = 9600 */
+    assert(ref10 == 9600);
 
     /* Fast-down on high PER (>= 15%) from HT40 MCS6L(10) -> HT40 MCS5L(9) */
     rate_ctrl_action_t a = rate_ctrl_step(&st, 45, 18.0f, 0.0f, 3000, 30, ref10);
@@ -3090,6 +3091,101 @@ static void test_idle_sleep(void) {
     assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_DISABLED);
 }
 
+static void test_async_log_ring(void) {
+    async_log_ring_t r;
+    async_log_ring_init(&r);
+    assert(async_log_ring_count(&r) == 0U && r.dropped == 0U);
+
+    char out[ASYNC_LOG_LINE_MAX];
+    assert(!async_log_ring_pop(&r, out, sizeof(out)));
+
+    /* Fill all ASYNC_LOG_RING_SLOTS slots; next push drops cleanly without blocking or corrupting */
+    for (uint32_t i = 0; i < ASYNC_LOG_RING_SLOTS; i++) {
+        char msg[32];
+        snprintf(msg, sizeof(msg), "line-%lu\n", (unsigned long)i);
+        assert(async_log_ring_push(&r, msg));
+    }
+    assert(async_log_ring_count(&r) == ASYNC_LOG_RING_SLOTS && r.dropped == 0U);
+    assert(!async_log_ring_push(&r, "overflow\n"));
+    assert(r.dropped == 1U && async_log_ring_count(&r) == ASYNC_LOG_RING_SLOTS);
+
+    /* FIFO order preserved across wrap-around */
+    for (uint32_t i = 0; i < 4U; i++) {
+        char expect[32];
+        snprintf(expect, sizeof(expect), "line-%lu\n", (unsigned long)i);
+        assert(async_log_ring_pop(&r, out, sizeof(out)));
+        assert(strcmp(out, expect) == 0);
+    }
+    assert(async_log_ring_count(&r) == ASYNC_LOG_RING_SLOTS - 4U);
+    for (uint32_t i = 0; i < 4U; i++) {
+        assert(async_log_ring_push(&r, "wrap\n"));
+    }
+    assert(async_log_ring_count(&r) == ASYNC_LOG_RING_SLOTS);
+    for (uint32_t i = 4U; i < ASYNC_LOG_RING_SLOTS; i++) {
+        char expect[32];
+        snprintf(expect, sizeof(expect), "line-%lu\n", (unsigned long)i);
+        assert(async_log_ring_pop(&r, out, sizeof(out)));
+        assert(strcmp(out, expect) == 0);
+    }
+    for (uint32_t i = 0; i < 4U; i++) {
+        assert(async_log_ring_pop(&r, out, sizeof(out)));
+        assert(strcmp(out, "wrap\n") == 0);
+    }
+    assert(async_log_ring_count(&r) == 0U);
+}
+
+static void test_rtt_probe_ctrl(void) {
+    rtt_probe_ctrl_t st;
+    rtt_probe_ctrl_init(&st);
+    assert(st.mode == RTT_PROBE_MODE_ACTIVE && rtt_probe_ctrl_interval_us(&st) == RTT_PROBE_ACTIVE_US);
+
+    /* 1. Startup warmup (6 clean epochs) holds 10 Hz (100 ms) */
+    for (uint32_t i = 0; i < RTT_PROBE_WARMUP_EPOCHS; i++) {
+        uint32_t iv = rtt_probe_ctrl_update(&st, LINK_OBS_CLEAN, 0.0f, false, 3500U, 8400U);
+        assert(iv == RTT_PROBE_ACTIVE_US && st.mode == RTT_PROBE_MODE_ACTIVE);
+    }
+
+    /* 2. 4 clean epochs after warmup -> RELAXED 4 Hz (250 ms) */
+    for (uint32_t i = 0; i < RTT_PROBE_RELAXED_EPOCHS - 1U; i++) {
+        assert(rtt_probe_ctrl_update(&st, LINK_OBS_CLEAN, 0.2f, false, 3500U, 8400U) == RTT_PROBE_ACTIVE_US);
+    }
+    assert(rtt_probe_ctrl_update(&st, LINK_OBS_CLEAN, 0.2f, false, 3500U, 8400U) == RTT_PROBE_RELAXED_US);
+    assert(st.mode == RTT_PROBE_MODE_RELAXED);
+
+    /* 3. Reaching 12 clean epochs -> QUIET 2 Hz (500 ms) */
+    for (uint32_t i = RTT_PROBE_RELAXED_EPOCHS; i < RTT_PROBE_QUIET_EPOCHS - 1U; i++) {
+        assert(rtt_probe_ctrl_update(&st, LINK_OBS_CLEAN, 0.0f, false, 3500U, 8400U) == RTT_PROBE_RELAXED_US);
+    }
+    assert(rtt_probe_ctrl_update(&st, LINK_OBS_CLEAN, 0.0f, false, 3500U, 8400U) == RTT_PROBE_QUIET_US);
+    assert(st.mode == RTT_PROBE_MODE_QUIET && strcmp(rtt_probe_mode_name(st.mode), "2Hz") == 0);
+
+    /* 4. Any anomaly (RETRY/CCA regime, PER >= 1%, rate change, or RTT p95 > 2*ref) snaps back to 10 Hz */
+    assert(rtt_probe_ctrl_update(&st, LINK_OBS_CCA, 0.0f, false, 15000U, 8400U) == RTT_PROBE_ACTIVE_US);
+    assert(st.mode == RTT_PROBE_MODE_ACTIVE && st.clean_epochs == 0U);
+
+    /* Re-enter RELAXED then snap back on rate_changed */
+    for (uint32_t i = 0; i < RTT_PROBE_RELAXED_EPOCHS; i++) {
+        rtt_probe_ctrl_update(&st, LINK_OBS_CLEAN, 0.0f, false, 3500U, 8400U);
+    }
+    assert(st.mode == RTT_PROBE_MODE_RELAXED);
+    assert(rtt_probe_ctrl_update(&st, LINK_OBS_CLEAN, 0.0f, true, 3500U, 8400U) == RTT_PROBE_ACTIVE_US);
+    assert(st.mode == RTT_PROBE_MODE_ACTIVE);
+
+    /* Snap back on PER >= 1.0% and on elevated RTT p95 > 2*ref */
+    for (uint32_t i = 0; i < RTT_PROBE_RELAXED_EPOCHS; i++) {
+        rtt_probe_ctrl_update(&st, LINK_OBS_CLEAN, 0.0f, false, 3500U, 8400U);
+    }
+    assert(rtt_probe_ctrl_update(&st, LINK_OBS_CLEAN, 1.0f, false, 3500U, 8400U) == RTT_PROBE_ACTIVE_US);
+    for (uint32_t i = 0; i < RTT_PROBE_RELAXED_EPOCHS; i++) {
+        rtt_probe_ctrl_update(&st, LINK_OBS_CLEAN, 0.0f, false, 3500U, 8400U);
+    }
+    assert(rtt_probe_ctrl_update(&st, LINK_OBS_CLEAN, 0.0f, false, 16801U, 8400U) == RTT_PROBE_ACTIVE_US);
+
+    /* Reset restores full warmup at 10 Hz */
+    rtt_probe_ctrl_reset(&st);
+    assert(st.mode == RTT_PROBE_MODE_ACTIVE && st.warmup_epochs == RTT_PROBE_WARMUP_EPOCHS);
+}
+
 int main(void) {
     test_fec_rs2_block(8, 256);
     test_fec_rs2_block(10, 197);
@@ -3099,6 +3195,8 @@ int main(void) {
     test_rate_ctrl();
     test_tx_tpc();
     test_link_obs();
+    test_async_log_ring();
+    test_rtt_probe_ctrl();
     test_rt_cfg();
     test_ota_proto();
     test_remote_cfg();

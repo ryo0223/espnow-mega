@@ -13,6 +13,7 @@
 #include "remote_cfg.h"
 #include "idle_sleep.h"
 #include "ota_mgr.h"
+#include "async_log.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -1584,6 +1585,9 @@ static void tx_main_task(void *arg) {
 #endif
         int64_t last_probe_us = epoch_us;
         uint32_t probe_nonce = 0;
+        rtt_probe_ctrl_t rtt_probe_ctrl;
+        rtt_probe_ctrl_init(&rtt_probe_ctrl);
+        int64_t cur_probe_interval_us = (int64_t)rtt_probe_ctrl_interval_us(&rtt_probe_ctrl);
         s_tx.last_fb_us = epoch_us;
         bool rcfg_was_paused = false;
 
@@ -1710,10 +1714,10 @@ static void tx_main_task(void *arg) {
             }
 
             int64_t now = esp_timer_get_time();
-            /* Non-draining 16-byte nonce-correlated control RTT PING every 100 ms (10 Hz, gated on inflight < high_wm):
+            /* Non-draining 16-byte nonce-correlated control RTT PING (adaptive 2/4/10 Hz, gated on inflight < high_wm):
              * Sent to broadcast peer (FF:FF:FF:FF:FF:FF) so tx_send_cb separates it 1:1
              * by destination MAC without stopping or draining the unicast data pipeline. */
-            if (peer_rtt_probe && (now - last_probe_us >= RTT_PROBE_INTERVAL_US) &&
+            if (peer_rtt_probe && (now - last_probe_us >= cur_probe_interval_us) &&
                 atomic_load_explicit(&s_tx.inflight, memory_order_acquire) < high_wm) {
                 last_probe_us = now;
                 probe_nonce++;
@@ -1927,6 +1931,8 @@ static void tx_main_task(void *arg) {
                     tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
                     tx_pwr = tx_tpc_current(&tx_tpc);
                     rate_ctrl_trigger_fast_ramp(&rc_state);
+                    rtt_probe_ctrl_reset(&rtt_probe_ctrl);
+                    cur_probe_interval_us = (int64_t)rtt_probe_ctrl_interval_us(&rtt_probe_ctrl);
                     ESP_LOGW(TAG, "TX runtime channel retreat (%s): Ch %u -> Ch %u (sec=%u, switch#%lu)",
                              chan_retreat_reason_name(retreat.last_reason),
                              old_ch, cur_ch, (unsigned)cur_sec, (unsigned long)retreat.switch_count);
@@ -1960,6 +1966,11 @@ static void tx_main_task(void *arg) {
                     rtt_gating_active ? pct.count : 0U,
                     obs_rtt_ref,
                     hw_rty, hw_cnt);
+                /* Adapt RTT probe cadence (10 Hz anomaly/warmup -> 4 Hz -> 2 Hz clean steady state) */
+                cur_probe_interval_us = (int64_t)rtt_probe_ctrl_update(
+                    &rtt_probe_ctrl, obs.regime, eff_per, (rc_state.rung != prev_rung),
+                    rtt_gating_active ? pct.p95_us : 0U, obs_rtt_ref);
+
                 char obs_str[40];
                 if (obs.has_hw_retry) {
                     snprintf(obs_str, sizeof(obs_str), "air=%.2fx(%s,rty=%.0f%%)",
@@ -1971,54 +1982,55 @@ static void tx_main_task(void *arg) {
 
                 const char *bw_str = g_rate_ladder_meta[prev_rung].is_ht40 ? "HT40" : "HT20";
                 const char *act_str = rate_ctrl_action_name(act);
+                /* Non-blocking async telemetry so USB-Serial-JTAG TX FIFO never stalls the TX refill loop */
 #if CONFIG_BENCH_TX_BROADCAST
                 if (rc_state.rung != prev_rung) {
-                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | raw=%.1f%% pace=%luus %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s->%s | %s",
-                             cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
-                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
-                             use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
-                             (unsigned long)recov_epoch, raw_drop_pct, (unsigned long)bcast_pace_us,
-                             send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str,
-                             g_rate_ladder_meta[rc_state.rung].name, obs_str);
+                    async_log_info(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | raw=%.1f%% pace=%luus %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s->%s | %s",
+                                   cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
+                                   (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
+                                   use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
+                                   (unsigned long)recov_epoch, raw_drop_pct, (unsigned long)bcast_pace_us,
+                                   send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str,
+                                   g_rate_ladder_meta[rc_state.rung].name, obs_str);
                 } else {
-                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | raw=%.1f%% pace=%luus %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s | %s",
-                             cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
-                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
-                             use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
-                             (unsigned long)recov_epoch, raw_drop_pct, (unsigned long)bcast_pace_us,
-                             send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str, obs_str);
+                    async_log_info(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | raw=%.1f%% pace=%luus %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s | %s",
+                                   cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
+                                   (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
+                                   use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
+                                   (unsigned long)recov_epoch, raw_drop_pct, (unsigned long)bcast_pace_us,
+                                   send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str, obs_str);
                 }
 #else
                 if (rc_state.rung != prev_rung) {
-                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s->%s | %s",
-                             cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
-                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
-                             use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
-                             (unsigned long)recov_epoch,
-                             (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
-                             (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
-                             (unsigned long)pct.count, send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str,
-                             g_rate_ladder_meta[rc_state.rung].name, obs_str);
+                    async_log_info(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s->%s | %s",
+                                   cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
+                                   (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
+                                   use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
+                                   (unsigned long)recov_epoch,
+                                   (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
+                                   (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
+                                   (unsigned long)pct.count, send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str,
+                                   g_rate_ladder_meta[rc_state.rung].name, obs_str);
                 } else {
-                    ESP_LOGI(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s | %s",
-                             cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
-                             (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
-                             use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
-                             (unsigned long)recov_epoch,
-                             (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
-                             (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
-                             (unsigned long)pct.count, send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str, obs_str);
+                    async_log_info(TAG, "TX [Ch %u %s] %5.2f Mbps | ok=%4lu fail=%2lu (%.1f%%) | fec=%u/%uD%u(rec=%lu) | probe=%lu/%lu | ctrl_rtt p50/95/99=%lu/%lu/%luus (n=%lu) | %s | snr=%ddB(r=%d,nf=%d) | pwr=%.1fdBm | %s | %s",
+                                   cur_ch, g_rate_ladder_meta[prev_rung].name, disp_mbps,
+                                   (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
+                                   use_fec ? fec_adapt.fec_k : 0U, use_fec ? fec_adapt.fec_m : 0U, use_fec ? fec_adapt.interleave : 0U,
+                                   (unsigned long)recov_epoch,
+                                   (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
+                                   (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
+                                   (unsigned long)pct.count, send_err_str, eff_snr, (int)last_rssi, (int)last_nf, tx_pwr / 4.0f, act_str, obs_str);
                 }
 #endif
 
-                printf("CSV,%lld,%u,%s,%s,%.3f,%lu,%lu,%.2f,%lu,%lu,%lu,%d,%d,%.2f,%s,%lu,%lu,%.2f,%s\n",
-                       (long long)(now / 1000), cur_ch, bw_str,
-                       g_rate_ladder_meta[prev_rung].name, disp_mbps,
-                       (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
-                       (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
-                       (int)last_rssi, eff_snr, tx_pwr / 4.0f, act_str,
-                       (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
-                       obs.air_infl, link_obs_regime_name(obs.regime));
+                async_log_printf("CSV,%lld,%u,%s,%s,%.3f,%lu,%lu,%.2f,%lu,%lu,%lu,%d,%d,%.2f,%s,%lu,%lu,%.2f,%s\n",
+                                 (long long)(now / 1000), cur_ch, bw_str,
+                                 g_rate_ladder_meta[prev_rung].name, disp_mbps,
+                                 (unsigned long)esum.data_ok, (unsigned long)esum.data_fail, eff_per,
+                                 (unsigned long)pct.p50_us, (unsigned long)pct.p95_us, (unsigned long)pct.p99_us,
+                                 (int)last_rssi, eff_snr, tx_pwr / 4.0f, act_str,
+                                 (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
+                                 obs.air_infl, link_obs_regime_name(obs.regime));
 
                 epoch_us = now;
             }
@@ -2100,6 +2112,7 @@ void fast_espnow_start_tx(const uint8_t peer_mac[6]) {
              rt_cfg_format_ch(s_tx.fixed_ch, ch_s, sizeof(ch_s)),
              ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
     rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, s_tx.fixed_ch);
+    async_log_start();
     hw_debug_stats_init();
     ESP_ERROR_CHECK(esp_now_init());
 #ifdef CONFIG_BENCH_RETRY_COUNTER_ZERO
