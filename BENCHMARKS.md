@@ -1,6 +1,6 @@
 # `fast_espnow` Verified Test & Benchmark Results
 
-> **Release Scope (`v0.0.4`):** Section 1 & Section 2 include verified **`v0.0.4` (2026-12-20)**, **`v0.0.3` (2026-12-19)**, and **`v0.0.2` (2026-12-18)** benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling `v0.0.2` intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_BENCH_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`.
+> **Release Scope (`v0.0.4`):** Section 1 & Section 2 include verified **`v0.0.4` (2026-12-20)**, **`v0.0.3` (2026-12-19)**, and **`v0.0.2` (2026-12-18)** benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Most video recordings in Section 3 are from `v0.0.1` (FEC-off); the dynamic-Q retest, still-photo, and flash-recording rows are `v0.0.4` (2026-12-20); enabling `v0.0.2` intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_BENCH_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`.
 
 All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified Wi-Fi binary blobs or kernel patches) using:
 - **Seeed XIAO ESP32-C6** (`BASE MAC 10:bd:a3:xx:xx:xx`, `GPIO3=0` RF switch enable, `GPIO14=1` external u.FL antenna unless noted)
@@ -51,6 +51,10 @@ All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified 
 | **1 m Unicast (Adaptive)** | **`v0.0.4`** | `Ch 13` fixed, uncapped adaptive, `60 s` | **`33.16 Mbps`** | `31.75 Mbps` | **`45.48 Mbps`** | `HT40 MCS7S`, `fail=0`, `air=0.80x` |
 | **5 m Unicast (Adaptive)** | **`v0.0.4`** | `Ch 13` fixed, uncapped adaptive, `60 s` | **`30.11 Mbps`** | `31.49 Mbps` | **`36.23 Mbps`** | Uncapped adaptive (no manual `MAX_RUNG` cap) |
 | **ESP-NOW OTA (C6 USB → S3 RX)** | **`v0.0.4`** | Binary pipelined (`1440 B`, AIMD, 64 KB block pre-erase) | **`224.8 KB/s`** | — | — | `813,472 B` verified & committed in `3.53 s` |
+| **1 m Unicast (Auto Channel)** | **`v0.0.4`** | Auto channel (selected Ch 13), uncapped adaptive, `5 min` | **`33.16 Mbps`** | `33.93 Mbps` | **`41.92 Mbps`** | Zero channel-retreat false-fires |
+| **1 m Unicast (FEC Early Recovery)** | **`v0.0.4`** | Ch 13, bench-unicast FEC early recovery, `5 min` | **`33.00 Mbps`** | — | — | Boundary-environment insurance; no stable-link gain vs auto-channel run |
+| **1 m Unicast (Pipeline Watermarks)** | **`v0.0.4`** | Ch 13, larger TX watermarks + async log + dynamic RTT probe, `5 min` | **`32.31 Mbps`** | `32.34 Mbps` | **`41.35 Mbps`** | Mid-run environmental collapse (min `0.80 Mbps`); same-condition `MCS7S` `35.06 → 36.39 Mbps` (`+1.33 Mbps`) |
+| **1 m Unicast (Candidates 3+4 + Chan Fix)** | **`v0.0.4`** | Ch 13 fixed, C6 TX USB → S3 RX power-only, `60 s` | **`28.42 Mbps`** | `29.03 Mbps` | **`31.79 Mbps`** | `MCS5L` residence, `CLEAN` regime; candidate 3 RETRY down-probe not triggered in clean regime |
 
 - **Same-day 1 m progression (`2026-12-20`, Ch 13 fixed, `60 s`, uncapped adaptive):** `26.23 Mbps` → `29.21 Mbps` (rung-scoped TPC Stage 1) → `31.22 Mbps` (ratio-based unicast FEC bypass return) → `33.16 Mbps` (`build-wake2`).
 
@@ -94,6 +98,9 @@ S3 Sense Camera TX (`GPIO14=1` u.FL) → C6 USB-Serial/JTAG RX Bridge → ThinkP
 | **VGA (`640×480` MJPEG, desk)** | `28–30 FPS` on S3 TX | `234 frames` in `10.01s` (**`23.4 FPS`** avg, **`27.6 FPS / 3.95 Mbps`** peak) | Desk | [`espnow-live-video/live_test.mp4`](espnow-live-video/live_test.mp4) (`801 KB`) |
 | **1080p (`1920×1080` MJPEG, desk)** | **`23 FPS / 12.47 Mbps`** (`ok=1087, fail=0`) | `72 frames` in `10.08s` (**`7.1 FPS`** avg, **`7.7 FPS / 5.76 Mbps`** peak)* | Desk | [`espnow-live-video/live_1080p.mp4`](espnow-live-video/live_1080p.mp4) |
 | **1080p (`1920×1080` MJPEG, 5 m)** | — | `36 frames` in `10.46s` (**`3.4 FPS / 2.53 Mbps`** avg, **`8.2 FPS / 4.84 Mbps`** peak)† | **`-41` to `-62 dBm`** (Ch 11) | [`espnow-live-video/live_5m.mp4`](espnow-live-video/live_5m.mp4) & [`live_5m.jpg`](espnow-live-video/live_5m.jpg) |
+| **Dynamic-Q retest (`640×480` MJPEG, ~1 m, Ch 13)** | — | `749 frames` in `30.2 s` (**`24.8 FPS`**, ~`3.3 Mbps`) | Desk | `v0.0.4`; frame-size feedback stabilised FPS by stepping down to VGA |
+| **Still photos (QXGA JPEG, ~1 m, Ch 13)** | — | 3 photos, ~`79.6 KB` each, `51–60 ms`/photo (**`10.9–12.8 Mbps`**) | Desk | `v0.0.4` |
+| **Flash burst recording (`640×480`, ~1 m, Ch 13)** | — | `46 frames` in `3.04 s` (**`15.1 FPS` / `2.70 Mbps`**) recorded to C6 flash | Desk | `v0.0.4`, `CONFIG_VIDEO_FLASH_REC=y` (default off, removable); overwrites inactive OTA slot (rollback lost), erased after dump |
 
 *\*Desk 1080p host recording FPS is bounded by the ESP32-C6's ~5.7 Mbps USB-Serial/JTAG CDC ceiling; over-the-air `fast_espnow` carried 23 FPS / 12.47 Mbps with 0 drops.*
 *†At 5 m (`2.53 Mbps` avg), host FPS is primarily bounded by wireless link rate variation and 2.4 GHz interference (`RSSI -41` to `-62 dBm`), rather than the ~5.7 Mbps USB-Serial/JTAG ceiling.*

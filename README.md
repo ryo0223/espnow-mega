@@ -12,6 +12,7 @@ Connectionless, **100% stock-firmware** Wi-Fi P2P transport & zero-router live v
   - **13-Rung LGI-First Adaptive Rate Control** (`HT20 MCS0L..7L` + `HT40 MCS4L..7S`) with learned soft cap, bidirectional goodput down-probe, 10% probe-tax accounting, dip-guard, and `HT20 MCS4L..7L -> HT40 MCS4L` shortcut
   - **Coordinated Near-Range TPC (`tx_tpc`, `CONFIG_ESPNOW_MEGA_TPC=y`)** reducing both TX and RX into `13–15 dBm` with EWMA smoothing and 12 dB hysteresis to prevent near-range saturation
   - **Gilbert-Elliott** burst-loss telemetry
+- **Shared OTA, feedback & console (v0.0.4):** shared `ota_service` across bench/video/still, unlinked WAIT heartbeats, candidate 3 RETRY-regime reversible down-probe, candidate 4 RX immediate feedback on burst loss, and direct-write console replies (visible under `ESP_LOG_NONE`).
 - **Zero-AP Live HD Video:** Demonstrated `1080p` MJPEG at **`23 FPS / 12.47 Mbps` over the air (`0` drops)** at desk range, and 5 m live streaming (`3.4 FPS` avg / `8.2 FPS` peak).
 
 ## Benchmark Summary
@@ -28,6 +29,10 @@ Full details, logs, and recorded artifacts are compiled in [`BENCHMARKS.md`](BEN
 | **`fast_espnow` `v0.0.4` Unicast (1 m, Ch 13 fixed, uncapped adaptive, 60 s)** | **`33.16 Mbps` avg / `45.48 Mbps` max** *(after 15 s: `31.75 Mbps`)* | **`51.0×` avg** |
 | **`fast_espnow` `v0.0.4` Unicast (5 m, Ch 13 fixed, uncapped adaptive, 60 s)** | **`30.11 Mbps` avg / `36.23 Mbps` max** *(after 15 s: `31.49 Mbps`)* | **`46.3×` avg** |
 | **`fast_espnow` `v0.0.4` ESP-NOW OTA (C6 USB → S3 RX, AIMD binary)** | **`224.8 KB/s`** *(`813,472 B` in `3.53 s`)* | — |
+| **`fast_espnow` `v0.0.4` Unicast (1 m, auto channel, 5 min)** | **`33.16 Mbps` avg** *(auto-selected Ch 13)* | **`51.0×` avg** |
+| **`fast_espnow` `v0.0.4` Unicast (1 m, FEC early recovery, 5 min)** | **`33.00 Mbps` avg** | **`50.8×` avg** |
+| **`fast_espnow` `v0.0.4` Unicast (1 m, pipeline watermarks, 5 min)** | **`32.31 Mbps` avg** *(mid-run environmental collapse; same-condition `MCS7S` `+1.33 Mbps`)* | **`49.7×` avg** |
+| **`fast_espnow` `v0.0.4` Unicast (1 m, Ch 13, candidates 3+4 + chan fix, 60 s)** | **`28.42 Mbps` avg / `31.79 Mbps` max** *(after 15 s: `29.03 Mbps`, `MCS5L`, `CLEAN`; candidate 3 not triggered in clean regime)* | **`43.7×` avg** |
 | **`fast_espnow` `v0.0.3` Unicast (5 m, Ch 13, capped `HT40 MCS5L`)** | **`31.72 Mbps` avg / `35.68 Mbps` max** | **`48.8×` avg / `54.9×` peak** |
 | **`fast_espnow` `v0.0.3` Unicast (5 m, Ch 13, learned-cap 5 min)** | **`21.39 Mbps` avg** | **`32.9×` avg** |
 | **`fast_espnow` `v0.0.3` Unicast (1 m, Ch 13, coordinated TPC)** | **`17.07 – 17.56 Mbps` avg** | **`26.3× – 27.0×` avg** |
@@ -38,10 +43,13 @@ Full details, logs, and recorded artifacts are compiled in [`BENCHMARKS.md`](BEN
 ### Live Video Tests (`espnow-live-video`)
 - **VGA (`640×480` MJPEG, desk):** `28–30 FPS` S3 TX → `23.4 FPS` avg / `27.6 FPS` (`3.95 Mbps`) recorded ([`live_test.mp4`](espnow-live-video/live_test.mp4))
 - **1080p (`1920×1080` MJPEG, desk):** **`23 FPS / 12.47 Mbps`** over the air (`0` drops) → `7.1 FPS` avg / `5.76 Mbps` recorded over C6 USB-Serial/JTAG ([`live_1080p.mp4`](espnow-live-video/live_1080p.mp4))
+- **Dynamic-Q retest (`640×480` MJPEG, ~1 m, Ch 13):** `749 frames` in `30.2 s` (**`24.8 FPS`**, ~`3.3 Mbps`); frame-size feedback (18–28 KB target, USB budget) stabilised FPS by stepping resolution down to VGA.
+- **Still photos (QXGA JPEG, ~1 m, Ch 13):** 3 photos, ~`79.6 KB` each, `51–60 ms` per photo (**`10.9–12.8 Mbps`**).
+- **Flash burst recording (`CONFIG_VIDEO_FLASH_REC`, default off, removable):** `3 s` clip recorded to C6 flash — `46 frames`, **`15.1 FPS` / `2.70 Mbps`**, `640×480`. Recording reuses the inactive OTA slot, so the rollback image is overwritten (rollback lost until next OTA/USB flash); erase after dump (`tools/video_flash_dump.py`).
 - **1080p (`1920×1080` MJPEG, 5 m):** `3.4 FPS` avg (`8.2 FPS / 4.84 Mbps` peak, `RSSI -41` to `-62 dBm`, wireless-link-bound) ([`live_5m.mp4`](espnow-live-video/live_5m.mp4), [`live_5m.jpg`](espnow-live-video/live_5m.jpg))
 
 ## Project Layout
-- [`components/espnow_mega_core/`](components/espnow_mega_core/) — Shared ESP-IDF component (`rate_ctrl`, `chan_select`, `fec_rs2`, `bench_fec`, `vid_pacing`, `tx_tpc`, `link_obs`, `rt_cfg`, `remote_cfg`, `idle_sleep`, `ota_proto`, `ota_mgr`, `hw_debug_stats`) used by bench, video, and still-photo modes.
+- [`components/espnow_mega_core/`](components/espnow_mega_core/) — Shared ESP-IDF component (`rate_ctrl`, `chan_select`, `fec_rs2`, `bench_fec`, `vid_pacing`, `tx_tpc`, `link_obs`, `rt_cfg`, `remote_cfg`, `idle_sleep`, `ota_proto`, `ota_mgr`, `ota_service`, `rx_fb_trig`, `hw_debug_stats`) used by bench, video, and still-photo modes.
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Complete compiled benchmark tables, 5 m tests, video recordings, and verification results.
 - [`esp32-p2p-bench/`](esp32-p2p-bench/) — Benchmark firmware & [`fast_espnow.h`](esp32-p2p-bench/main/fast_espnow.h) / [`fast_espnow.c`](esp32-p2p-bench/main/fast_espnow.c) transport module.
 - [`espnow-live-video/`](espnow-live-video/) — Zero-AP live camera TX (XIAO ESP32S3 Sense) + USB RX Bridge (XIAO ESP32C6) + [`viewer.py`](espnow-live-video/viewer.py) (web viewer & MP4 recorder).
@@ -164,6 +172,13 @@ This project uses only unmodified stock Espressif ESP-IDF Wi-Fi / ESP-NOW APIs a
 ## Changelog
 
 ### v0.0.4 (2026-12-20)
+- **Shared OTA Service & WAIT Heartbeats (`ota_service`):** Unified ESP-NOW OTA send/receive across bench, video, and still (OTA partitions, 4 MB flash, rollback confirmation in all three apps); unlinked video/still RX emit periodic WAIT heartbeats that stop on link-up or during OTA, preserving binary framing.
+- **Video Dynamic-Q (`vid_adapt`):** Frame-size feedback with an 18–28 KB target deadband matched to the C6 USB-Serial/JTAG CDC budget; sustained excess raises JPEG Q and steps resolution down, sustained small clean frames lower Q and may step back up. Retest: `24.8 FPS` at `640×480` (~`3.3 Mbps`, 30.2 s).
+- **Candidate 3 — RETRY-Regime Down-Probe (`rate_ctrl`):** After 2 consecutive `RETRY`-regime epochs, a reversible 1-rung down-probe is tried and adopted only if measured goodput holds (≥95%); otherwise it reverts with exponential cooldown charged to the probe-tax budget. Not triggered in the clean-regime bench run (`28.42 Mbps` avg, `CLEAN`).
+- **Candidate 4 — RX Immediate Feedback (`rx_fb_trig`):** Burst loss above the app threshold (bench: 8 packets; video: 1 frame) wakes an immediate FEEDBACK (100 ms minimum interval) instead of waiting for the steady 500 ms epoch; bench TX escalates FEC mid-epoch.
+- **Console Reply Fix (`rt_cfg`, `ota_mgr`):** Console replies (`chan`, `ota status`, `help`, …) are written directly to USB-Serial/JTAG, so they remain visible under `ESP_LOG_NONE` in video RX; normal no-command output stays silent.
+- **Flash Burst Recording (`vid_flash_rec`, `CONFIG_VIDEO_FLASH_REC` default off):** Optional, removable 3 s recording to C6 flash (inactive OTA slot fallback — rollback image overwritten, erase after dump via `tools/video_flash_dump.py`). Measured: `46 frames`, `15.1 FPS`, `2.70 Mbps`, `640×480`.
+- **Capfix, FEC Early Recovery & Pipeline:** TX-power-corrected soft-cap SNR comparison plus DTR/RTS-safe serial open (`tools/serial_safe.py`); bench-unicast FEC early recovery after rate downshift (`33.00 Mbps` avg, 5 min, 1 m); larger TX watermarks, async logging, and dynamic RTT-probe rate (`32.31 Mbps` avg with a mid-run environmental collapse; same-condition `MCS7S` `+1.33 Mbps`). Auto channel selection picked Ch 13 at `33.16 Mbps` avg (5 min, 1 m).
 - **Fast Pipelined ESP-NOW OTA (`ota_proto`, `ota_mgr`, `tools/ota_push.py`):** Added binary serial framing (`OTB1`), `1,440 B` chunks, AIMD sliding-window pipelining (default `W=4`, ceiling `16`), 64 KB flash block pre-erase, 4 KB aligned write staging, and full-partition SHA-256 verification with dual-slot rollback (`813,472 B` in `3.53 s` = `224.8 KB/s`).
 - **Runtime & Remote Config over ESP-NOW (`rt_cfg`, `remote_cfg`):** Added NVS-backed serial console commands (`chan`, `role`, `peer`, `sleep`, `ota`, `reboot`) and symmetric TX ↔ RX `remote <show|chan|role|sleep|reboot>` control packets at 6 Mbps ctrl-rate.
 - **Idle Deep Sleep (`idle_sleep`):** Added NVS-persisted idle deep sleep (`sleep <10..3600|off>`) with `15 s` sleep / `6 s` RF (`15 s` USB) wake-window duty cycle, console grace window (`60 s`), and zero hot-path overhead.
