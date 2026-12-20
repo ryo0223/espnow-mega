@@ -1,6 +1,6 @@
 # `fast_espnow` Verified Test & Benchmark Results
 
-> **Release Scope (`v0.0.3`):** Section 1 & Section 2 include verified **`v0.0.3` (2026-12-19)** and **`v0.0.2` (2026-12-18)** benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling `v0.0.2` intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_BENCH_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`.
+> **Release Scope (`v0.0.4`):** Section 1 & Section 2 include verified **`v0.0.4` (2026-12-20)**, **`v0.0.3` (2026-12-19)**, and **`v0.0.2` (2026-12-18)** benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling `v0.0.2` intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_BENCH_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`.
 
 All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified Wi-Fi binary blobs or kernel patches) using:
 - **Seeed XIAO ESP32-C6** (`BASE MAC 10:bd:a3:xx:xx:xx`, `GPIO3=0` RF switch enable, `GPIO14=1` external u.FL antenna unless noted)
@@ -41,6 +41,20 @@ All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified 
 
 ---
 
+
+### `v0.0.4` Verified Benchmarks (2026-12-20, HW Debug Stats OFF)
+
+`esp32-p2p-bench` — C6 TX (USB, external u.FL `GPIO14=1`) → S3 RX (power-only, external u.FL), 2.4 GHz JP `Ch 13` fixed (`CONFIG_FIXED_CHANNEL=13`), uncapped adaptive rate control + TPC + adaptive FEC, `1,470 B` ESP-NOW v2.0, `CONFIG_BENCH_HW_STATS_DEBUG=n`, `60 s` runs (`build-wake2` = `9030598` + idle-sleep wake fix):
+
+| Scenario | Firmware | Channel / Config | Average | After 15 s | Peak / Max | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **1 m Unicast (Adaptive)** | **`v0.0.4`** | `Ch 13` fixed, uncapped adaptive, `60 s` | **`33.16 Mbps`** | `31.75 Mbps` | **`45.48 Mbps`** | `HT40 MCS7S`, `fail=0`, `air=0.80x` |
+| **5 m Unicast (Adaptive)** | **`v0.0.4`** | `Ch 13` fixed, uncapped adaptive, `60 s` | **`30.11 Mbps`** | `31.49 Mbps` | **`36.23 Mbps`** | Uncapped adaptive (no manual `MAX_RUNG` cap) |
+| **ESP-NOW OTA (C6 USB → S3 RX)** | **`v0.0.4`** | Binary pipelined (`1440 B`, AIMD, 64 KB block pre-erase) | **`224.8 KB/s`** | — | — | `813,472 B` verified & committed in `3.53 s` |
+
+- **Same-day 1 m progression (`2026-12-20`, Ch 13 fixed, `60 s`, uncapped adaptive):** `26.23 Mbps` → `29.21 Mbps` (rung-scoped TPC Stage 1) → `31.22 Mbps` (ratio-based unicast FEC bypass return) → `33.16 Mbps` (`build-wake2`).
+
+---
 
 ### `v0.0.3` Verified Benchmarks (2026-12-19, HW Debug Stats OFF)
 

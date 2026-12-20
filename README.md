@@ -1,10 +1,10 @@
-# Zero-AP High-Throughput ESP-NOW v2.0 & Live Video (`fast_espnow` v0.0.3)
+# Zero-AP High-Throughput ESP-NOW v2.0 & Live Video (`fast_espnow` v0.0.4)
 
 Connectionless, **100% stock-firmware** Wi-Fi P2P transport & zero-router live video streaming on **ESP32-C6 / ESP32-S3** (ESP-IDF v5.4.5).
 
 ## Key Highlights
 - **No router, no SoftAP, no Wi-Fi firmware patches:** Runs on unmodified stock Espressif `esp_wifi` / `esp_now` v2.0 libraries.
-- **`31.72 Mbps` avg / `35.68 Mbps` peak at 5 m** (`v0.0.3` Ch 13 capped `HT40 MCS5L`), **`21.39 Mbps` 5-min avg** with learned adaptive cap, **`17.07–17.56 Mbps` avg at 1 m** with coordinated TPC (`13 dBm`), and **`30.91–31.05 Mbps` avg at desk** (`v0.0.2` Ch 6; up to `42.64 Mbps` broadcast peak — **48×+ avg** vs default ESP-NOW v2.0's `0.65 Mbps`).
+- **`33.16 Mbps` avg / `45.48 Mbps` max at 1 m** and **`30.11 Mbps` avg / `36.23 Mbps` max at 5 m** (`v0.0.4` Ch 13 fixed, uncapped adaptive, `60 s`, `HW_STATS=n` — **46×–51× avg** vs default ESP-NOW v2.0's `0.65 Mbps`), plus **`224.8 KB/s` ESP-NOW OTA** (`813,472 B` in `3.53 s`, AIMD pipelined binary transfer).
 - **Self-negotiating PHY & MAC layer:**
   - **Shared Core (`components/espnow_mega_core/`)** unified across `esp32-p2p-bench`, `espnow-live-video`, and `examples/still-photo-test`
   - **Multi-Pass Airtime & 802.11e/k BSS Load Channel Selection** (`2 × 120 ms/ch` across JP Ch 1/6/11/12/13, zero Ch 12/13 band-edge penalty) + **CCA-starvation-aware runtime channel retreat** (triggers on PER, RTT p50 inflation, goodput collapse, or low ok-rate)
@@ -18,13 +18,16 @@ Connectionless, **100% stock-firmware** Wi-Fi P2P transport & zero-router live v
 
 Full details, logs, and recorded artifacts are compiled in [`BENCHMARKS.md`](BENCHMARKS.md).
 
-> **Release `v0.0.3` Benchmarks (2026-12-19):** Verified `v0.0.3` measurements below use `CONFIG_BENCH_HW_STATS_DEBUG=n` (keep HW debug stats OFF during benchmarking as enabling them drops 5 m throughput to `1.4–1.8 Mbps`). Live video recordings are from `v0.0.1` (FEC-off).
+> **Release `v0.0.4` Benchmarks (2026-12-20):** Verified `v0.0.4` and `v0.0.3` measurements below use `CONFIG_BENCH_HW_STATS_DEBUG=n` (keep HW debug stats OFF during benchmarking as enabling them drops 5 m throughput to `1.4–1.8 Mbps`). Live video recordings are from `v0.0.1` (FEC-off).
 
 | Test | Throughput | Speedup vs Default v2.0 |
 | :--- | :--- | :--- |
 | Default ESP-NOW v1.0 (`1M`, `250 B`, `q=1`) | `0.47 Mbps` | `0.7×` |
 | Default ESP-NOW v2.0 (`1M`, `1,470 B`, `q=1`) | `0.65 Mbps` | `1.0×` *(baseline)* |
 | SoftAP + UDP (lwIP, `HT40`) | `14.43 – 16.77 Mbps` | `22× – 26×` |
+| **`fast_espnow` `v0.0.4` Unicast (1 m, Ch 13 fixed, uncapped adaptive, 60 s)** | **`33.16 Mbps` avg / `45.48 Mbps` max** *(after 15 s: `31.75 Mbps`)* | **`51.0×` avg** |
+| **`fast_espnow` `v0.0.4` Unicast (5 m, Ch 13 fixed, uncapped adaptive, 60 s)** | **`30.11 Mbps` avg / `36.23 Mbps` max** *(after 15 s: `31.49 Mbps`)* | **`46.3×` avg** |
+| **`fast_espnow` `v0.0.4` ESP-NOW OTA (C6 USB → S3 RX, AIMD binary)** | **`224.8 KB/s`** *(`813,472 B` in `3.53 s`)* | — |
 | **`fast_espnow` `v0.0.3` Unicast (5 m, Ch 13, capped `HT40 MCS5L`)** | **`31.72 Mbps` avg / `35.68 Mbps` max** | **`48.8×` avg / `54.9×` peak** |
 | **`fast_espnow` `v0.0.3` Unicast (5 m, Ch 13, learned-cap 5 min)** | **`21.39 Mbps` avg** | **`32.9×` avg** |
 | **`fast_espnow` `v0.0.3` Unicast (1 m, Ch 13, coordinated TPC)** | **`17.07 – 17.56 Mbps` avg** | **`26.3× – 27.0×` avg** |
@@ -38,7 +41,7 @@ Full details, logs, and recorded artifacts are compiled in [`BENCHMARKS.md`](BEN
 - **1080p (`1920×1080` MJPEG, 5 m):** `3.4 FPS` avg (`8.2 FPS / 4.84 Mbps` peak, `RSSI -41` to `-62 dBm`, wireless-link-bound) ([`live_5m.mp4`](espnow-live-video/live_5m.mp4), [`live_5m.jpg`](espnow-live-video/live_5m.jpg))
 
 ## Project Layout
-- [`components/espnow_mega_core/`](components/espnow_mega_core/) — Shared ESP-IDF component (`rate_ctrl`, `chan_select`, `fec_rs2`, `bench_fec`, `vid_pacing`, `tx_tpc`, `hw_debug_stats`) used by bench, video, and still-photo modes.
+- [`components/espnow_mega_core/`](components/espnow_mega_core/) — Shared ESP-IDF component (`rate_ctrl`, `chan_select`, `fec_rs2`, `bench_fec`, `vid_pacing`, `tx_tpc`, `link_obs`, `rt_cfg`, `remote_cfg`, `idle_sleep`, `ota_proto`, `ota_mgr`, `hw_debug_stats`) used by bench, video, and still-photo modes.
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Complete compiled benchmark tables, 5 m tests, video recordings, and verification results.
 - [`esp32-p2p-bench/`](esp32-p2p-bench/) — Benchmark firmware & [`fast_espnow.h`](esp32-p2p-bench/main/fast_espnow.h) / [`fast_espnow.c`](esp32-p2p-bench/main/fast_espnow.c) transport module.
 - [`espnow-live-video/`](espnow-live-video/) — Zero-AP live camera TX (XIAO ESP32S3 Sense) + USB RX Bridge (XIAO ESP32C6) + [`viewer.py`](espnow-live-video/viewer.py) (web viewer & MP4 recorder).
@@ -145,9 +148,9 @@ To prevent idle boards from heating up between tests, `esp32-p2p-bench` supports
 - `sleep off` (or `sleep 0`) — disable idle deep sleep immediately (escape hatch).
 - `sleep usb on` / `sleep usb off` — optional USB-host sleep inhibit (default **off**, so USB-connected boards such as C6 TX also duty-cycle and stay cool).
 - `sleep show` / `sleep reset` — inspect current state/USB status or clear NVS overrides.
-- **Wake-window duty cycle:** After initial `timeout_s` expires, the board enters deep sleep for `15 s`, wakes on timer for a `6 s` listen window (`10 s` when a USB host is enumerated so Linux `/dev/ttyACM*` re-enumeration + host open has margin; accepting `HELLO`, `remote`, `ota`, or console input), stays awake if any activity occurs, or sleeps again. Because linked boards never sleep, the typical remote workflow is `remote sleep 60` (and optionally `sleep 60` locally), then let the link drop or sender sleep; during any subsequent wake window (`6 s` RF / `10 s` USB), `remote sleep off` disables it again without USB.
+- **Wake-window duty cycle:** After initial `timeout_s` expires, the board enters deep sleep for `15 s`, wakes on timer for a `6 s` listen window (`15 s` when a USB host is enumerated so Linux `/dev/ttyACM*` re-enumeration + host open has margin; accepting `HELLO`, `remote`, `ota`, or console input), stays awake if any activity occurs, or sleeps again. Because linked boards never sleep, the typical remote workflow is `remote sleep 60` (and optionally `sleep 60` locally), then let the link drop or sender sleep; during any subsequent wake window (`6 s` RF / `15 s` USB), `remote sleep off` disables it again without USB.
 - **Safety & zero hot-path overhead:** Idle sleep is evaluated only at ~1 Hz while unlinked (never during active streaming), and is automatically inhibited while linked, during OTA/remote config, or within `60 s` of console input (`usb_inhibit` is off by default; USB enumeration alone does not prevent sleep).
-- **`/dev/ttyACM*` disconnect/reappear & flashing recovery:** On USB-connected boards, entering deep sleep drops USB-Serial-JTAG (`/dev/ttyACM*` disconnects from the host for `15 s`) and re-enumerates on each timer wake (`10 s` USB listen window, emitting a 1 Hz `TX [WAIT]` / `RX [WAIT]` heartbeat). Sending any console input (or `sleep off`) during the listen window holds the board awake for the `60 s` console grace period (or disables sleep). To wake immediately or re-flash a sleeping board, press **RST** (or **BOOT** on ESP32-S3 where `GPIO0` is armed via `CONFIG_BENCH_SLEEP_WAKE_GPIO=0`), or hold **BOOT** + tap **RST** to enter ROM download mode for `idf.py flash`.
+- **`/dev/ttyACM*` disconnect/reappear & flashing recovery:** On USB-connected boards, entering deep sleep drops USB-Serial-JTAG (`/dev/ttyACM*` disconnects from the host for `15 s`) and re-enumerates on each timer wake (`15 s` USB listen window, emitting a 1 Hz `TX [WAIT]` / `RX [WAIT]` heartbeat). Open the port with **`dtr=False, rts=False`** (on ESP32-C6 USB-Serial-JTAG, toggling DTR/RTS on open/close can reset the chip or hold it in ROM download mode where `/dev/ttyACM*` stays present with 0 output), wait for a `TX [WAIT]` / `RX [WAIT]` line, then send `sleep off\n` (or any console input to extend awake by `60 s`). To wake immediately or re-flash a sleeping board, press **RST** (or **BOOT** on ESP32-S3 where `GPIO0` is armed via `CONFIG_BENCH_SLEEP_WAKE_GPIO=0`), or hold **BOOT** + tap **RST** to enter ROM download mode for `idf.py flash`.
 
 > **Security Note:** Remote config over ESP-NOW is **unauthenticated** and enforces a **source-MAC check against the receiver's configured peer MAC only** (which is spoofable at L2). It assumes a trusted bench / lab RF environment and must not be deployed on untrusted networks without cryptographic authentication.
 
@@ -159,6 +162,13 @@ This project uses only unmodified stock Espressif ESP-IDF Wi-Fi / ESP-NOW APIs a
 - **Rate Control & Telemetry Concepts:** Outer Loop Link Adaptation (OLLA), contextual-bandit rate selection (ContRA), RSSI-feedback damped TPC (802.11k-inspired), and Gilbert-Elliott two-state burst-loss telemetry.
 
 ## Changelog
+
+### v0.0.4 (2026-12-20)
+- **Fast Pipelined ESP-NOW OTA (`ota_proto`, `ota_mgr`, `tools/ota_push.py`):** Added binary serial framing (`OTB1`), `1,440 B` chunks, AIMD sliding-window pipelining (default `W=4`, ceiling `16`), 64 KB flash block pre-erase, 4 KB aligned write staging, and full-partition SHA-256 verification with dual-slot rollback (`813,472 B` in `3.53 s` = `224.8 KB/s`).
+- **Runtime & Remote Config over ESP-NOW (`rt_cfg`, `remote_cfg`):** Added NVS-backed serial console commands (`chan`, `role`, `peer`, `sleep`, `ota`, `reboot`) and symmetric TX ↔ RX `remote <show|chan|role|sleep|reboot>` control packets at 6 Mbps ctrl-rate.
+- **Idle Deep Sleep (`idle_sleep`):** Added NVS-persisted idle deep sleep (`sleep <10..3600|off>`) with `15 s` sleep / `6 s` RF (`15 s` USB) wake-window duty cycle, console grace window (`60 s`), and zero hot-path overhead.
+- **Rung-Scoped TPC Stage 1 & Ratio-Based FEC Bypass Return (`tx_tpc`, `fec_rs2`):** Scoped Stage 1 64-QAM PA backoff to `rung >= prev_rung` (preserving full power on healthy lower 64-QAM rungs) and generalized unicast `RS(12,1) -> M=0` bypass return to `< 1%` recovery rate (`fec_recovered * 100 < ok_pkts`, `rx_drops == 0`), lifting uncapped adaptive Ch 13 throughput to `33.16 Mbps` (1 m) and `30.11 Mbps` (5 m).
+- **Link Airtime Regime Telemetry (`link_obs`):** Added per-epoch airtime inflation (`air=...x`) and regime classification (`CLEAN`/`RETRY`/`CCA`/`LOSS`) to TX logs and CSV output.
 
 ### v0.0.3 (2026-12-19)
 - **Shared Core Component (`components/espnow_mega_core/`):** Unified rate control, channel selection/retreat, FEC, pacing, TPC, and HW debug stats across `esp32-p2p-bench`, `espnow-live-video`, and `examples/still-photo-test`.

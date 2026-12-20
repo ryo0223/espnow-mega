@@ -390,6 +390,23 @@ static void fast_espnow_check_idle_sleep(void) {
     portEXIT_CRITICAL(&s_idle_sleep_mux);
 
     if (ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP) {
+        /*
+         * Final grace flush (100 ms) so rt_cfg_console_task (50 ms poll) can drain
+         * any late console input (e.g. 'sleep off') before shutting down USB/Wi-Fi.
+         */
+        fflush(stdout);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        int64_t check_us = esp_timer_get_time();
+        int64_t late_con_us = rt_cfg_last_activity_us();
+        bool pending_rx = rt_cfg_console_has_pending_rx();
+        bool disabled_now = false;
+        portENTER_CRITICAL(&s_idle_sleep_mux);
+        disabled_now = (s_idle_sleep.cfg.timeout_s == 0U);
+        portEXIT_CRITICAL(&s_idle_sleep_mux);
+        if (disabled_now || pending_rx || (late_con_us >= 0 && late_con_us >= now_us)) {
+            fast_espnow_note_idle_activity(check_us);
+            return;
+        }
         int wake_gpio = -1;
 #ifdef CONFIG_BENCH_SLEEP_WAKE_GPIO
         wake_gpio = CONFIG_BENCH_SLEEP_WAKE_GPIO;
@@ -1751,6 +1768,7 @@ static void tx_main_task(void *arg) {
 
                 if (esum.watchdog_triggered) {
                     ESP_LOGW(TAG, "TX watchdog: 4s with 0 data ACKs -> re-scanning & re-negotiating!");
+                    fast_espnow_note_idle_activity(now);
                     break;
                 }
 

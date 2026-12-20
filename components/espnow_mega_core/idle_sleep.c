@@ -40,9 +40,10 @@ void idle_sleep_init(idle_sleep_state_t *st, const idle_sleep_cfg_t *cfg,
     if (st->cfg.console_grace_s == 0U) {
         st->cfg.console_grace_s = IDLE_SLEEP_CONSOLE_GRACE_S;
     }
-    st->woke_by_timer    = woke_by_timer;
-    st->in_listen_window = woke_by_timer && (st->cfg.timeout_s > 0U);
-    st->idle_since_us    = now_us;
+    st->woke_by_timer      = woke_by_timer;
+    st->in_listen_window   = woke_by_timer && (st->cfg.timeout_s > 0U);
+    st->usb_seen_in_window = false;
+    st->idle_since_us      = now_us;
 }
 
 void idle_sleep_set_timeout(idle_sleep_state_t *st, uint16_t timeout_s, int64_t now_us) {
@@ -117,8 +118,11 @@ void idle_sleep_step(idle_sleep_state_t *st, const idle_sleep_inputs_t *in,
 
     uint32_t limit_s = st->cfg.timeout_s;
     if (st->in_listen_window) {
+        if (in->usb_connected) {
+            st->usb_seen_in_window = true;
+        }
         uint32_t win_s = st->cfg.listen_s;
-        if (in->usb_connected && st->cfg.usb_listen_s > win_s) {
+        if ((in->usb_connected || st->usb_seen_in_window) && st->cfg.usb_listen_s > win_s) {
             win_s = st->cfg.usb_listen_s;
         }
         if (win_s < limit_s) {

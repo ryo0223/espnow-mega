@@ -2907,18 +2907,32 @@ static void test_idle_sleep(void) {
     idle_sleep_step(&st, &in, &ev);
     assert(ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP && ev.sleep_s == 15U);
 
-    /* 5b. Timer wake with USB host enumerated (inhibit_on_usb=false): stays awake at 6s, sleeps at 10s */
+    /* 5b. Timer wake with delayed USB enumeration (inhibit_on_usb=false):
+     *     Starts usb_connected=false, enumerates at t=4s -> latches usb_seen_in_window (15s),
+     *     stays awake even if usb_connected glitches false at t=8s, and sleeps at t=15s to cool down. */
+    assert(IDLE_SLEEP_USB_LISTEN_WINDOW_S == 15U);
     idle_sleep_init(&st, &cfg, true, 0LL);
-    in.usb_connected = true;
-    in.now_us = 6000000LL;
+    in.usb_connected = false;
+    in.now_us = 2000000LL;
     idle_sleep_step(&st, &in, &ev);
-    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_WAITING_LISTEN_WINDOW && ev.remaining_s == 4U);
-    in.now_us = 10000000LL; /* 10s elapsed -> USB-connected still sleeps to cool down */
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.remaining_s == 4U && !st.usb_seen_in_window);
+    in.usb_connected = true;
+    in.now_us = 4000000LL;
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_WAITING_LISTEN_WINDOW &&
+           ev.remaining_s == 11U && st.usb_seen_in_window);
+    in.usb_connected = false; /* Brief USB glitch does not shrink window back to 6s */
+    in.now_us = 8000000LL;
+    idle_sleep_step(&st, &in, &ev);
+    assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_WAITING_LISTEN_WINDOW &&
+           ev.remaining_s == 7U);
+    in.usb_connected = true;
+    in.now_us = 15000000LL; /* 15s elapsed -> USB-connected still sleeps to cool down */
     idle_sleep_step(&st, &in, &ev);
     assert(ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP && ev.sleep_s == 15U);
     /* Console input during USB listen window promotes to 60s grace */
-    in.now_us = 7000000LL;
-    in.last_console_us = 7000000LL;
+    in.now_us = 12000000LL;
+    in.last_console_us = 12000000LL;
     idle_sleep_step(&st, &in, &ev);
     assert(ev.decision == IDLE_SLEEP_STAY_AWAKE && ev.reason == IDLE_SLEEP_REASON_CONSOLE_RECENT && !st.in_listen_window);
     in.last_console_us = -1;

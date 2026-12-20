@@ -34,7 +34,7 @@ extern "C" {
 #define IDLE_SLEEP_TIMEOUT_MIN_S      10U   /* Minimum enabled idle timeout */
 #define IDLE_SLEEP_TIMEOUT_MAX_S      3600U /* Maximum enabled idle timeout (1 h) */
 #define IDLE_SLEEP_LISTEN_WINDOW_S    6U    /* Wake-window listen time on timer wake (RF-only) */
-#define IDLE_SLEEP_USB_LISTEN_WINDOW_S 10U  /* Extended wake window when USB host is enumerated */
+#define IDLE_SLEEP_USB_LISTEN_WINDOW_S 15U  /* Extended wake window when USB host is enumerated */
 #define IDLE_SLEEP_WAKE_PERIOD_S      15U   /* Deep-sleep duration between timer wakes */
 #define IDLE_SLEEP_CONSOLE_GRACE_S    60U   /* Inhibit sleep for 60 s after console input */
 #define IDLE_SLEEP_USB_INHIBIT_DEFAULT false /* USB enumeration alone does not inhibit sleep */
@@ -59,7 +59,7 @@ typedef enum {
 typedef struct {
     uint16_t timeout_s;       /* 0 = disabled, or IDLE_SLEEP_TIMEOUT_MIN_S..MAX_S */
     uint16_t listen_s;        /* Listen window after timer wake (0 -> default 6 s) */
-    uint16_t usb_listen_s;    /* Extended listen window when USB host connected (0 -> default 10 s) */
+    uint16_t usb_listen_s;    /* Extended listen window when USB host connected (0 -> default 15 s) */
     uint16_t sleep_s;         /* Deep-sleep timer duration (0 -> default 15 s) */
     uint16_t console_grace_s; /* Console activity grace window (0 -> default 60 s) */
     bool     inhibit_on_usb;  /* If true, do not sleep while USB host is enumerated */
@@ -85,6 +85,7 @@ typedef struct {
     idle_sleep_cfg_t cfg;
     bool             woke_by_timer;
     bool             in_listen_window;
+    bool             usb_seen_in_window; /* Latch USB presence during current timer wake window */
     int64_t          idle_since_us;
 } idle_sleep_state_t;
 
