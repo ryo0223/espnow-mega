@@ -3233,6 +3233,66 @@ static void test_rtt_probe_ctrl(void) {
     assert(st.mode == RTT_PROBE_MODE_ACTIVE && st.warmup_epochs == RTT_PROBE_WARMUP_EPOCHS);
 }
 
+static void test_ota_service(void) {
+    uint8_t msg_type = 0xFFU;
+    /* Null / short frames must never match */
+    assert(!ota_service_is_ota_frame(NULL, 16, &msg_type));
+    uint8_t short_buf[7] = { 0 };
+    assert(!ota_service_is_ota_frame(short_buf, 7, &msg_type));
+
+    /* Non-OTA magic (e.g. bench/video/still control or JPEG data) rejected cleanly */
+    uint8_t non_ota[16] = { 0x57, 0x4F, 0x4E, 0x46, 0x01, 0x02, 0x00, 0x00 };
+    assert(!ota_service_is_ota_frame(non_ota, (int)sizeof(non_ota), &msg_type));
+
+    /* Valid ESPNOW_OTA_MAGIC packet classified with exact msg_type (offset 4) */
+    espnow_ota_ack_pkt_t ack;
+    memset(&ack, 0, sizeof(ack));
+    ack.magic = ESPNOW_OTA_MAGIC;
+    ack.msg_type = (uint8_t)ESPNOW_OTA_MSG_ACK;
+    ack.status = (uint8_t)ESPNOW_OTA_STATUS_OK;
+    assert(ota_service_is_ota_frame((const uint8_t *)&ack, (int)sizeof(ack), &msg_type));
+    assert(msg_type == (uint8_t)ESPNOW_OTA_MSG_ACK);
+
+    espnow_ota_begin_pkt_t beg;
+    memset(&beg, 0, sizeof(beg));
+    beg.magic = ESPNOW_OTA_MAGIC;
+    beg.msg_type = (uint8_t)ESPNOW_OTA_MSG_BEGIN;
+    beg.window_size = 4U;
+    assert(ota_service_is_ota_frame((const uint8_t *)&beg, (int)sizeof(beg), &msg_type));
+    assert(msg_type == (uint8_t)ESPNOW_OTA_MSG_BEGIN);
+    assert(ota_service_is_ota_frame((const uint8_t *)&beg, (int)sizeof(beg), NULL));
+}
+
+static void test_rx_fb_trig(void) {
+    rx_fb_trig_t tr;
+    bool urgent = false;
+
+    /* 1. Bench unicast mode (burst_thresh=8): periodic 500 ms baseline, isolated drops do not trigger early */
+    rx_fb_trig_init(&tr, 8U, 1000000LL);
+    assert(!rx_fb_trig_should_send(&tr, 1499999LL, &urgent));
+    assert(!rx_fb_trig_on_loss(&tr, 3U, 3U));
+    assert(!rx_fb_trig_should_send(&tr, 1200000LL, &urgent));
+    assert(rx_fb_trig_should_send(&tr, 1500000LL, &urgent) && !urgent);
+    rx_fb_trig_mark_sent(&tr, 1500000LL);
+    assert(tr.pending_drops == 0U && !tr.urgent);
+
+    /* 2. Burst >= 8 raises urgent edge; rate-limited to >= 100 ms */
+    assert(rx_fb_trig_on_loss(&tr, 8U, 8U));
+    assert(!rx_fb_trig_on_loss(&tr, 2U, 2U));
+    assert(!rx_fb_trig_should_send(&tr, 1599999LL, &urgent));
+    assert(rx_fb_trig_should_send(&tr, 1600000LL, &urgent) && urgent);
+    rx_fb_trig_mark_sent(&tr, 1600000LL);
+    assert(!rx_fb_trig_should_send(&tr, 1750000LL, &urgent));
+
+    /* 3. Video mode (burst_thresh=1): single frame drop triggers immediate feedback after 100 ms */
+    rx_fb_trig_init(&tr, 1U, 2000000LL);
+    assert(rx_fb_trig_on_loss(&tr, 1U, 1U));
+    assert(!rx_fb_trig_should_send(&tr, 2050000LL, &urgent));
+    assert(rx_fb_trig_should_send(&tr, 2100000LL, &urgent) && urgent);
+    rx_fb_trig_mark_sent(&tr, 2100000LL);
+    assert(!tr.urgent && tr.pending_drops == 0U);
+}
+
 int main(void) {
     test_fec_rs2_block(8, 256);
     test_fec_rs2_block(10, 197);
@@ -3246,6 +3306,8 @@ int main(void) {
     test_rtt_probe_ctrl();
     test_rt_cfg();
     test_ota_proto();
+    test_ota_service();
+    test_rx_fb_trig();
     test_remote_cfg();
     test_idle_sleep();
     test_tx_probe_acct();

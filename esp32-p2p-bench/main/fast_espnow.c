@@ -13,7 +13,9 @@
 #include "remote_cfg.h"
 #include "idle_sleep.h"
 #include "ota_mgr.h"
+#include "ota_service.h"
 #include "async_log.h"
+#include "rx_fb_trig.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -283,18 +285,10 @@ typedef struct {
     uint8_t           switch_bw;
     uint8_t           switch_rung;
     uint8_t           fixed_ch;
+    rx_fb_trig_t      fb_trig;
 } rx_state_t;
 
 static rx_state_t s_rx = {0};
-static ota_mgr_rx_state_t s_ota_rx = {0};
-static ota_mgr_tx_state_t s_ota_tx = {0};
-
-static espnow_ota_rx_ring_t s_ota_rx_ring;
-static portMUX_TYPE         s_ota_rx_mux      = portMUX_INITIALIZER_UNLOCKED;
-static atomic_bool          s_ota_rx_overflow = false;
-static atomic_bool          s_ota_rx_busy     = false;
-static uint8_t              s_ota_rx_ovf_mac[6];
-static TaskHandle_t         s_ota_rx_task     = NULL;
 
 /* ============================================================================
  * REMOTE CONFIG OVER ESP-NOW ("RCFG" v1, ctrl-rate unicast, TX<->RX symmetric)
@@ -709,111 +703,30 @@ static esp_err_t fast_espnow_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
     return (ack.status == (uint8_t)REMOTE_CFG_STATUS_OK) ? ESP_OK : ESP_FAIL;
 }
 
-static void ota_rx_send_ack(const uint8_t src_mac[6], const espnow_ota_ack_pkt_t *ack) {
-    if (!esp_now_is_peer_exist(src_mac)) {
-        add_or_update_peer(src_mac,
-                           s_rx.agreed_ch ? s_rx.agreed_ch : FAST_ESPNOW_RENDEZVOUS_CH,
-                           WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+static bool bench_ota_get_peer_mac(uint8_t out_mac[6]) {
+    portENTER_CRITICAL(&s_rcfg_mux);
+    bool has = s_rcfg_has_peer;
+    if (has) memcpy(out_mac, s_rcfg_peer_mac, 6);
+    portEXIT_CRITICAL(&s_rcfg_mux);
+    if (has) return true;
+    if (s_rx.linked) {
+        memcpy(out_mac, s_rx.peer_mac, 6);
+        return true;
     }
-    esp_now_send(src_mac, (const uint8_t *)ack, sizeof(*ack));
+    return false;
 }
 
-static void ota_rx_worker_task(void *arg) {
-    (void)arg;
-    static espnow_ota_rx_item_t item;
-    while (1) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
-        bool has_deferred_ack = false;
-        uint32_t coalesced_cnt = 0U;
-        espnow_ota_ack_pkt_t deferred_ack = {0};
-        uint8_t deferred_mac[6] = {0};
-
-        while (1) {
-            bool got = false;
-            uint16_t rx_free = 0U;
-            portENTER_CRITICAL(&s_ota_rx_mux);
-            got = espnow_ota_rx_ring_pop(&s_ota_rx_ring, &item);
-            rx_free = espnow_ota_rx_ring_free(&s_ota_rx_ring);
-            portEXIT_CRITICAL(&s_ota_rx_mux);
-            if (!got) break;
-
-            espnow_ota_ack_pkt_t ack = {0};
-            bool send_ack = false;
-            bool reboot_req = false;
-            bool coalesce_ok = false;
-            atomic_store_explicit(&s_ota_rx_busy, true, memory_order_release);
-            s_rx.last_rx_us = esp_timer_get_time();
-            ota_mgr_rx_on_packet(&s_ota_rx, item.src_mac, item.data, (int)item.len,
-                                 &ack, &send_ack, &reboot_req, &coalesce_ok);
-            s_rx.last_rx_us = esp_timer_get_time();
-            atomic_store_explicit(&s_ota_rx_busy, false, memory_order_release);
-
-            if (send_ack) {
-                bool ring_empty = false;
-                portENTER_CRITICAL(&s_ota_rx_mux);
-                rx_free = espnow_ota_rx_ring_free(&s_ota_rx_ring);
-                ring_empty = (s_ota_rx_ring.count == 0U);
-                portEXIT_CRITICAL(&s_ota_rx_mux);
-                ack.rx_free = rx_free;
-
-                /* Keep rx_free updates prompt: coalesce at most 1 ACK and never when ring >= half full */
-                if (coalesce_ok && !ring_empty && coalesced_cnt < 1U && rx_free > (ESPNOW_OTA_RX_RING_DEPTH / 2U)) {
-                    deferred_ack = ack;
-                    memcpy(deferred_mac, item.src_mac, 6);
-                    has_deferred_ack = true;
-                    coalesced_cnt++;
-                } else {
-                    has_deferred_ack = false;
-                    coalesced_cnt = 0U;
-                    ota_rx_send_ack(item.src_mac, &ack);
-                }
-            }
-            if (reboot_req) {
-                ESP_LOGI(TAG, "OTA verified -> rebooting into new partition...");
-                vTaskDelay(pdMS_TO_TICKS(250));
-                esp_restart();
-            }
-        }
-        if (has_deferred_ack) {
-            portENTER_CRITICAL(&s_ota_rx_mux);
-            deferred_ack.rx_free = espnow_ota_rx_ring_free(&s_ota_rx_ring);
-            portEXIT_CRITICAL(&s_ota_rx_mux);
-            ota_rx_send_ack(deferred_mac, &deferred_ack);
-        }
-        /* If ring overflowed during a flash erase, send an explicit RETRY NACK so TX resends immediately */
-        if (atomic_exchange_explicit(&s_ota_rx_overflow, false, memory_order_acq_rel)) {
-            uint8_t ovf_mac[6];
-            uint16_t rx_free = 0U;
-            portENTER_CRITICAL(&s_ota_rx_mux);
-            memcpy(ovf_mac, s_ota_rx_ovf_mac, 6);
-            rx_free = espnow_ota_rx_ring_free(&s_ota_rx_ring);
-            portEXIT_CRITICAL(&s_ota_rx_mux);
-            espnow_ota_ack_pkt_t nack = {
-                .magic       = ESPNOW_OTA_MAGIC,
-                .msg_type    = (uint8_t)ESPNOW_OTA_MSG_ACK,
-                .status      = (uint8_t)ESPNOW_OTA_STATUS_RETRY,
-                .err_code    = (uint8_t)ESPNOW_OTA_ERR_STATE,
-                .seq         = s_ota_rx.expected_seq,
-                .next_offset = s_ota_rx.written_bytes,
-                .rx_free     = rx_free,
-            };
-            ESP_LOGW(TAG, "OTA RX ring full -> NACK RETRY exp_seq=%lu off=%lu",
-                     (unsigned long)nack.seq, (unsigned long)nack.next_offset);
-            ota_rx_send_ack(ovf_mac, &nack);
-        }
-    }
+static uint8_t bench_ota_get_channel(void) {
+    return rcfg_current_channel();
 }
 
-static void fast_espnow_trigger_ota_send(void);
-static void fast_espnow_abort_ota(void);
-static esp_err_t fast_espnow_ota_push_begin(uint32_t image_size, uint16_t chip_id, const uint8_t sha256[32], uint16_t *chunk_size_out);
-static esp_err_t fast_espnow_ota_push_chunk(uint32_t seq, const uint8_t *payload, uint16_t len, uint32_t *next_off_out);
-static esp_err_t fast_espnow_ota_push_commit(void);
-static esp_err_t fast_espnow_ota_bpush_begin(uint32_t image_size, uint16_t chip_id, const uint8_t sha256[32], uint8_t req_win, uint16_t *chunk_size_out, uint8_t *eff_win_out);
-static esp_err_t fast_espnow_ota_bpush_chunk(uint32_t seq, const uint8_t *payload, uint16_t len, uint32_t crc32, uint32_t *acked_seq_out, uint32_t *acked_off_out, bool *advanced_out);
-static esp_err_t fast_espnow_ota_bpush_poll(uint32_t *acked_seq_out, uint32_t *acked_off_out, bool *advanced_out);
-static esp_err_t fast_espnow_ota_bpush_commit(void);
+static void bench_ota_on_activity(void) {
+    int64_t now = esp_timer_get_time();
+    s_rx.last_rx_us = now;
+    fast_espnow_note_idle_activity(now);
+}
 static portMUX_TYPE s_rx_pong_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_rx_fb_trig_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     int64_t now = esp_timer_get_time();
@@ -829,6 +742,14 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
                 s_rx.rx_drops     += ev.unrecovered_drops;
                 if (ev.max_burst_drop > s_rx.max_burst_drop) {
                     s_rx.max_burst_drop = ev.max_burst_drop;
+                }
+                if (ev.unrecovered_drops > 0U) {
+                    portENTER_CRITICAL(&s_rx_fb_trig_mux);
+                    bool wake_fb = rx_fb_trig_on_loss(&s_rx.fb_trig, ev.unrecovered_drops, ev.max_burst_drop);
+                    portEXIT_CRITICAL(&s_rx_fb_trig_mux);
+                    if (wake_fb && s_rx.ctrl_task) {
+                        xTaskNotifyGive(s_rx.ctrl_task);
+                    }
                 }
                 s_rx.last_rx_us = now;
                 if (info && info->rx_ctrl) {
@@ -862,6 +783,12 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
                 uint8_t b = gap > 255 ? 255 : (uint8_t)gap;
                 if (b > s_rx.max_burst_drop) {
                     s_rx.max_burst_drop = b;
+                }
+                portENTER_CRITICAL(&s_rx_fb_trig_mux);
+                bool wake_fb = rx_fb_trig_on_loss(&s_rx.fb_trig, gap, gap);
+                portEXIT_CRITICAL(&s_rx_fb_trig_mux);
+                if (wake_fb && s_rx.ctrl_task) {
+                    xTaskNotifyGive(s_rx.ctrl_task);
                 }
             }
             s_rx.expected_seq = seq + 1;
@@ -996,9 +923,13 @@ static void rx_ctrl_task(void *arg) {
     uint32_t last_pkts = 0;
     uint32_t last_drops = 0;
     uint32_t last_recov = 0;
+    uint64_t last_fb_bytes = 0;
     uint32_t last_fb_drops = 0;
     uint32_t last_fb_recov = 0;
     int64_t  last_fb_us = esp_timer_get_time();
+    portENTER_CRITICAL(&s_rx_fb_trig_mux);
+    rx_fb_trig_init(&s_rx.fb_trig, 8U, last_fb_us);
+    portEXIT_CRITICAL(&s_rx_fb_trig_mux);
     int64_t  last_log_us = last_fb_us;
 
     while (1) {
@@ -1038,8 +969,13 @@ static void rx_ctrl_task(void *arg) {
             last_pkts = 0;
             last_drops = 0;
             last_recov = 0;
+            last_fb_bytes = 0;
             last_fb_drops = 0;
             last_fb_recov = 0;
+            last_fb_us = esp_timer_get_time();
+            portENTER_CRITICAL(&s_rx_fb_trig_mux);
+            rx_fb_trig_init(&s_rx.fb_trig, 8U, last_fb_us);
+            portEXIT_CRITICAL(&s_rx_fb_trig_mux);
             if (s_rx.agreed_ch == FAST_ESPNOW_RENDEZVOUS_CH) {
                 tx_tpc_apply(&s_rx.tpc, (int8_t)s_rx.last_rssi, TAG, "RX");
             } else {
@@ -1095,8 +1031,18 @@ static void rx_ctrl_task(void *arg) {
             tx_tpc_apply_reset(&s_rx.tpc, TAG, "RX");
         }
 
-        /* Send 500 ms FEEDBACK packet back to TX */
-        if (s_rx.linked && (now - last_fb_us >= 500000)) {
+        /* Send periodic (500 ms) or burst-triggered immediate (>= 100 ms rate-limited) FEEDBACK */
+        bool fb_urgent = false;
+        bool fb_due = false;
+        if (s_rx.linked) {
+            portENTER_CRITICAL(&s_rx_fb_trig_mux);
+            fb_due = rx_fb_trig_should_send(&s_rx.fb_trig, now, &fb_urgent);
+            if (fb_due) {
+                rx_fb_trig_mark_sent(&s_rx.fb_trig, now);
+            }
+            portEXIT_CRITICAL(&s_rx_fb_trig_mux);
+        }
+        if (fb_due) {
             uint64_t b = s_rx.rx_bytes;
             uint32_t d = s_rx.rx_drops;
             uint32_t rc = s_rx.rx_fec_recov;
@@ -1695,6 +1641,13 @@ static void tx_main_task(void *arg) {
                 epoch_rx_drops += fb_copy.rx_drops;
                 epoch_fec_recov += fb_copy.rx_fec_recov;
                 epoch_got_fb = true;
+#if CONFIG_BENCH_FEC_ADAPTIVE
+                /* Immediate mid-epoch FEC step-up when RX sends urgent burst-loss feedback */
+                if (use_fec && fb_copy.rx_drops >= 8U) {
+                    fec_adapt_update_ex(&fec_adapt, 0.0f, fb_copy.rx_drops, fb_copy.rx_fec_recov, 0U, true);
+                    epoch_early_fec_drops += fb_copy.rx_drops;
+                }
+#endif
                 tx_tpc_apply_target(&tx_tpc, fb_copy.tx_pwr_qdbm, fb_copy.measured_rssi, TAG, "TX");
                 tx_pwr = tx_tpc_current(&tx_tpc);
                 /* Use EWMA-smoothed RSSI so a single-packet outlier cannot trigger false BW_HT20_DOWN */

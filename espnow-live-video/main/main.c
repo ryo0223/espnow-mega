@@ -1014,6 +1014,9 @@ static volatile uint32_t s_usb_tx_ts_ms   = 0;
 static volatile uint16_t s_usb_fec_rec    = 0;
 static volatile uint16_t s_usb_reasm_ms   = 0;
 static TaskHandle_t      s_usb_task       = NULL;
+static TaskHandle_t      s_rx_ctrl_task   = NULL;
+static rx_fb_trig_t      s_rx_fb_trig     = {0};
+static portMUX_TYPE      s_rx_fb_trig_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static volatile bool     s_rx_linked        = false;
 static volatile bool     s_rx_pending_hop   = false;
@@ -1230,6 +1233,12 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
                     if (s_cur_total > s_cur_raw_got) {
                         s_rx_chunks_lost += (uint32_t)(s_cur_total - s_cur_raw_got);
                     }
+                    portENTER_CRITICAL(&s_rx_fb_trig_mux);
+                    bool wake_fb = rx_fb_trig_on_loss(&s_rx_fb_trig, 1U, 1U);
+                    portEXIT_CRITICAL(&s_rx_fb_trig_mux);
+                    if (wake_fb && s_rx_ctrl_task) {
+                        xTaskNotifyGive(s_rx_ctrl_task);
+                    }
                 }
                 s_cur_frame_id  = h->frame_id;
                 s_cur_frame_len = h->frame_len;
@@ -1420,6 +1429,9 @@ static void rx_ctrl_task(void *arg) {
     esp_wifi_set_channel(VID_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
 
     int64_t last_fb_us = esp_timer_get_time();
+    portENTER_CRITICAL(&s_rx_fb_trig_mux);
+    rx_fb_trig_init(&s_rx_fb_trig, 1U, last_fb_us);
+    portEXIT_CRITICAL(&s_rx_fb_trig_mux);
     uint32_t last_frames = 0;
     uint32_t last_drops = 0;
     uint32_t last_fec = 0;
@@ -1457,6 +1469,10 @@ static void rx_ctrl_task(void *arg) {
             s_target_pwr = tx_tpc_current(&s_rx_tpc);
             s_rx_linked = true;
             s_last_rx_us = esp_timer_get_time();
+            last_fb_us = s_last_rx_us;
+            portENTER_CRITICAL(&s_rx_fb_trig_mux);
+            rx_fb_trig_init(&s_rx_fb_trig, 1U, last_fb_us);
+            portEXIT_CRITICAL(&s_rx_fb_trig_mux);
         }
 
         if (s_rx_pending_sw && s_rx_linked) {
