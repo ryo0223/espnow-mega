@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "mega_auth.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,15 +21,17 @@ extern "C" {
  *   - remote sleep <10..3600|off>
  *   - remote reboot
  *
- * SECURITY NOTE:
- * This protocol is UNAUTHENTICATED. Access control is a source-MAC check
- * against the receiver's configured peer MAC only (which is spoofable at L2).
- * It assumes a trusted bench / lab RF environment and must NOT be exposed on
- * untrusted networks without cryptographic authentication.
+ * SECURITY:
+ * - v1 (`REMOTE_CFG_VERSION = 1`): unauthenticated source-MAC check only (legacy dev mode
+ *   when `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` is empty).
+ * - v2 (`REMOTE_CFG_VERSION_AUTH = 2`): appends an 8-byte anti-replay nonce + 16-byte
+ *   truncated RFC 2104 HMAC-SHA256 tag (domain-separated "RCFG-REQ" / "RCFG-ACK").
+ *   Zero impact on bulk video/bench throughput (control-plane only; <50 us on ESP32-C6/S3).
  */
 
-#define REMOTE_CFG_MAGIC    0x52434647U /* "RCFG" */
-#define REMOTE_CFG_VERSION  1U
+#define REMOTE_CFG_MAGIC        0x52434647U /* "RCFG" */
+#define REMOTE_CFG_VERSION      1U
+#define REMOTE_CFG_VERSION_AUTH 2U
 
 typedef enum {
     REMOTE_CFG_MSG_REQ = 1,
@@ -95,7 +98,20 @@ typedef struct __attribute__((packed)) {
     uint32_t crc32;           /* IEEE 802.3 CRC-32 over preceding 32 bytes */
 } remote_cfg_ack_t;
 
-/* Pure-C IEEE 802.3 CRC-32 helper. */
+/* Authenticated v2 wire envelopes (append 8B nonce + 16B truncated HMAC-SHA256). */
+typedef struct __attribute__((packed)) {
+    remote_cfg_req_t req;                        /* 20 B, version = REMOTE_CFG_VERSION_AUTH */
+    uint64_t         nonce;                      /* Monotonic anti-replay nonce (LE) */
+    uint8_t          tag[MEGA_AUTH_TAG_LEN];     /* HMAC-SHA256(psk, "RCFG-REQ\0" || req || nonce)[0..16] */
+} remote_cfg_auth_req_t;
+
+typedef struct __attribute__((packed)) {
+    remote_cfg_ack_t ack;                        /* 36 B, version = REMOTE_CFG_VERSION_AUTH */
+    uint64_t         nonce;                      /* Echoed request nonce (LE) */
+    uint8_t          tag[MEGA_AUTH_TAG_LEN];     /* HMAC-SHA256(psk, "RCFG-ACK\0" || ack || nonce)[0..16] */
+} remote_cfg_auth_ack_t;
+
+/* Pure-C IEEE 802.3 CRC-32 helper (reuses fast lookup table). */
 uint32_t remote_cfg_crc32(const uint8_t *data, size_t len);
 
 /* Validate op and arg0 ranges (SET_CHAN: 0..13; SET_ROLE: 0..1; SET_SLEEP: 0 or 10..3600; SHOW/REBOOT: 0). */
@@ -108,11 +124,37 @@ size_t remote_cfg_encode_req(uint8_t *buf, size_t buf_len,
 /* Decode & validate request packet (magic, version, type, CRC-32, op/arg0). */
 bool remote_cfg_decode_req(const uint8_t *buf, size_t len, remote_cfg_req_t *out);
 
+/* Encode authenticated v2 request packet. Returns sizeof(remote_cfg_auth_req_t) or 0. */
+size_t remote_cfg_encode_auth_req(uint8_t *buf, size_t buf_len,
+                                  remote_cfg_op_t op, uint16_t arg0, uint32_t seq,
+                                  uint64_t nonce, const uint8_t psk[MEGA_AUTH_PSK_LEN]);
+
+/*
+ * Decode & verify request packet respecting `auth` policy:
+ * - If auth->enabled: accepts valid HMAC-SHA256 v2 packets whose nonce passes `replay_win`.
+ *   Legacy v1 packets are accepted ONLY if !auth->required.
+ * - If !auth || !auth->enabled: accepts valid v1 packets.
+ */
+bool remote_cfg_decode_req_ex(const uint8_t *buf, size_t len,
+                              mega_auth_state_t *auth,
+                              remote_cfg_req_t *out, uint64_t *nonce_out);
+
 /* Encode ACK packet into `buf` (populates magic/version/msg_type/crc32). Returns sizeof(remote_cfg_ack_t) or 0. */
 size_t remote_cfg_encode_ack(uint8_t *buf, size_t buf_len, const remote_cfg_ack_t *ack);
 
 /* Decode & validate ACK packet (magic, version, type, CRC-32). */
 bool remote_cfg_decode_ack(const uint8_t *buf, size_t len, remote_cfg_ack_t *out);
+
+/* Encode authenticated v2 ACK packet binding `nonce`. Returns sizeof(remote_cfg_auth_ack_t) or 0. */
+size_t remote_cfg_encode_auth_ack(uint8_t *buf, size_t buf_len,
+                                  const remote_cfg_ack_t *ack,
+                                  uint64_t nonce, const uint8_t psk[MEGA_AUTH_PSK_LEN]);
+
+/* Decode & verify ACK packet respecting `auth` policy and expected `req_nonce` (0 = don't match). */
+bool remote_cfg_decode_ack_ex(const uint8_t *buf, size_t len,
+                              const mega_auth_state_t *auth,
+                              uint64_t expected_nonce,
+                              remote_cfg_ack_t *out);
 
 /*
  * Check whether `src_mac` matches the configured peer MAC.

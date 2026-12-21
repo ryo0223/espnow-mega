@@ -42,8 +42,15 @@ typedef struct {
     uint32_t                 expected_seq;
     uint32_t                 total_chunks;
     uint16_t                 wbuf_len;
+    uint64_t                 auth_nonce; /* Session nonce bound to authenticated BEGIN/COMMIT/ABORT/ACK */
     uint8_t                  expected_sha256[ESPNOW_OTA_SHA256_LEN];
 } ota_mgr_rx_state_t;
+
+/* Configure optional HMAC-SHA256 authentication for OTA control packets (NULL disables). */
+void      ota_mgr_set_auth(const mega_auth_state_t *auth);
+bool      ota_mgr_auth_enabled(void);
+/* Optionally sign an outgoing OTA ACK packet when auth is enabled. Returns wire length. */
+size_t    ota_mgr_sign_ack_nonce(uint64_t nonce, const espnow_ota_ack_pkt_t *ack, uint8_t *out_buf, size_t out_cap);
 
 void      ota_mgr_init_boot_health(void);
 esp_err_t ota_mgr_confirm_boot_health(void);
@@ -85,6 +92,7 @@ typedef struct {
     uint32_t               acked_bytes;
     uint32_t               acked_seq;
     uint32_t               retransmits;
+    uint64_t               auth_nonce; /* Session nonce for authenticated BEGIN/COMMIT/ABORT */
     uint8_t                sha256[ESPNOW_OTA_SHA256_LEN];
     char                   version[ESPNOW_OTA_VER_LEN];
     espnow_ota_tx_win_t   *win;

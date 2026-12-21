@@ -86,9 +86,13 @@ static void ota_svc_ensure_peer(const uint8_t mac[6], uint8_t ch) {
     }
 }
 
-static void ota_svc_rx_send_ack(const uint8_t src_mac[6], const espnow_ota_ack_pkt_t *ack) {
+static void ota_svc_rx_send_ack(const uint8_t src_mac[6], const espnow_ota_ack_pkt_t *ack, uint64_t ack_nonce) {
     ota_svc_ensure_peer(src_mac, ota_svc_active_channel());
-    (void)esp_now_send(src_mac, (const uint8_t *)ack, sizeof(*ack));
+    uint8_t wire[sizeof(espnow_ota_ack_pkt_t) + ESPNOW_OTA_AUTH_TRAILER_LEN];
+    size_t wlen = ota_mgr_sign_ack_nonce(ack_nonce, ack, wire, sizeof(wire));
+    if (wlen > 0U) {
+        (void)esp_now_send(src_mac, wire, wlen);
+    }
 }
 
 static void ota_svc_rx_worker_task(void *arg) {
@@ -98,6 +102,7 @@ static void ota_svc_rx_worker_task(void *arg) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
         bool has_deferred_ack = false;
         uint32_t coalesced_cnt = 0U;
+        uint64_t deferred_nonce = 0U;
         espnow_ota_ack_pkt_t deferred_ack = {0};
         uint8_t deferred_mac[6] = {0};
 
@@ -114,12 +119,14 @@ static void ota_svc_rx_worker_task(void *arg) {
             bool send_ack = false;
             bool reboot_req = false;
             bool coalesce_ok = false;
+            uint64_t prev_nonce = s_ota_rx.auth_nonce;
             atomic_store_explicit(&s_ota_rx_busy, true, memory_order_release);
             if (s_cfg.on_activity) s_cfg.on_activity();
             ota_mgr_rx_on_packet(&s_ota_rx, item.src_mac, item.data, (int)item.len,
                                  &ack, &send_ack, &reboot_req, &coalesce_ok);
             if (s_cfg.on_activity) s_cfg.on_activity();
             atomic_store_explicit(&s_ota_rx_busy, false, memory_order_release);
+            uint64_t ack_nonce = (s_ota_rx.auth_nonce != 0U) ? s_ota_rx.auth_nonce : prev_nonce;
 
             if (send_ack) {
                 bool ring_empty = false;
@@ -129,17 +136,18 @@ static void ota_svc_rx_worker_task(void *arg) {
                 portEXIT_CRITICAL(&s_ota_rx_mux);
                 ack.rx_free = rx_free;
 
-                /* Keep rx_free updates prompt: coalesce at most 1 ACK and never when ring >= half full */
-                if (coalesce_ok && !ring_empty && coalesced_cnt < 1U &&
-                    rx_free > (ESPNOW_OTA_RX_RING_DEPTH / 2U)) {
+                /* Coalesce up to 4 chunks per ACK while RX ring has >25% headroom (cuts RF ACK overhead 2x) */
+                if (coalesce_ok && !ring_empty && coalesced_cnt < 3U &&
+                    rx_free > (ESPNOW_OTA_RX_RING_DEPTH / 4U)) {
                     deferred_ack = ack;
+                    deferred_nonce = ack_nonce;
                     memcpy(deferred_mac, item.src_mac, 6);
                     has_deferred_ack = true;
                     coalesced_cnt++;
                 } else {
                     has_deferred_ack = false;
                     coalesced_cnt = 0U;
-                    ota_svc_rx_send_ack(item.src_mac, &ack);
+                    ota_svc_rx_send_ack(item.src_mac, &ack, ack_nonce);
                 }
             }
             if (reboot_req) {
@@ -152,7 +160,7 @@ static void ota_svc_rx_worker_task(void *arg) {
             portENTER_CRITICAL(&s_ota_rx_mux);
             deferred_ack.rx_free = espnow_ota_rx_ring_free(&s_ota_rx_ring);
             portEXIT_CRITICAL(&s_ota_rx_mux);
-            ota_svc_rx_send_ack(deferred_mac, &deferred_ack);
+            ota_svc_rx_send_ack(deferred_mac, &deferred_ack, deferred_nonce);
         }
         /* If ring overflowed during flash erase, send explicit RETRY NACK so TX resends immediately */
         if (atomic_exchange_explicit(&s_ota_rx_overflow, false, memory_order_acq_rel)) {
@@ -173,7 +181,7 @@ static void ota_svc_rx_worker_task(void *arg) {
             };
             ESP_LOGW(OTA_SVC_TAG, "OTA RX ring full -> NACK RETRY exp_seq=%lu off=%lu",
                      (unsigned long)nack.seq, (unsigned long)nack.next_offset);
-            ota_svc_rx_send_ack(ovf_mac, &nack);
+            ota_svc_rx_send_ack(ovf_mac, &nack, s_ota_rx.auth_nonce);
         }
     }
 }
@@ -297,6 +305,23 @@ void ota_service_start(const ota_service_cfg_t *cfg) {
     }
     if (!s_started) {
         espnow_ota_rx_ring_init(&s_ota_rx_ring);
+#ifdef CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX
+        if (CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX[0] != '\0') {
+            mega_auth_state_t auth;
+            mega_auth_init(&auth);
+#ifdef CONFIG_ESPNOW_MEGA_AUTH_REQUIRED
+            bool req = (CONFIG_ESPNOW_MEGA_AUTH_REQUIRED != 0);
+#else
+            bool req = true;
+#endif
+            if (mega_auth_set_psk_hex(&auth, CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX, req)) {
+                ota_mgr_set_auth(&auth);
+                ESP_LOGI(OTA_SVC_TAG, "OTA control HMAC-SHA256 auth ENABLED (required=%s)", req ? "yes" : "no");
+            } else {
+                ESP_LOGE(OTA_SVC_TAG, "Invalid CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX (expected 64 hex chars)");
+            }
+        }
+#endif
         s_started = true;
     }
     if (s_cfg.enable_rx && !s_ota_rx_task) {

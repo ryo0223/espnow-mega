@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "mega_auth.h"
 
 #ifdef ESP_PLATFORM
 #include "esp_err.h"
@@ -241,6 +242,8 @@ void rt_cfg_console_reply_ext(char level, const char *fmt, ...) __attribute__((f
 
 typedef bool (*rt_cfg_custom_cmd_cb_t)(const char *line);
 void rt_cfg_console_set_custom_cmd_hook(rt_cfg_custom_cmd_cb_t cb);
+/* Load optional control-plane HMAC-SHA256 PSK from Kconfig and bump monotonic NVS boot epoch once per boot. */
+bool rt_cfg_init_auth_from_kconfig(mega_auth_state_t *out);
 void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch);
 #endif
 

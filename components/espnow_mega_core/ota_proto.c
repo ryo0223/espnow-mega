@@ -3,15 +3,28 @@
 
 #include <string.h>
 
-uint32_t espnow_ota_crc32(const uint8_t *data, size_t len) {
-    uint32_t crc = 0xFFFFFFFFU;
-    if (!data) return 0U;
-    for (size_t i = 0; i < len; i++) {
-        crc ^= (uint32_t)data[i];
+/* 256-entry IEEE 802.3 CRC-32 lookup table (~8x faster than bit-by-bit on ESP32-C6/S3). */
+static uint32_t s_crc32_tab[256];
+static bool     s_crc32_tab_init = false;
+
+static void ota_crc32_init_tab(void) {
+    if (s_crc32_tab_init) return;
+    for (uint32_t i = 0U; i < 256U; i++) {
+        uint32_t c = i;
         for (int b = 0; b < 8; b++) {
-            uint32_t mask = (uint32_t)-(int32_t)(crc & 1U);
-            crc = (crc >> 1) ^ (0xEDB88320U & mask);
+            c = (c & 1U) ? ((c >> 1) ^ 0xEDB88320U) : (c >> 1);
         }
+        s_crc32_tab[i] = c;
+    }
+    s_crc32_tab_init = true;
+}
+
+uint32_t espnow_ota_crc32(const uint8_t *data, size_t len) {
+    if (!data) return 0U;
+    if (!s_crc32_tab_init) ota_crc32_init_tab();
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; i++) {
+        crc = s_crc32_tab[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
     }
     return ~crc;
 }
@@ -292,11 +305,12 @@ uint32_t espnow_ota_tx_win_on_ack(espnow_ota_tx_win_t *w,
     if (next_offset > w->acked_bytes) {
         w->acked_bytes = next_offset;
     }
-    /* AIMD additive increase: grow cwnd by +1 after 4 full clean windows outside recovery */
+    /* AIMD growth: slow-start (+1 per cwnd) below ssthresh, additive (+1 per 2*cwnd) at/above ssthresh */
     if (retired > 0U && w->base_seq >= w->loss_recover_seq && w->cwnd < w->win_size) {
         uint32_t acc = (uint32_t)w->clean_acks + retired;
-        uint32_t thresh = (uint32_t)w->cwnd * 4U;
-        if (thresh < 4U) thresh = 4U;
+        uint32_t mult = (w->cwnd < w->ssthresh) ? 1U : 2U;
+        uint32_t thresh = (uint32_t)w->cwnd * mult;
+        if (thresh < 2U) thresh = 2U;
         if (acc >= thresh) {
             w->cwnd++;
             w->clean_acks = 0U;
@@ -338,4 +352,65 @@ espnow_ota_tx_slot_t *espnow_ota_tx_win_next_retry(espnow_ota_tx_win_t *w,
         }
     }
     return NULL;
+}
+
+static size_t ota_auth_flag_offset(uint8_t msg_type) {
+    if (msg_type == (uint8_t)ESPNOW_OTA_MSG_BEGIN) {
+        return offsetof(espnow_ota_begin_pkt_t, reserved);
+    }
+    if (msg_type == (uint8_t)ESPNOW_OTA_MSG_COMMIT) {
+        return offsetof(espnow_ota_commit_pkt_t, reserved);
+    }
+    return offsetof(espnow_ota_ack_pkt_t, reserved);
+}
+
+size_t espnow_ota_auth_append(const uint8_t psk[MEGA_AUTH_PSK_LEN],
+                              const char *domain,
+                              uint8_t *buf, size_t base_len, size_t buf_cap,
+                              uint64_t nonce) {
+    if (!psk || !domain || !buf || base_len < 8U || (base_len + ESPNOW_OTA_AUTH_TRAILER_LEN) > buf_cap) {
+        return 0U;
+    }
+    size_t foff = ota_auth_flag_offset(buf[4]);
+    if (foff >= base_len) return 0U;
+    buf[foff] |= ESPNOW_OTA_FLAG_AUTH;
+
+    uint8_t nonce_le[MEGA_AUTH_NONCE_LEN];
+    for (size_t i = 0U; i < MEGA_AUTH_NONCE_LEN; i++) {
+        nonce_le[i] = (uint8_t)((nonce >> (i * 8U)) & 0xFFU);
+    }
+    memcpy(buf + base_len, nonce_le, MEGA_AUTH_NONCE_LEN);
+    uint8_t tag[MEGA_AUTH_TAG_LEN];
+    mega_auth_compute_tag(psk, domain, buf, base_len, nonce_le, MEGA_AUTH_NONCE_LEN, tag);
+    memcpy(buf + base_len + MEGA_AUTH_NONCE_LEN, tag, MEGA_AUTH_TAG_LEN);
+    return base_len + ESPNOW_OTA_AUTH_TRAILER_LEN;
+}
+
+bool espnow_ota_auth_verify(const uint8_t psk[MEGA_AUTH_PSK_LEN],
+                            const char *domain,
+                            const uint8_t *buf, size_t total_len, size_t base_len,
+                            uint64_t *nonce_out) {
+    if (!psk || !domain || !buf || base_len < 8U ||
+        total_len < (base_len + ESPNOW_OTA_AUTH_TRAILER_LEN)) {
+        return false;
+    }
+    size_t foff = ota_auth_flag_offset(buf[4]);
+    if (foff >= base_len || (buf[foff] & ESPNOW_OTA_FLAG_AUTH) == 0U) {
+        return false;
+    }
+    const uint8_t *nonce_le = buf + base_len;
+    const uint8_t *rx_tag   = buf + base_len + MEGA_AUTH_NONCE_LEN;
+    uint8_t expect_tag[MEGA_AUTH_TAG_LEN];
+    mega_auth_compute_tag(psk, domain, buf, base_len, nonce_le, MEGA_AUTH_NONCE_LEN, expect_tag);
+    if (!mega_auth_ct_equal(rx_tag, expect_tag, MEGA_AUTH_TAG_LEN)) {
+        return false;
+    }
+    if (nonce_out) {
+        uint64_t n = 0U;
+        for (size_t i = 0U; i < MEGA_AUTH_NONCE_LEN; i++) {
+            n |= ((uint64_t)nonce_le[i]) << (i * 8U);
+        }
+        *nonce_out = n;
+    }
+    return true;
 }

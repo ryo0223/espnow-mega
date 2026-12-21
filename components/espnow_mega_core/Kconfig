@@ -10,4 +10,22 @@ menu "ESP-NOW Mega Core"
             when peer RSSI weakens. Applied at both TX and RX ends across
             bench, video, and still-photo modes.
 
+    config ESPNOW_MEGA_AUTH_PSK_HEX
+        string "Pre-shared key (64 hex chars / 256-bit) for remote_cfg & OTA auth"
+        default ""
+        help
+            Optional 256-bit pre-shared key (64 hex characters) used for RFC 2104
+            HMAC-SHA256 authentication and anti-replay protection on remote_cfg
+            and ota_proto control frames (BEGIN/COMMIT/ABORT/ACK).
+            Leave empty for unauthenticated dev/bench compatibility.
+            Generate a key with: python3 -c "import secrets; print(secrets.token_hex(32))"
+
+    config ESPNOW_MEGA_AUTH_REQUIRED
+        bool "Reject unauthenticated remote_cfg & OTA control frames when PSK is set"
+        default y
+        help
+            When ESPNOW_MEGA_AUTH_PSK_HEX is configured and this option is enabled,
+            legacy unauthenticated remote_cfg v1 and unsigned OTA control packets
+            are strictly rejected.
+
 endmenu

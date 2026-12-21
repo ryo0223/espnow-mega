@@ -14,6 +14,7 @@ idf_component_register(
         "ota_proto.c"
         "ota_mgr.c"
         "ota_service.c"
+        "mega_auth.c"
         "async_log.c"
         "rx_fb_trig.c"
     INCLUDE_DIRS "."

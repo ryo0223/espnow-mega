@@ -2015,7 +2015,7 @@ static void rt_cfg_run_bin_loop(bool stdin_nonblock) {
     memset(&hdr, 0, sizeof(hdr));
 
     int64_t last_rx_us = esp_timer_get_time();
-    uint8_t tmp[64];
+    uint8_t tmp[512];
     unsigned empty_spins = 0U;
 
     while (s_ota_bin_mode) {
@@ -2069,8 +2069,13 @@ static void rt_cfg_run_bin_loop(bool stdin_nonblock) {
                             break;
                         }
                     }
-                } else { /* BIN_PAYLOAD */
-                    s_bin_payload[pay_pos++] = b;
+                } else { /* BIN_PAYLOAD: bulk memcpy remaining chunk slice */
+                    size_t avail = (size_t)(got - i);
+                    size_t need = (size_t)hdr.payload_len - pay_pos;
+                    size_t take = (avail < need) ? avail : need;
+                    memcpy(s_bin_payload + pay_pos, tmp + i, take);
+                    pay_pos += take;
+                    i += (int)take - 1;
                     if (pay_pos == hdr.payload_len) {
                         uint32_t calc_crc = espnow_ota_crc32(s_bin_payload, hdr.payload_len);
                         if (calc_crc != hdr.crc32) {
@@ -2118,7 +2123,7 @@ static void rt_cfg_run_bin_loop(bool stdin_nonblock) {
                 rt_cfg_exit_bin_mode("USB_TIMEOUT", true);
                 break;
             }
-            if (empty_spins < 16U) {
+            if (empty_spins < 32U) {
                 empty_spins++;
                 taskYIELD();
             } else {
@@ -2188,6 +2193,44 @@ static void rt_cfg_console_task(void *arg) {
             vTaskDelay(pdMS_TO_TICKS(s_ota_push_active ? 1 : 50));
         }
     }
+}
+
+bool rt_cfg_init_auth_from_kconfig(mega_auth_state_t *out) {
+    if (!out) return false;
+    mega_auth_init(out);
+#ifdef CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX
+    if (CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX[0] == '\0') {
+        return false;
+    }
+#ifdef CONFIG_ESPNOW_MEGA_AUTH_REQUIRED
+    bool req = (CONFIG_ESPNOW_MEGA_AUTH_REQUIRED != 0);
+#else
+    bool req = true;
+#endif
+    if (!mega_auth_set_psk_hex(out, CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX, req)) {
+        ESP_LOGE(RT_CFG_TAG, "Invalid CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX (expected 64 hex chars)");
+        return false;
+    }
+    /* Bump a 32-bit boot epoch once per boot for strictly monotonic cross-reboot nonces */
+    uint32_t epoch = 1U;
+    nvs_handle_t h;
+    if (nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        uint32_t prev = 0U;
+        if (nvs_get_u32(h, "auth_epoch", &prev) == ESP_OK) {
+            epoch = prev + 1U;
+            if (epoch == 0U) epoch = 1U;
+        }
+        (void)nvs_set_u32(h, "auth_epoch", epoch);
+        (void)nvs_commit(h);
+        nvs_close(h);
+    }
+    out->tx_nonce = ((uint64_t)epoch) << 32;
+    ESP_LOGI(RT_CFG_TAG, "remote_cfg HMAC-SHA256 auth ENABLED (required=%s, epoch=%lu)",
+             req ? "yes" : "no", (unsigned long)epoch);
+    return true;
+#else
+    return false;
+#endif
 }
 
 void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch) {

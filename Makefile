@@ -25,6 +25,7 @@ TEST_SRCS    = tests/test_core.c \
                components/espnow_mega_core/idle_sleep.c \
                components/espnow_mega_core/ota_proto.c \
                components/espnow_mega_core/ota_service.c \
+               components/espnow_mega_core/mega_auth.c \
                components/espnow_mega_core/async_log.c \
                components/espnow_mega_core/rx_fb_trig.c \
                espnow-live-video/main/vid_adapt.c \

@@ -9,6 +9,7 @@
 #include <string.h>
 #include "sdkconfig.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_app_format.h"
 #include "mbedtls/sha256.h"
@@ -21,10 +22,44 @@
 
 static const char *TAG = "ota_mgr";
 static bool s_boot_confirmed = false;
+static mega_auth_state_t s_ota_auth = {0};
 static espnow_ota_data_pkt_t s_tx_pkt;
 static uint8_t __attribute__((aligned(4))) s_rx_wbuf[ESPNOW_OTA_WRITE_BUF_SZ];
 static uint8_t __attribute__((aligned(4))) s_sha_buf[4096];
 static portMUX_TYPE s_tx_ack_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void ota_mgr_set_auth(const mega_auth_state_t *auth) {
+    if (auth && auth->enabled) {
+        s_ota_auth = *auth;
+    } else {
+        mega_auth_init(&s_ota_auth);
+    }
+}
+
+bool ota_mgr_auth_enabled(void) {
+    return s_ota_auth.enabled;
+}
+
+static uint64_t ota_next_session_nonce(void) {
+    uint64_t n = 0U;
+    uint32_t r0 = esp_random();
+    uint32_t r1 = esp_random();
+    n = ((uint64_t)r1 << 32) | (uint64_t)r0;
+    if (n == 0U) n = mega_auth_next_nonce(&s_ota_auth);
+    return n;
+}
+
+size_t ota_mgr_sign_ack_nonce(uint64_t nonce, const espnow_ota_ack_pkt_t *ack,
+                              uint8_t *out_buf, size_t out_cap) {
+    if (!ack || !out_buf || out_cap < sizeof(*ack)) return 0U;
+    memcpy(out_buf, ack, sizeof(*ack));
+    if (s_ota_auth.enabled && nonce != 0U) {
+        size_t signed_len = espnow_ota_auth_append(
+            s_ota_auth.psk, "OTA1-ACK", out_buf, sizeof(*ack), out_cap, nonce);
+        if (signed_len > 0U) return signed_len;
+    }
+    return sizeof(*ack);
+}
 
 static uint16_t detect_local_chip_id(void) {
 #ifdef CONFIG_IDF_FIRMWARE_CHIP_ID
@@ -163,6 +198,39 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
 
     if (msg_type == (uint8_t)ESPNOW_OTA_MSG_BEGIN && len >= (int)sizeof(espnow_ota_begin_pkt_t)) {
         const espnow_ota_begin_pkt_t *b = (const espnow_ota_begin_pkt_t *)data;
+        uint64_t begin_nonce = 0U;
+        bool has_auth = espnow_ota_pkt_has_auth(data, (size_t)len, sizeof(espnow_ota_begin_pkt_t));
+        if (s_ota_auth.enabled) {
+            if (has_auth) {
+                if (!espnow_ota_auth_verify(s_ota_auth.psk, "OTA1-BEGIN",
+                                            data, (size_t)len, sizeof(espnow_ota_begin_pkt_t),
+                                            &begin_nonce)) {
+                    ESP_LOGW(TAG, "OTA BEGIN rejected: HMAC-SHA256 verification failed");
+                    ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_REJECT;
+                    ack_out->err_code = (uint8_t)ESPNOW_OTA_ERR_STATE;
+                    if (send_ack_out) *send_ack_out = true;
+                    return;
+                }
+                bool is_same_dup = (st->active && st->written_bytes == 0U &&
+                                    st->auth_nonce == begin_nonce &&
+                                    st->expected_size == b->image_size &&
+                                    st->total_chunks == b->total_chunks &&
+                                    espnow_ota_sha256_equal(st->expected_sha256, b->sha256));
+                if (!is_same_dup && !mega_replay_win_check_and_update(&s_ota_auth.rx_win, begin_nonce)) {
+                    ESP_LOGW(TAG, "OTA BEGIN rejected: replayed nonce");
+                    ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_REJECT;
+                    ack_out->err_code = (uint8_t)ESPNOW_OTA_ERR_STATE;
+                    if (send_ack_out) *send_ack_out = true;
+                    return;
+                }
+            } else if (s_ota_auth.required) {
+                ESP_LOGW(TAG, "OTA BEGIN rejected: missing auth trailer");
+                ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_REJECT;
+                ack_out->err_code = (uint8_t)ESPNOW_OTA_ERR_STATE;
+                if (send_ack_out) *send_ack_out = true;
+                return;
+            }
+        }
         /* Idempotent duplicate BEGIN: if already pre-erased for the exact same image, re-ACK without re-erasing */
         if (st->active && st->written_bytes == 0U && st->expected_size == b->image_size &&
             st->total_chunks == b->total_chunks &&
@@ -218,6 +286,7 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
         st->expected_seq = 0U;
         st->total_chunks = b->total_chunks;
         st->wbuf_len = 0U;
+        st->auth_nonce = begin_nonce;
         memcpy(st->expected_sha256, b->sha256, ESPNOW_OTA_SHA256_LEN);
 
         ESP_LOGI(TAG, "OTA BEGIN accepted: ver='%s' size=%lu chunks=%lu chunk=%u win=%u -> slot '%s' (pre-erase=%lldms)",
@@ -331,6 +400,28 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
 
     if (msg_type == (uint8_t)ESPNOW_OTA_MSG_COMMIT && len >= (int)sizeof(espnow_ota_commit_pkt_t)) {
         const espnow_ota_commit_pkt_t *c = (const espnow_ota_commit_pkt_t *)data;
+        if (s_ota_auth.enabled) {
+            uint64_t commit_nonce = 0U;
+            bool has_auth = espnow_ota_pkt_has_auth(data, (size_t)len, sizeof(espnow_ota_commit_pkt_t));
+            if (has_auth) {
+                if (!espnow_ota_auth_verify(s_ota_auth.psk, "OTA1-COMMIT",
+                                            data, (size_t)len, sizeof(espnow_ota_commit_pkt_t),
+                                            &commit_nonce) ||
+                    (st->active && st->auth_nonce != 0U && commit_nonce != st->auth_nonce)) {
+                    ESP_LOGW(TAG, "OTA COMMIT rejected: HMAC-SHA256 / session nonce mismatch");
+                    ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_REJECT;
+                    ack_out->err_code = (uint8_t)ESPNOW_OTA_ERR_STATE;
+                    if (send_ack_out) *send_ack_out = true;
+                    return;
+                }
+            } else if (s_ota_auth.required || st->auth_nonce != 0U) {
+                ESP_LOGW(TAG, "OTA COMMIT rejected: missing auth trailer");
+                ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_REJECT;
+                ack_out->err_code = (uint8_t)ESPNOW_OTA_ERR_STATE;
+                if (send_ack_out) *send_ack_out = true;
+                return;
+            }
+        }
         if (!st->active || st->written_bytes != st->expected_size || c->image_size != st->expected_size) {
             abort_rx(st, ack_out, ESPNOW_OTA_ERR_SIZE, st->expected_seq);
             if (send_ack_out) *send_ack_out = true;
@@ -381,6 +472,22 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
     }
 
     if (msg_type == (uint8_t)ESPNOW_OTA_MSG_ABORT) {
+        if (s_ota_auth.enabled) {
+            uint64_t abort_nonce = 0U;
+            bool has_auth = espnow_ota_pkt_has_auth(data, (size_t)len, sizeof(espnow_ota_ack_pkt_t));
+            if (has_auth) {
+                if (!espnow_ota_auth_verify(s_ota_auth.psk, "OTA1-ABORT",
+                                            data, (size_t)len, sizeof(espnow_ota_ack_pkt_t),
+                                            &abort_nonce) ||
+                    (st->active && st->auth_nonce != 0U && abort_nonce != st->auth_nonce)) {
+                    ESP_LOGW(TAG, "OTA ABORT ignored: HMAC-SHA256 / session nonce mismatch");
+                    return;
+                }
+            } else if (s_ota_auth.required || (st->active && st->auth_nonce != 0U)) {
+                ESP_LOGW(TAG, "OTA ABORT ignored: missing auth trailer");
+                return;
+            }
+        }
         abort_rx(st, ack_out, ESPNOW_OTA_ERR_STATE, st->expected_seq);
         if (send_ack_out) *send_ack_out = true;
     }
@@ -392,6 +499,20 @@ void ota_mgr_tx_on_ack(ota_mgr_tx_state_t *st, const uint8_t *data, int len) {
     size_t copy_len = ((size_t)len < sizeof(ack)) ? (size_t)len : sizeof(ack);
     memcpy(&ack, data, copy_len);
     if (ack.magic != ESPNOW_OTA_MAGIC || ack.msg_type != (uint8_t)ESPNOW_OTA_MSG_ACK) return;
+
+    if (s_ota_auth.enabled && st->active && st->auth_nonce != 0U) {
+        uint64_t ack_nonce = 0U;
+        if (espnow_ota_pkt_has_auth(data, (size_t)len, sizeof(espnow_ota_ack_pkt_t))) {
+            if (!espnow_ota_auth_verify(s_ota_auth.psk, "OTA1-ACK",
+                                        data, (size_t)len, sizeof(espnow_ota_ack_pkt_t),
+                                        &ack_nonce) ||
+                ack_nonce != st->auth_nonce) {
+                return;
+            }
+        } else if (s_ota_auth.required) {
+            return;
+        }
+    }
 
     portENTER_CRITICAL(&s_tx_ack_mux);
     /* Preserve REJECT or RETRY or any advancing next_offset without losing newer progress */
@@ -469,7 +590,7 @@ static esp_err_t send_slot_wire(ota_mgr_tx_state_t *st, espnow_ota_tx_slot_t *sl
             return ESP_OK;
         }
         if (serr == ESP_ERR_ESPNOW_NO_MEM) {
-            vTaskDelay(pdMS_TO_TICKS(2));
+            vTaskDelay(pdMS_TO_TICKS(1));
             continue;
         }
         ESP_LOGW(TAG, "OTA TX chunk %" PRIu32 " esp_now_send err=%s", slot->seq, esp_err_to_name(serr));
@@ -525,13 +646,24 @@ esp_err_t ota_mgr_tx_begin_ex(ota_mgr_tx_state_t *st,
     memcpy(begin.sha256, st->sha256, ESPNOW_OTA_SHA256_LEN);
     snprintf(begin.version, sizeof(begin.version), "%s", st->version);
 
+    uint8_t begin_wire[sizeof(espnow_ota_begin_pkt_t) + ESPNOW_OTA_AUTH_TRAILER_LEN];
+    memcpy(begin_wire, &begin, sizeof(begin));
+    size_t begin_len = sizeof(begin);
+    if (s_ota_auth.enabled) {
+        st->auth_nonce = ota_next_session_nonce();
+        size_t slen = espnow_ota_auth_append(s_ota_auth.psk, "OTA1-BEGIN",
+                                             begin_wire, sizeof(begin), sizeof(begin_wire),
+                                             st->auth_nonce);
+        if (slen > 0U) begin_len = slen;
+    }
+
     espnow_ota_ack_pkt_t ack = {0};
     /* Allow up to 5 s per BEGIN attempt for RX 64 KB block pre-erase (3 attempts = 15 s max) */
     for (int attempt = 0; attempt < 3 && !st->abort_requested; attempt++) {
         portENTER_CRITICAL(&s_tx_ack_mux);
         st->got_ack = false;
         portEXIT_CRITICAL(&s_tx_ack_mux);
-        esp_now_send(peer_mac, (const uint8_t *)&begin, sizeof(begin));
+        esp_now_send(peer_mac, begin_wire, begin_len);
         if (wait_for_ota_ack(st, 0U, 5000U, &ack) == ESP_OK) {
             if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_REJECT) {
                 ESP_LOGE(TAG, "OTA BEGIN rejected by peer: err=%s",
@@ -739,13 +871,23 @@ esp_err_t ota_mgr_tx_commit(ota_mgr_tx_state_t *st) {
     };
     memcpy(commit.sha256, st->sha256, ESPNOW_OTA_SHA256_LEN);
 
+    uint8_t commit_wire[sizeof(espnow_ota_commit_pkt_t) + ESPNOW_OTA_AUTH_TRAILER_LEN];
+    memcpy(commit_wire, &commit, sizeof(commit));
+    size_t commit_len = sizeof(commit);
+    if (s_ota_auth.enabled && st->auth_nonce != 0U) {
+        size_t slen = espnow_ota_auth_append(s_ota_auth.psk, "OTA1-COMMIT",
+                                             commit_wire, sizeof(commit), sizeof(commit_wire),
+                                             st->auth_nonce);
+        if (slen > 0U) commit_len = slen;
+    }
+
     espnow_ota_ack_pkt_t ack = {0};
     uint32_t final_seq = st->next_seq;
     for (int attempt = 0; attempt < 5; attempt++) {
         portENTER_CRITICAL(&s_tx_ack_mux);
         st->got_ack = false;
         portEXIT_CRITICAL(&s_tx_ack_mux);
-        esp_now_send(st->peer_mac, (const uint8_t *)&commit, sizeof(commit));
+        esp_now_send(st->peer_mac, commit_wire, commit_len);
         if (wait_for_ota_ack(st, final_seq, 2500U, &ack) == ESP_OK) {
             st->active = false;
             tx_cleanup_window(st);
@@ -771,7 +913,16 @@ void ota_mgr_tx_abort(ota_mgr_tx_state_t *st) {
             .magic = ESPNOW_OTA_MAGIC,
             .msg_type = (uint8_t)ESPNOW_OTA_MSG_ABORT,
         };
-        esp_now_send(st->peer_mac, (const uint8_t *)&abort_pkt, sizeof(abort_pkt));
+        uint8_t abort_wire[sizeof(abort_pkt) + ESPNOW_OTA_AUTH_TRAILER_LEN];
+        memcpy(abort_wire, &abort_pkt, sizeof(abort_pkt));
+        size_t abort_len = sizeof(abort_pkt);
+        if (s_ota_auth.enabled && st->auth_nonce != 0U) {
+            size_t slen = espnow_ota_auth_append(s_ota_auth.psk, "OTA1-ABORT",
+                                                 abort_wire, sizeof(abort_pkt), sizeof(abort_wire),
+                                                 st->auth_nonce);
+            if (slen > 0U) abort_len = slen;
+        }
+        esp_now_send(st->peer_mac, abort_wire, abort_len);
         st->active = false;
     }
     tx_cleanup_window(st);

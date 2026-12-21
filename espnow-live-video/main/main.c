@@ -324,9 +324,10 @@ static uint8_t      s_vid_active_fps     = VID_TX_DEFAULT_FPS;
 static portMUX_TYPE s_vid_rcfg_mux       = portMUX_INITIALIZER_UNLOCKED;
 static bool         s_vid_rcfg_pending   = false;
 static uint8_t      s_vid_rcfg_src[6];
-static uint8_t      s_vid_rcfg_buf[sizeof(remote_cfg_req_t)];
+static uint8_t      s_vid_rcfg_buf[sizeof(remote_cfg_auth_req_t)];
 static int          s_vid_rcfg_len       = 0;
 static TaskHandle_t s_vid_rcfg_task      = NULL;
+static mega_auth_state_t s_vid_rcfg_auth;
 
 static void vid_tx_on_q_changed(uint8_t new_q) {
     if (!rt_cfg_vid_q_valid(new_q)) return;
@@ -649,7 +650,7 @@ static void vid_tx_rcfg_worker_task(void *arg) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
 
         uint8_t src_mac[6];
-        uint8_t buf[sizeof(remote_cfg_req_t)];
+        uint8_t buf[sizeof(remote_cfg_auth_req_t)];
         int len = 0;
         bool has_req = false;
 
@@ -666,8 +667,9 @@ static void vid_tx_rcfg_worker_task(void *arg) {
         if (!has_req) continue;
 
         remote_cfg_req_t req;
-        if (!remote_cfg_decode_req(buf, (size_t)len, &req)) {
-            ESP_LOGW(TAG, "Video TX remote cfg: invalid/corrupt request dropped");
+        uint64_t req_nonce = 0U;
+        if (!remote_cfg_decode_req_ex(buf, (size_t)len, &s_vid_rcfg_auth, &req, &req_nonce)) {
+            ESP_LOGW(TAG, "Video TX remote cfg: invalid/unauth/replayed request dropped");
             continue;
         }
         if (!remote_cfg_peer_mac_allowed(src_mac, C6_RX_MAC, true)) {
@@ -786,8 +788,10 @@ static void vid_tx_rcfg_worker_task(void *arg) {
                  rt_cfg_format_vid_fps(next_fps, nfps_s, sizeof(nfps_s)),
                  (unsigned)sleep_sec, (unsigned)ack.will_reboot);
 
-        uint8_t ack_wire[sizeof(remote_cfg_ack_t)];
-        size_t ack_len = remote_cfg_encode_ack(ack_wire, sizeof(ack_wire), &ack);
+        uint8_t ack_wire[sizeof(remote_cfg_auth_ack_t)];
+        size_t ack_len = (s_vid_rcfg_auth.enabled && req_nonce != 0U)
+            ? remote_cfg_encode_auth_ack(ack_wire, sizeof(ack_wire), &ack, req_nonce, s_vid_rcfg_auth.psk)
+            : remote_cfg_encode_ack(ack_wire, sizeof(ack_wire), &ack);
         if (ack_len > 0U) {
             atomic_store_explicit(&s_vid_rcfg_tx_pause, true, memory_order_release);
             vTaskDelay(pdMS_TO_TICKS(25));
@@ -822,8 +826,9 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
                 } else {
                     memset(s_vid_rcfg_src, 0, 6);
                 }
-                memcpy(s_vid_rcfg_buf, data, sizeof(remote_cfg_req_t));
-                s_vid_rcfg_len = (int)sizeof(remote_cfg_req_t);
+                size_t copy_len = ((size_t)len > sizeof(s_vid_rcfg_buf)) ? sizeof(s_vid_rcfg_buf) : (size_t)len;
+                memcpy(s_vid_rcfg_buf, data, copy_len);
+                s_vid_rcfg_len = (int)copy_len;
                 s_vid_rcfg_pending = true;
             }
             portEXIT_CRITICAL(&s_vid_rcfg_mux);
@@ -991,6 +996,7 @@ static void camera_tx_task(void *arg) {
     };
     ota_service_start(&ota_cfg);
     if (peer_ok && !s_vid_rcfg_task) {
+        (void)rt_cfg_init_auth_from_kconfig(&s_vid_rcfg_auth);
         xTaskCreate(vid_tx_rcfg_worker_task, "vid_rcfg", 4096, NULL, 4, &s_vid_rcfg_task);
     }
 
@@ -1866,6 +1872,8 @@ static volatile bool     s_rx_rcfg_got_ack  = false;
 static remote_cfg_ack_t  s_rx_rcfg_last_ack = {0};
 static uint32_t          s_rx_rcfg_seq      = 1U;
 static atomic_bool       s_rx_rcfg_busy     = false;
+static mega_auth_state_t s_rx_rcfg_auth;
+static uint64_t          s_rx_rcfg_exp_nonce = 0U;
 
 static esp_err_t vid_rx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
     uint8_t dst_mac[6];
@@ -1876,8 +1884,17 @@ static esp_err_t vid_rx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
 
     uint32_t seq = s_rx_rcfg_seq++;
     if (s_rx_rcfg_seq == 0U) s_rx_rcfg_seq = 1U;
-    uint8_t wire[sizeof(remote_cfg_req_t)];
-    size_t wire_len = remote_cfg_encode_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq);
+    uint8_t wire[sizeof(remote_cfg_auth_req_t)];
+    size_t wire_len;
+    if (s_rx_rcfg_auth.enabled) {
+        uint64_t nonce = mega_auth_next_nonce(&s_rx_rcfg_auth);
+        s_rx_rcfg_exp_nonce = nonce;
+        wire_len = remote_cfg_encode_auth_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq,
+                                              nonce, s_rx_rcfg_auth.psk);
+    } else {
+        s_rx_rcfg_exp_nonce = 0U;
+        wire_len = remote_cfg_encode_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq);
+    }
     if (wire_len == 0U) {
         rt_cfg_console_reply_ext('E', "Remote cfg: invalid op=%u arg=%u", (unsigned)op, (unsigned)arg0);
         return ESP_ERR_INVALID_ARG;
@@ -1976,7 +1993,7 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
         memcpy(&rmagic, data, sizeof(rmagic));
         if (rmagic == REMOTE_CFG_MAGIC && data[5] == (uint8_t)REMOTE_CFG_MSG_ACK) {
             remote_cfg_ack_t ack;
-            if (remote_cfg_decode_ack(data, (size_t)len, &ack)) {
+            if (remote_cfg_decode_ack_ex(data, (size_t)len, &s_rx_rcfg_auth, s_rx_rcfg_exp_nonce, &ack)) {
                 portENTER_CRITICAL(&s_rx_rcfg_mux);
                 s_rx_rcfg_last_ack = ack;
                 s_rx_rcfg_got_ack = true;
@@ -2166,11 +2183,8 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             s_agreed_sec     = (wifi_second_chan_t)ch_res.second_ch;
             s_agreed_bw      = use_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
             tx_tpc_init(&s_rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, TX_TPC_DEFAULT_ENABLED);
-            if (s_agreed_ch == VID_RENDEZVOUS_CH) {
-                s_target_pwr = tx_tpc_update(&s_rx_tpc, rssi, NULL);
-            } else {
-                s_target_pwr = tx_tpc_current(&s_rx_tpc);
-            }
+            s_target_pwr = tx_tpc_seed_from_handshake(
+                &s_rx_tpc, rssi, (s_agreed_ch == VID_RENDEZVOUS_CH), NULL);
             s_last_rssi      = rssi;
             s_last_nf        = nf;
             s_last_rx_us     = now;
@@ -2222,6 +2236,7 @@ static void usb_video_tx_task(void *arg) {
     usb_serial_jtag_driver_install(&ucfg);
     /* Start CLI/OTA console after USB-Serial-JTAG driver install (driver-mode RX, silent until host sends) */
     rt_cfg_console_configure_video(false, 0U, 0U, 0U, 0U, 0U, 0U);
+    (void)rt_cfg_init_auth_from_kconfig(&s_rx_rcfg_auth);
     rt_cfg_console_set_remote_hook(vid_rx_remote_cfg_cmd);
     rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, s_rx_fixed_ch);
     ota_service_cfg_t ota_cfg = {
@@ -2391,11 +2406,8 @@ static void rx_ctrl_task(void *arg) {
             esp_wifi_set_channel(s_agreed_ch, s_agreed_sec);
             add_or_update_peer(s_peer_mac, s_agreed_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
 
-            if (s_agreed_ch == VID_RENDEZVOUS_CH) {
-                tx_tpc_apply(&s_rx_tpc, (int8_t)s_last_rssi, TAG, "RX");
-            } else {
-                tx_tpc_apply_reset(&s_rx_tpc, TAG, "RX");
-            }
+            tx_tpc_apply_handshake(&s_rx_tpc, (int8_t)s_last_rssi,
+                                   (s_agreed_ch == VID_RENDEZVOUS_CH), TAG, "RX");
             s_target_pwr = tx_tpc_current(&s_rx_tpc);
             s_rx_linked = true;
             s_last_rx_us = esp_timer_get_time();

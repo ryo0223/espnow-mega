@@ -229,6 +229,26 @@ int8_t tx_tpc_update(tx_tpc_state_t *st, int8_t peer_rssi_dbm, bool *changed) {
     return tx_tpc_update_ex(st, peer_rssi_dbm, 0.0f, changed);
 }
 
+int8_t tx_tpc_seed_from_handshake(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
+                                  bool same_channel, bool *changed) {
+    if (changed) *changed = false;
+    if (!st) return TX_TPC_DEFAULT_MAX_QDBM;
+    if (same_channel) {
+        return tx_tpc_update(st, peer_rssi_dbm, changed);
+    }
+    if (!st->enabled) {
+        int8_t prev_pwr = st->cur_pwr_qdbm;
+        enter_max_mode(st);
+        if (changed) *changed = (st->cur_pwr_qdbm != prev_pwr);
+        return st->cur_pwr_qdbm;
+    }
+    /* Across a channel hop, only reduce immediately on unambiguous near-field overload. */
+    if (peer_rssi_dbm > (TX_TPC_SAT_RSSI_DBM + TX_TPC_CROSS_CH_SAT_MARGIN_DB)) {
+        return tx_tpc_update(st, peer_rssi_dbm, changed);
+    }
+    return st->cur_pwr_qdbm;
+}
+
 static int8_t qam64_backoff_target_for_level(const tx_tpc_state_t *st, uint8_t level) {
     int32_t backoff = 0;
     if (level >= 2U) {
@@ -240,10 +260,6 @@ static int8_t qam64_backoff_target_for_level(const tx_tpc_state_t *st, uint8_t l
     if (target < TX_TPC_ABS_MIN_QDBM) target = TX_TPC_ABS_MIN_QDBM;
     if (target > st->max_pwr_qdbm) target = st->max_pwr_qdbm;
     return (int8_t)target;
-}
-
-static int8_t qam64_backoff_target(const tx_tpc_state_t *st) {
-    return qam64_backoff_target_for_level(st, st->qam64_level);
 }
 
 static int8_t recompute_follower_pwr(tx_tpc_state_t *st, bool *changed) {
@@ -581,6 +597,15 @@ bool tx_tpc_apply_ex(tx_tpc_state_t *st, int8_t peer_rssi_dbm, float goodput_mbp
 bool tx_tpc_apply(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
                   const char *log_tag, const char *role) {
     return tx_tpc_apply_ex(st, peer_rssi_dbm, 0.0f, log_tag, role);
+}
+
+bool tx_tpc_apply_handshake(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
+                            bool same_channel, const char *log_tag, const char *role) {
+    if (!st) return false;
+    int8_t prev_pwr = st->cur_pwr_qdbm;
+    bool changed = false;
+    tx_tpc_seed_from_handshake(st, peer_rssi_dbm, same_channel, &changed);
+    return apply_hw_and_log(st, prev_pwr, changed, peer_rssi_dbm, 0.0f, log_tag, role);
 }
 
 bool tx_tpc_apply_target(tx_tpc_state_t *st, int8_t target_pwr_qdbm,

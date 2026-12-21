@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "mega_auth.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -39,11 +40,15 @@ extern "C" {
 #define ESPNOW_OTA_B64_CHUNK      1024U       /* Legacy base64 text-console chunk size */
 #define ESPNOW_OTA_APP_MAGIC      0xE9U       /* ESP-IDF image header magic */
 #define ESPNOW_OTA_FLASH_SEC_SZ   4096U       /* SPI NOR erase sector size */
-#define ESPNOW_OTA_WRITE_BUF_SZ   4096U       /* DRAM write staging size (4 KB aligned) */
+#define ESPNOW_OTA_WRITE_BUF_SZ   16384U      /* DRAM write staging size (16 KB, cuts flash cache-disable cycles 4x) */
 
-#define ESPNOW_OTA_WIN_DEFAULT    4U          /* Default pipelined window (safe AIMD start) */
+#define ESPNOW_OTA_WIN_DEFAULT    8U          /* Default pipelined window (faster AIMD start) */
 #define ESPNOW_OTA_WIN_MAX        16U         /* Hard upper bound on pipelined window */
 #define ESPNOW_OTA_RX_RING_DEPTH  16U         /* >= WIN_MAX to absorb bursts during flash erase */
+
+/* Control-packet authentication flag (stored in reserved[0] / reserved) & trailer size */
+#define ESPNOW_OTA_FLAG_AUTH      0x01U
+#define ESPNOW_OTA_AUTH_TRAILER_LEN MEGA_AUTH_TRAILER_LEN /* 8B nonce + 16B truncated HMAC-SHA256 */
 
 /* Binary serial framing for host-push (`ota bpush`) */
 #define ESPNOW_OTA_BIN_MAGIC_0    0x4FU       /* 'O' */
@@ -252,6 +257,39 @@ espnow_ota_tx_slot_t *espnow_ota_tx_win_next_retry(espnow_ota_tx_win_t *w,
                                                    int64_t rto_us,
                                                    bool force_immediate,
                                                    int64_t min_gap_us);
+
+/*
+ * Control-frame HMAC-SHA256 authentication helpers (BEGIN / COMMIT / ABORT / ACK).
+ * Authenticated wire frame = base struct (with ESPNOW_OTA_FLAG_AUTH set in reserved byte)
+ *                          + 8B LE nonce + 16B truncated HMAC-SHA256 tag.
+ *
+ * `domain` must separate message types ("OTA1-BEGIN", "OTA1-COMMIT", "OTA1-ABORT", "OTA1-ACK").
+ * Binding `image_size` + `sha256` + `nonce` in BEGIN & COMMIT cryptographically protects the
+ * entire firmware image with zero per-chunk HMAC overhead on OTA_DATA.
+ */
+size_t espnow_ota_auth_append(const uint8_t psk[MEGA_AUTH_PSK_LEN],
+                              const char *domain,
+                              uint8_t *buf, size_t base_len, size_t buf_cap,
+                              uint64_t nonce);
+bool   espnow_ota_auth_verify(const uint8_t psk[MEGA_AUTH_PSK_LEN],
+                              const char *domain,
+                              const uint8_t *buf, size_t total_len, size_t base_len,
+                              uint64_t *nonce_out);
+
+/* Typed control-packet auth wrappers. */
+static inline bool espnow_ota_pkt_has_auth(const uint8_t *buf, size_t len, size_t base_len) {
+    if (!buf || len < (base_len + ESPNOW_OTA_AUTH_TRAILER_LEN)) return false;
+    uint8_t msg_type = buf[4];
+    size_t flag_off;
+    if (msg_type == (uint8_t)ESPNOW_OTA_MSG_BEGIN) {
+        flag_off = offsetof(espnow_ota_begin_pkt_t, reserved);
+    } else if (msg_type == (uint8_t)ESPNOW_OTA_MSG_COMMIT) {
+        flag_off = offsetof(espnow_ota_commit_pkt_t, reserved);
+    } else {
+        flag_off = offsetof(espnow_ota_ack_pkt_t, reserved);
+    }
+    return (buf[flag_off] & ESPNOW_OTA_FLAG_AUTH) != 0U;
+}
 
 #ifdef __cplusplus
 }

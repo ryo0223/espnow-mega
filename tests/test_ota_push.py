@@ -108,41 +108,46 @@ class MockOtaDevice:
             self.bin_mode = False
 
     def write_bytes(self, data: bytes) -> None:
-        assert self.bin_mode, "write_bytes called outside binary mode"
-        assert len(data) >= 16
-        magic, op, flags, plen, seq, crc = struct.unpack_from(ota_push.OTA_BIN_HDR_FMT, data, 0)
-        assert magic == ota_push.OTA_BIN_MAGIC and flags == 0
-        payload = data[16 : 16 + plen]
-        assert len(payload) == plen
-        self.bin_frames_rx += 1
+        pos = 0
+        while pos < len(data):
+            if not self.bin_mode:
+                break
+            assert (len(data) - pos) >= 16
+            magic, op, flags, plen, seq, crc = struct.unpack_from(ota_push.OTA_BIN_HDR_FMT, data, pos)
+            assert magic == ota_push.OTA_BIN_MAGIC and flags == 0
+            pos += 16
+            payload = data[pos : pos + plen]
+            assert len(payload) == plen
+            pos += plen
+            self.bin_frames_rx += 1
 
-        if op == ota_push.OTA_BIN_OP_DATA:
-            assert (zlib.crc32(payload) & 0xFFFFFFFF) == crc
-            if seq == self.fail_on_chunk:
+            if op == ota_push.OTA_BIN_OP_DATA:
+                assert (zlib.crc32(payload) & 0xFFFFFFFF) == crc
+                if seq == self.fail_on_chunk:
+                    self.bin_mode = False
+                    self.rx_lines.append("OTA_HOST_ERR CHUNK_0x107")
+                    return
+                assert seq == self.expected_seq
+                self.buf.extend(payload)
+                self.expected_seq += 1
+                self._since_ack += 1
+                if self._since_ack >= self.ack_every or len(self.buf) == self.expected_size:
+                    self._since_ack = 0
+                    self.rx_lines.append(f"OTA_HOST_BACK {self.expected_seq} {len(self.buf)}")
+            elif op == ota_push.OTA_BIN_OP_COMMIT:
                 self.bin_mode = False
-                self.rx_lines.append("OTA_HOST_ERR CHUNK_0x107")
-                return
-            assert seq == self.expected_seq
-            self.buf.extend(payload)
-            self.expected_seq += 1
-            self._since_ack += 1
-            if self._since_ack >= self.ack_every or len(self.buf) == self.expected_size:
-                self._since_ack = 0
-                self.rx_lines.append(f"OTA_HOST_BACK {self.expected_seq} {len(self.buf)}")
-        elif op == ota_push.OTA_BIN_OP_COMMIT:
-            self.bin_mode = False
-            if self.fail_commit:
-                self.rx_lines.append("OTA_HOST_ERR COMMIT_0x103")
-                return
-            assert len(self.buf) == self.expected_size
-            assert hashlib.sha256(self.buf).hexdigest() == self.expected_sha
-            self.committed = True
-            self.rx_lines.append("OTA_HOST_DONE")
-        elif op == ota_push.OTA_BIN_OP_ABORT:
-            self.aborted = True
-            self.bin_mode = False
-        else:
-            raise AssertionError(f"Unknown binary op {op}")
+                if self.fail_commit:
+                    self.rx_lines.append("OTA_HOST_ERR COMMIT_0x103")
+                    return
+                assert len(self.buf) == self.expected_size
+                assert hashlib.sha256(self.buf).hexdigest() == self.expected_sha
+                self.committed = True
+                self.rx_lines.append("OTA_HOST_DONE")
+            elif op == ota_push.OTA_BIN_OP_ABORT:
+                self.aborted = True
+                self.bin_mode = False
+            else:
+                raise AssertionError(f"Unknown binary op {op}")
 
     def read_line_nowait(self):
         return self.rx_lines.popleft() if self.rx_lines else None
@@ -190,10 +195,10 @@ def test_parse_host_response() -> None:
 
 
 def test_push_firmware_binary_pipelined() -> None:
-    assert ota_push.DEFAULT_WINDOW == 4
-    # 15 chunks at 1440B (21,000 B total), coalesced ACK every 2 chunks, default window=4
+    assert ota_push.DEFAULT_WINDOW == 12
+    # 15 chunks at 1440B (21,000 B total), coalesced ACK every 2 chunks, default window=12
     img = make_fake_esp_image(21000, chip_id=0x0009)
-    dev = MockOtaDevice(chunk_size=1440, win_size=4, ack_every=2)
+    dev = MockOtaDevice(chunk_size=1440, win_size=12, ack_every=2)
     progress = []
     info = ota_push.push_firmware_binary(
         dev,

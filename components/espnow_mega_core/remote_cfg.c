@@ -1,20 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "remote_cfg.h"
 #include "idle_sleep.h"
+#include "ota_proto.h"
 
 #include <string.h>
 
 uint32_t remote_cfg_crc32(const uint8_t *data, size_t len) {
-    uint32_t crc = 0xFFFFFFFFU;
-    if (!data) return 0U;
-    for (size_t i = 0; i < len; i++) {
-        crc ^= (uint32_t)data[i];
-        for (int b = 0; b < 8; b++) {
-            uint32_t mask = (uint32_t)-(int32_t)(crc & 1U);
-            crc = (crc >> 1) ^ (0xEDB88320U & mask);
-        }
-    }
-    return ~crc;
+    return espnow_ota_crc32(data, len);
 }
 
 bool remote_cfg_op_valid(uint8_t op, uint16_t arg0) {
@@ -83,6 +75,92 @@ bool remote_cfg_decode_req(const uint8_t *buf, size_t len, remote_cfg_req_t *out
     return true;
 }
 
+static void rcfg_put_u64_le(uint8_t out[8], uint64_t v) {
+    for (size_t i = 0U; i < 8U; i++) {
+        out[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
+    }
+}
+
+static uint64_t rcfg_get_u64_le(const uint8_t in[8]) {
+    uint64_t v = 0U;
+    for (size_t i = 0U; i < 8U; i++) {
+        v |= ((uint64_t)in[i]) << (i * 8U);
+    }
+    return v;
+}
+
+size_t remote_cfg_encode_auth_req(uint8_t *buf, size_t buf_len,
+                                  remote_cfg_op_t op, uint16_t arg0, uint32_t seq,
+                                  uint64_t nonce, const uint8_t psk[MEGA_AUTH_PSK_LEN]) {
+    if (!buf || !psk || nonce == 0U || buf_len < sizeof(remote_cfg_auth_req_t)) return 0U;
+    if (!remote_cfg_op_valid((uint8_t)op, arg0)) return 0U;
+
+    remote_cfg_auth_req_t pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.req.magic    = REMOTE_CFG_MAGIC;
+    pkt.req.version  = REMOTE_CFG_VERSION_AUTH;
+    pkt.req.msg_type = (uint8_t)REMOTE_CFG_MSG_REQ;
+    pkt.req.op       = (uint8_t)op;
+    pkt.req.arg0     = arg0;
+    pkt.req.seq      = seq;
+    pkt.req.crc32    = remote_cfg_crc32((const uint8_t *)&pkt.req, offsetof(remote_cfg_req_t, crc32));
+    uint8_t nonce_le[8];
+    rcfg_put_u64_le(nonce_le, nonce);
+    memcpy(&pkt.nonce, nonce_le, sizeof(nonce_le));
+    mega_auth_compute_tag(psk, "RCFG-REQ",
+                          (const uint8_t *)&pkt.req, sizeof(pkt.req),
+                          nonce_le, sizeof(nonce_le),
+                          pkt.tag);
+    memcpy(buf, &pkt, sizeof(pkt));
+    return sizeof(pkt);
+}
+
+bool remote_cfg_decode_req_ex(const uint8_t *buf, size_t len,
+                              mega_auth_state_t *auth,
+                              remote_cfg_req_t *out, uint64_t *nonce_out) {
+    if (nonce_out) *nonce_out = 0U;
+    if (!buf || !out || len < sizeof(remote_cfg_req_t)) return false;
+
+    uint8_t ver = buf[4];
+    if (ver == REMOTE_CFG_VERSION_AUTH) {
+        if (!auth || !auth->enabled || len < sizeof(remote_cfg_auth_req_t)) return false;
+        remote_cfg_auth_req_t pkt;
+        memcpy(&pkt, buf, sizeof(pkt));
+        if (pkt.req.magic != REMOTE_CFG_MAGIC ||
+            pkt.req.msg_type != (uint8_t)REMOTE_CFG_MSG_REQ) {
+            return false;
+        }
+        uint32_t expect_crc = remote_cfg_crc32((const uint8_t *)&pkt.req,
+                                               offsetof(remote_cfg_req_t, crc32));
+        if (pkt.req.crc32 != expect_crc || !remote_cfg_op_valid(pkt.req.op, pkt.req.arg0)) {
+            return false;
+        }
+        uint8_t nonce_le[8];
+        memcpy(nonce_le, &pkt.nonce, sizeof(nonce_le));
+        uint64_t nonce = rcfg_get_u64_le(nonce_le);
+        if (!mega_replay_win_check_only(&auth->rx_win, nonce)) {
+            return false;
+        }
+        uint8_t expect_tag[MEGA_AUTH_TAG_LEN];
+        mega_auth_compute_tag(auth->psk, "RCFG-REQ",
+                              (const uint8_t *)&pkt.req, sizeof(pkt.req),
+                              nonce_le, sizeof(nonce_le),
+                              expect_tag);
+        if (!mega_auth_ct_equal(pkt.tag, expect_tag, MEGA_AUTH_TAG_LEN)) {
+            return false;
+        }
+        (void)mega_replay_win_check_and_update(&auth->rx_win, nonce);
+        *out = pkt.req;
+        if (nonce_out) *nonce_out = nonce;
+        return true;
+    }
+
+    if (auth && auth->enabled && auth->required) {
+        return false;
+    }
+    return remote_cfg_decode_req(buf, len, out);
+}
+
 size_t remote_cfg_encode_ack(uint8_t *buf, size_t buf_len, const remote_cfg_ack_t *ack) {
     if (!buf || !ack || buf_len < sizeof(remote_cfg_ack_t)) return 0U;
 
@@ -112,6 +190,73 @@ bool remote_cfg_decode_ack(const uint8_t *buf, size_t len, remote_cfg_ack_t *out
     }
     *out = pkt;
     return true;
+}
+
+size_t remote_cfg_encode_auth_ack(uint8_t *buf, size_t buf_len,
+                                  const remote_cfg_ack_t *ack,
+                                  uint64_t nonce, const uint8_t psk[MEGA_AUTH_PSK_LEN]) {
+    if (!buf || !ack || !psk || nonce == 0U || buf_len < sizeof(remote_cfg_auth_ack_t)) return 0U;
+
+    remote_cfg_auth_ack_t pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.ack          = *ack;
+    pkt.ack.magic    = REMOTE_CFG_MAGIC;
+    pkt.ack.version  = REMOTE_CFG_VERSION_AUTH;
+    pkt.ack.msg_type = (uint8_t)REMOTE_CFG_MSG_ACK;
+    pkt.ack.crc32    = remote_cfg_crc32((const uint8_t *)&pkt.ack, offsetof(remote_cfg_ack_t, crc32));
+    uint8_t nonce_le[8];
+    rcfg_put_u64_le(nonce_le, nonce);
+    memcpy(&pkt.nonce, nonce_le, sizeof(nonce_le));
+    mega_auth_compute_tag(psk, "RCFG-ACK",
+                          (const uint8_t *)&pkt.ack, sizeof(pkt.ack),
+                          nonce_le, sizeof(nonce_le),
+                          pkt.tag);
+    memcpy(buf, &pkt, sizeof(pkt));
+    return sizeof(pkt);
+}
+
+bool remote_cfg_decode_ack_ex(const uint8_t *buf, size_t len,
+                              const mega_auth_state_t *auth,
+                              uint64_t expected_nonce,
+                              remote_cfg_ack_t *out) {
+    if (!buf || !out || len < sizeof(remote_cfg_ack_t)) return false;
+
+    uint8_t ver = buf[4];
+    if (ver == REMOTE_CFG_VERSION_AUTH) {
+        if (!auth || !auth->enabled || len < sizeof(remote_cfg_auth_ack_t)) return false;
+        remote_cfg_auth_ack_t pkt;
+        memcpy(&pkt, buf, sizeof(pkt));
+        if (pkt.ack.magic != REMOTE_CFG_MAGIC ||
+            pkt.ack.msg_type != (uint8_t)REMOTE_CFG_MSG_ACK) {
+            return false;
+        }
+        uint32_t expect_crc = remote_cfg_crc32((const uint8_t *)&pkt.ack,
+                                               offsetof(remote_cfg_ack_t, crc32));
+        if (pkt.ack.crc32 != expect_crc) {
+            return false;
+        }
+        uint8_t nonce_le[8];
+        memcpy(nonce_le, &pkt.nonce, sizeof(nonce_le));
+        uint64_t nonce = rcfg_get_u64_le(nonce_le);
+        if (expected_nonce != 0U && nonce != expected_nonce) {
+            return false;
+        }
+        uint8_t expect_tag[MEGA_AUTH_TAG_LEN];
+        mega_auth_compute_tag(auth->psk, "RCFG-ACK",
+                              (const uint8_t *)&pkt.ack, sizeof(pkt.ack),
+                              nonce_le, sizeof(nonce_le),
+                              expect_tag);
+        if (!mega_auth_ct_equal(pkt.tag, expect_tag, MEGA_AUTH_TAG_LEN)) {
+            return false;
+        }
+        *out = pkt.ack;
+        return true;
+    }
+
+    if (auth && auth->enabled && auth->required) {
+        return false;
+    }
+    return remote_cfg_decode_ack(buf, len, out);
 }
 
 bool remote_cfg_peer_mac_allowed(const uint8_t src_mac[6],

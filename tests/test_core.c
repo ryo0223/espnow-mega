@@ -19,6 +19,7 @@
 #include "idle_sleep.h"
 #include "ota_proto.h"
 #include "ota_service.h"
+#include "mega_auth.h"
 #include "rx_fb_trig.h"
 #include "async_log.h"
 #include "tx_probe_acct.h"
@@ -2259,6 +2260,33 @@ static void test_tx_tpc(void) {
     assert(changed && p == TX_TPC_NEAR_MIN_QDBM && tx_tpc_is_reduced(&rx_tpc) && !tx_tpc_is_probing(&rx_tpc));
     assert(tx_tpc_sync_target(&tx_tpc, p, -20, &changed) == TX_TPC_NEAR_MIN_QDBM && changed && tx_tpc_is_reduced(&tx_tpc));
 
+    /* 1b. Cross-channel handshake seed (rendezvous -> data channel hop):
+     *     Only unambiguous near-field overload (> TX_TPC_SAT_RSSI_DBM + 4 dB = -21 dBm)
+     *     reduces immediately across a hop; ambiguous strong RSSI (-21..-52 dBm) must stay
+     *     at max power and NOT pollute the data-channel RSSI EWMA. */
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    p = tx_tpc_seed_from_handshake(&rx_tpc, -18, false, &changed);
+    assert(changed && p == TX_TPC_NEAR_MIN_QDBM && tx_tpc_is_reduced(&rx_tpc) && rx_tpc.rssi_valid);
+    /* Re-calling on the same state is idempotent (no oscillation). */
+    assert(tx_tpc_seed_from_handshake(&rx_tpc, -18, false, &changed) == TX_TPC_NEAR_MIN_QDBM && !changed);
+
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    assert(tx_tpc_seed_from_handshake(&rx_tpc, -21, false, &changed) == TX_TPC_DEFAULT_MAX_QDBM && !changed && !rx_tpc.rssi_valid);
+    assert(tx_tpc_seed_from_handshake(&rx_tpc, -22, false, &changed) == TX_TPC_DEFAULT_MAX_QDBM && !changed && !rx_tpc.rssi_valid);
+    assert(tx_tpc_seed_from_handshake(&rx_tpc, -37, false, &changed) == TX_TPC_DEFAULT_MAX_QDBM && !changed && !rx_tpc.rssi_valid);
+    assert(tx_tpc_seed_from_handshake(&rx_tpc, -47, false, &changed) == TX_TPC_DEFAULT_MAX_QDBM && !changed && !rx_tpc.rssi_valid);
+    assert(tx_tpc_seed_from_handshake(&rx_tpc, -65, false, &changed) == TX_TPC_DEFAULT_MAX_QDBM && !changed && !rx_tpc.rssi_valid);
+
+    /* Same-channel handshake delegates to tx_tpc_update(). */
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    assert(tx_tpc_seed_from_handshake(&rx_tpc, -20, true, &changed) == TX_TPC_NEAR_MIN_QDBM && changed);
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    assert(tx_tpc_seed_from_handshake(&rx_tpc, -30, true, &changed) == TX_TPC_DEFAULT_MAX_QDBM && !changed && rx_tpc.rssi_valid);
+
+    /* Disabled TPC holds max power even on unambiguous cross-channel overload. */
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, false);
+    assert(tx_tpc_seed_from_handshake(&rx_tpc, -10, false, &changed) == TX_TPC_DEFAULT_MAX_QDBM && !changed && !tx_tpc_is_reduced(&rx_tpc));
+
     /* 2. Ambiguous zone (-52..-25 dBm, including -35..-25 dBm Ch 6 HELLO from cap-auto-1m) with NO goodput
      *    must stay at max power and require the normal goodput-verified reversible probe */
     tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
@@ -2802,16 +2830,16 @@ static void test_ota_proto(void) {
     assert(rt_cfg_parse_line("ota bpush 1000 9 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef abc").type == RT_CFG_CMD_INVALID);
 
     /* 9. Sliding-window TX tracker: clamp, AIMD cwnd, cumulative ACK, SACK, rx_free, RTO/NACK */
-    assert(ESPNOW_OTA_WIN_DEFAULT == 4U);
-    assert(espnow_ota_clamp_window(0) == 4U);
+    assert(ESPNOW_OTA_WIN_DEFAULT == 8U);
+    assert(espnow_ota_clamp_window(0) == 8U);
     assert(espnow_ota_clamp_window(1) == 1U);
     assert(espnow_ota_clamp_window(8) == 8U);
     assert(espnow_ota_clamp_window(16) == 16U);
     assert(espnow_ota_clamp_window(99) == ESPNOW_OTA_WIN_MAX);
 
     espnow_ota_tx_win_t win;
-    espnow_ota_tx_win_init(&win, 1440, 8); /* ceiling=8, AIMD starts conservatively at cwnd=4 */
-    assert(win.chunk_size == 1440 && win.win_size == 8 && win.cwnd == 4);
+    espnow_ota_tx_win_init(&win, 1440, 4); /* ceiling=4, cwnd clamped to min(4, 8)=4 */
+    assert(win.chunk_size == 1440 && win.win_size == 4 && win.cwnd == 4);
     assert(espnow_ota_tx_win_in_flight(&win) == 0U && espnow_ota_tx_win_can_push(&win));
     assert(espnow_ota_tx_win_eff_window(&win) == 4U);
 
@@ -2862,43 +2890,43 @@ static void test_ota_proto(void) {
     assert(espnow_ota_tx_win_push(&win, 5, dummy, 512, dcrc, 300000LL) == NULL);
     assert(espnow_ota_tx_win_push(&win, 4, dummy, 512, dcrc, 300000LL) != NULL);
 
-    /* 10. AIMD additive increase (+1 after 4*cwnd clean chunks) & multiplicative decrease (once/epoch) */
+    /* 10. AIMD growth (+1 per 2*cwnd at/above ssthresh, +1 per cwnd in slow-start) & multiplicative decrease */
     espnow_ota_tx_win_t aw;
-    espnow_ota_tx_win_init(&aw, 1440, 8);
-    assert(aw.cwnd == 4U);
+    espnow_ota_tx_win_init(&aw, 1440, 12);
+    assert(aw.cwnd == 8U && aw.ssthresh == 12U);
     uint32_t seq = 0U;
     uint32_t off = 0U;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 8; i++) {
         assert(espnow_ota_tx_win_push(&aw, seq, dummy, 1440, dcrc, (int64_t)(seq + 1U) * 1000LL) != NULL);
         seq++;
         off += 1440U;
         assert(espnow_ota_tx_win_on_ack(&aw, off, 0U) == 1U);
     }
-    assert(aw.cwnd == 5U); /* Grew 4 -> 5 after 16 (4*4) clean chunks */
+    assert(aw.cwnd == 9U); /* Slow-start grew 8 -> 9 after 8 (1*8) clean chunks */
 
-    /* Push 4 chunks (seq 16..19), trigger loss -> cwnd halves 5 -> 2 once, second loss in same epoch ignored */
+    /* Push 4 chunks (seq 8..11), trigger loss -> cwnd halves 9 -> 4 once, second loss in same epoch ignored */
     for (int i = 0; i < 4; i++) {
         assert(espnow_ota_tx_win_push(&aw, seq, dummy, 1440, dcrc, 100000LL + i * 1000LL) != NULL);
         seq++;
     }
     espnow_ota_tx_win_on_loss(&aw, 120000LL);
-    assert(aw.cwnd == 2U && aw.loss_recover_seq == 20U);
+    assert(aw.cwnd == 4U && aw.ssthresh == 4U && aw.loss_recover_seq == 12U);
     espnow_ota_tx_win_on_loss(&aw, 121000LL); /* Same recovery epoch: must NOT halve again */
-    assert(aw.cwnd == 2U);
-    /* Post-loss slot 16 is immediately eligible for fast retransmit after min_gap_us (not 250ms RTO) */
+    assert(aw.cwnd == 4U);
+    /* Post-loss slot 8 is immediately eligible for fast retransmit after min_gap_us (not 250ms RTO) */
     espnow_ota_tx_slot_t *fr = espnow_ota_tx_win_next_retry(&aw, 125000LL, 250000LL, false, 15000LL);
-    assert(fr != NULL && fr->seq == 16U);
-    /* Retiring all 4 exits recovery; 8 (4*2) clean chunks then grow cwnd 2 -> 3 */
+    assert(fr != NULL && fr->seq == 8U);
+    /* Retiring all 4 exits recovery; 8 (2*4, congestion avoidance) clean chunks then grow cwnd 4 -> 5 */
     assert(espnow_ota_tx_win_on_ack(&aw, off + 4U * 1440U, 0U) == 4U);
     off += 4U * 1440U;
-    assert(aw.base_seq == 20U && aw.cwnd == 2U);
+    assert(aw.base_seq == 12U && aw.cwnd == 4U);
     for (int i = 0; i < 8; i++) {
         assert(espnow_ota_tx_win_push(&aw, seq, dummy, 1440, dcrc, 200000LL + i * 1000LL) != NULL);
         seq++;
         off += 1440U;
         assert(espnow_ota_tx_win_on_ack(&aw, off, 0U) == 1U);
     }
-    assert(aw.cwnd == 3U);
+    assert(aw.cwnd == 5U);
 }
 
 static void test_remote_cfg(void) {
@@ -3471,6 +3499,114 @@ static void test_rx_fb_trig(void) {
     assert(!tr.urgent && tr.pending_drops == 0U);
 }
 
+static void test_mega_auth_and_security(void) {
+    /* 1. FIPS 180-4 SHA-256("abc") */
+    uint8_t digest[MEGA_AUTH_SHA256_LEN];
+    static const uint8_t sha_abc[32] = {
+        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+        0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+    };
+    mega_sha256((const uint8_t *)"abc", 3U, digest);
+    assert(memcmp(digest, sha_abc, 32) == 0);
+
+    /* 2. RFC 4231 HMAC-SHA256 Test Case 2 (key="Jefe", data="what do ya want for nothing?") */
+    static const uint8_t hmac_tc2[32] = {
+        0x5b,0xdc,0xc1,0x46,0xbf,0x60,0x75,0x4e,0x6a,0x04,0x24,0x26,0x08,0x95,0x75,0xc7,
+        0x5a,0x00,0x3f,0x08,0x9d,0x27,0x39,0x83,0x9d,0xec,0x58,0xb9,0x64,0xec,0x38,0x43
+    };
+    const char *msg = "what do ya want for nothing?";
+    mega_hmac_sha256((const uint8_t *)"Jefe", 4U, (const uint8_t *)msg, strlen(msg), digest);
+    assert(memcmp(digest, hmac_tc2, 32) == 0);
+
+    /* 3. PSK hex parsing */
+    uint8_t psk[MEGA_AUTH_PSK_LEN], bad_psk[MEGA_AUTH_PSK_LEN];
+    const char *psk_hex = "00112233445566778899aabbccddeeff0123456789abcdefdeadbeefcafebabe";
+    assert(mega_auth_parse_psk_hex(psk_hex, psk));
+    assert(!mega_auth_parse_psk_hex("0011", bad_psk));
+    memset(bad_psk, 0xFF, sizeof(bad_psk));
+
+    /* 4. 64-bit sliding anti-replay window */
+    mega_replay_win_t rw;
+    mega_replay_win_reset(&rw);
+    assert(!mega_replay_win_check_and_update(&rw, 0U)); /* nonce 0 always rejected */
+    assert(mega_replay_win_check_and_update(&rw, 100U));
+    assert(!mega_replay_win_check_and_update(&rw, 100U)); /* duplicate */
+    assert(mega_replay_win_check_and_update(&rw, 98U));   /* in-window reorder */
+    assert(!mega_replay_win_check_and_update(&rw, 98U));  /* dup reordered */
+    assert(!mega_replay_win_check_and_update(&rw, 36U));  /* delta=64 -> stale */
+    assert(mega_replay_win_check_and_update(&rw, 200U));  /* forward jump */
+    assert(!mega_replay_win_check_and_update(&rw, 100U)); /* now stale */
+
+    /* 5. Authenticated remote_cfg v2 REQ & ACK (tamper, wrong PSK, replay, legacy reject) */
+    mega_auth_state_t rx_auth, tx_auth;
+    mega_auth_init(&rx_auth);
+    mega_auth_init(&tx_auth);
+    assert(mega_auth_set_psk(&rx_auth, psk, true));
+    assert(mega_auth_set_psk(&tx_auth, psk, true));
+
+    uint8_t wire[128];
+    uint64_t n1 = 0x0000000100000001ULL;
+    size_t req_len = remote_cfg_encode_auth_req(wire, sizeof(wire), REMOTE_CFG_OP_SET_TX_RUN, 0U, 7U, n1, psk);
+    assert(req_len == sizeof(remote_cfg_auth_req_t));
+
+    remote_cfg_req_t out_req;
+    uint64_t out_nonce = 0U;
+    /* Tampered byte rejected without advancing replay window */
+    wire[10] ^= 0x01U;
+    assert(!remote_cfg_decode_req_ex(wire, req_len, &rx_auth, &out_req, &out_nonce));
+    wire[10] ^= 0x01U;
+    /* Valid auth REQ succeeds once, replay rejected second time */
+    assert(remote_cfg_decode_req_ex(wire, req_len, &rx_auth, &out_req, &out_nonce));
+    assert(out_req.op == REMOTE_CFG_OP_SET_TX_RUN && out_req.arg0 == 0U && out_req.seq == 7U && out_nonce == n1);
+    assert(!remote_cfg_decode_req_ex(wire, req_len, &rx_auth, &out_req, &out_nonce));
+    /* Wrong PSK rejected */
+    size_t bad_len = remote_cfg_encode_auth_req(wire, sizeof(wire), REMOTE_CFG_OP_SHOW, 0U, 8U, n1 + 1U, bad_psk);
+    assert(!remote_cfg_decode_req_ex(wire, bad_len, &rx_auth, &out_req, &out_nonce));
+    /* Legacy v1 rejected when auth required */
+    size_t v1_len = remote_cfg_encode_req(wire, sizeof(wire), REMOTE_CFG_OP_SHOW, 0U, 9U);
+    assert(!remote_cfg_decode_req_ex(wire, v1_len, &rx_auth, &out_req, &out_nonce));
+    /* Legacy v1 accepted when auth optional */
+    rx_auth.required = false;
+    assert(remote_cfg_decode_req_ex(wire, v1_len, &rx_auth, &out_req, &out_nonce));
+
+    /* Authenticated ACK bound to expected nonce */
+    remote_cfg_ack_t ack_in, ack_out;
+    memset(&ack_in, 0, sizeof(ack_in));
+    ack_in.op = REMOTE_CFG_OP_SET_TX_RUN;
+    ack_in.status = REMOTE_CFG_STATUS_OK;
+    ack_in.seq = 7U;
+    ack_in.active_ch = 13U;
+    size_t ack_len = remote_cfg_encode_auth_ack(wire, sizeof(wire), &ack_in, n1, psk);
+    assert(ack_len == sizeof(remote_cfg_auth_ack_t));
+    assert(!remote_cfg_decode_ack_ex(wire, ack_len, &tx_auth, n1 + 1U, &ack_out)); /* wrong nonce */
+    assert(remote_cfg_decode_ack_ex(wire, ack_len, &tx_auth, n1, &ack_out));
+    assert(ack_out.seq == 7U && ack_out.active_ch == 13U);
+
+    /* 6. OTA control packet HMAC-SHA256 signing/verification & domain separation */
+    espnow_ota_begin_pkt_t begin;
+    memset(&begin, 0, sizeof(begin));
+    begin.magic = ESPNOW_OTA_MAGIC;
+    begin.msg_type = (uint8_t)ESPNOW_OTA_MSG_BEGIN;
+    begin.window_size = 12U;
+    begin.chip_id = 0x0009U;
+    begin.chunk_size = ESPNOW_OTA_CHUNK_MAX;
+    begin.image_size = 819200U;
+    begin.total_chunks = 569U;
+    memset(begin.sha256, 0xAB, sizeof(begin.sha256));
+    uint8_t obuf[sizeof(begin) + ESPNOW_OTA_AUTH_TRAILER_LEN];
+    memcpy(obuf, &begin, sizeof(begin));
+    size_t olen = espnow_ota_auth_append(psk, "OTA1-BEGIN", obuf, sizeof(begin), sizeof(obuf), 0x123456789ABCDEF0ULL);
+    assert(olen == sizeof(obuf));
+    assert(espnow_ota_pkt_has_auth(obuf, olen, sizeof(begin)));
+    uint64_t ononce = 0U;
+    assert(espnow_ota_auth_verify(psk, "OTA1-BEGIN", obuf, olen, sizeof(begin), &ononce));
+    assert(ononce == 0x123456789ABCDEF0ULL);
+    assert(!espnow_ota_auth_verify(psk, "OTA1-COMMIT", obuf, olen, sizeof(begin), &ononce)); /* domain sep */
+    assert(!espnow_ota_auth_verify(bad_psk, "OTA1-BEGIN", obuf, olen, sizeof(begin), &ononce)); /* wrong key */
+    obuf[offsetof(espnow_ota_begin_pkt_t, sha256)] ^= 0x01U;
+    assert(!espnow_ota_auth_verify(psk, "OTA1-BEGIN", obuf, olen, sizeof(begin), &ononce)); /* tampered hash */
+}
+
 int main(void) {
     test_fec_rs2_block(8, 256);
     test_fec_rs2_block(10, 197);
@@ -3485,6 +3621,7 @@ int main(void) {
     test_rt_cfg();
     test_ota_proto();
     test_ota_service();
+    test_mega_auth_and_security();
     test_rx_fb_trig();
     test_remote_cfg();
     test_idle_sleep();

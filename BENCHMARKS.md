@@ -58,6 +58,17 @@ All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified 
 
 - **Same-day 1 m progression (`2026-12-20`, Ch 13 fixed, `60 s`, uncapped adaptive):** `26.23 Mbps` → `29.21 Mbps` (rung-scoped TPC Stage 1) → `31.22 Mbps` (ratio-based unicast FEC bypass return) → `33.16 Mbps` (`build-wake2`).
 
+### `2026-12-21` Follow-Up Runs (`v0.0.4-8-g1fecda25-dirty`, S3 TX → C6 RX, `Ch 13 HT40`)
+
+Cross-channel handshake TPC seed (`tx_tpc_seed_from_handshake` / `tx_tpc_apply_handshake`) + `mega_auth` HMAC-SHA256 control-plane auth (open compat mode) + OTA pipeline optimizations (`win=12`, `16 KB` write staging, 256-entry table CRC-32, 4-chunk ACK coalescing, batched `OTB1` writes):
+
+| Scenario | Config | Average | After 15 s | Peak / Max | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1 m Unicast (`30 s`)** | `Ch 13` fixed, `19.50 dBm` sustained (`25` full windows) | **`30.91 Mbps`** (`31.55 Mbps` sustained) | `30.96 Mbps` | **`35.09 Mbps`** | `ewma=-127` at handshake (no Ch 11 pollution); `13/16` zero-drop sustained (`18/25` overall), `24` drops, `7` `fec_recov` |
+| **1 m Unicast (`5 min`)** | `Ch 13` fixed, `303` full windows (`1.4–305.7 s`) | **`24.05 Mbps`** (`32.00–36.36 Mbps` clean!) | `24.87 Mbps` | **`40.07 Mbps`** | `0–90 s`: ambient interferer (`nf=-94..-96 dBm`, `7.35–8.42 Mbps`); `150–305 s` clean (`nf=-98 dBm`): **`32.00–36.36 Mbps`** at **`13.00 dBm`** TX power |
+| **ESP-NOW OTA (`win=12`, both sides new)** | C6 USB → S3 RX, `831,984 B` (`812.5 KB`) | **`156.9 KB/s`** end-to-end (`5.18 s`) | — | **`338.5 KB/s`** pure data | `cwnd=8 → 12`, **`rtx=0`**; pure transfer **`2.40 s`**, SHA-256 + commit **`0.32 s`** (`298.7 KB/s`), `OTA_BEGIN` pre-erase **`~2.46 s`** (47% of wall time) |
+| **ESP-NOW OTA (`win=16`, both sides new)** | C6 USB → S3 RX, `831,984 B` (`812.5 KB`) | **`158.2 KB/s`** end-to-end (`5.14 s`) | — | **`331.6 KB/s`** pure data | `cwnd=8 → 16`, **`rtx=0`**; pure transfer **`2.45 s`**, commit **`0.33 s`** (`win=12` already saturates the link) |
+
 ---
 
 ### `v0.0.3` Verified Benchmarks (2026-12-19, HW Debug Stats OFF)

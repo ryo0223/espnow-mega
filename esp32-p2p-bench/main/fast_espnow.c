@@ -303,10 +303,12 @@ static portMUX_TYPE s_rcfg_mux         = portMUX_INITIALIZER_UNLOCKED;
 
 static bool         s_rcfg_got_ack     = false;
 static remote_cfg_ack_t s_rcfg_last_ack;
+static mega_auth_state_t s_rcfg_auth;
+static uint64_t     s_rcfg_exp_nonce   = 0U;
 
 static bool         s_rcfg_req_pending = false;
 static uint8_t      s_rcfg_req_src[6]  = {0};
-static uint8_t      s_rcfg_req_buf[sizeof(remote_cfg_req_t)];
+static uint8_t      s_rcfg_req_buf[sizeof(remote_cfg_auth_req_t)];
 static int          s_rcfg_req_len     = 0;
 static TaskHandle_t s_rcfg_worker_task = NULL;
 
@@ -444,7 +446,7 @@ static void rcfg_on_rx_frame(const uint8_t *src_mac, const uint8_t *data, int le
     uint8_t msg_type = data[5];
     if (msg_type == (uint8_t)REMOTE_CFG_MSG_ACK) {
         remote_cfg_ack_t ack;
-        if (remote_cfg_decode_ack(data, (size_t)len, &ack)) {
+        if (remote_cfg_decode_ack_ex(data, (size_t)len, &s_rcfg_auth, s_rcfg_exp_nonce, &ack)) {
             portENTER_CRITICAL(&s_rcfg_mux);
             s_rcfg_last_ack = ack;
             s_rcfg_got_ack = true;
@@ -453,6 +455,7 @@ static void rcfg_on_rx_frame(const uint8_t *src_mac, const uint8_t *data, int le
         return;
     }
     if (msg_type == (uint8_t)REMOTE_CFG_MSG_REQ && len >= (int)sizeof(remote_cfg_req_t)) {
+        size_t copy_len = ((size_t)len > sizeof(s_rcfg_req_buf)) ? sizeof(s_rcfg_req_buf) : (size_t)len;
         portENTER_CRITICAL(&s_rcfg_mux);
         if (!s_rcfg_req_pending) {
             if (src_mac) {
@@ -460,8 +463,8 @@ static void rcfg_on_rx_frame(const uint8_t *src_mac, const uint8_t *data, int le
             } else {
                 memset(s_rcfg_req_src, 0, 6);
             }
-            memcpy(s_rcfg_req_buf, data, sizeof(remote_cfg_req_t));
-            s_rcfg_req_len = (int)sizeof(remote_cfg_req_t);
+            memcpy(s_rcfg_req_buf, data, copy_len);
+            s_rcfg_req_len = (int)copy_len;
             s_rcfg_req_pending = true;
         }
         portEXIT_CRITICAL(&s_rcfg_mux);
@@ -477,7 +480,7 @@ static void rcfg_worker_task(void *arg) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
 
         uint8_t src_mac[6];
-        uint8_t buf[sizeof(remote_cfg_req_t)];
+        uint8_t buf[sizeof(remote_cfg_auth_req_t)];
         int len = 0;
         bool has_req = false;
         uint8_t cfg_peer[6];
@@ -498,8 +501,9 @@ static void rcfg_worker_task(void *arg) {
         if (!has_req) continue;
 
         remote_cfg_req_t req;
-        if (!remote_cfg_decode_req(buf, (size_t)len, &req)) {
-            ESP_LOGW(TAG, "Remote cfg: invalid/corrupt request dropped");
+        uint64_t req_nonce = 0U;
+        if (!remote_cfg_decode_req_ex(buf, (size_t)len, &s_rcfg_auth, &req, &req_nonce)) {
+            ESP_LOGW(TAG, "Remote cfg: invalid/unauth/replayed request dropped");
             continue;
         }
 
@@ -585,8 +589,10 @@ static void rcfg_worker_task(void *arg) {
         ack.uptime_ms       = (uint32_t)(esp_timer_get_time() / 1000LL);
         ack.sleep_timeout_s = sleep_timeout_s;
 
-        uint8_t ack_wire[sizeof(remote_cfg_ack_t)];
-        size_t ack_len = remote_cfg_encode_ack(ack_wire, sizeof(ack_wire), &ack);
+        uint8_t ack_wire[sizeof(remote_cfg_auth_ack_t)];
+        size_t ack_len = (s_rcfg_auth.enabled && req_nonce != 0U)
+            ? remote_cfg_encode_auth_ack(ack_wire, sizeof(ack_wire), &ack, req_nonce, s_rcfg_auth.psk)
+            : remote_cfg_encode_ack(ack_wire, sizeof(ack_wire), &ack);
         if (ack_len > 0U) {
             bool paused_tx = false;
             if (s_rcfg_is_tx && !atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire)) {
@@ -614,6 +620,7 @@ static void rcfg_worker_task(void *arg) {
 static void rcfg_ensure_worker_started(bool is_tx) {
     s_rcfg_is_tx = is_tx;
     if (!s_rcfg_worker_task) {
+        (void)rt_cfg_init_auth_from_kconfig(&s_rcfg_auth);
         xTaskCreate(rcfg_worker_task, "rcfg_rx", 4096, NULL, 4, &s_rcfg_worker_task);
     }
 }
@@ -633,8 +640,17 @@ static esp_err_t fast_espnow_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
 
     uint32_t seq = s_rcfg_seq++;
     if (s_rcfg_seq == 0U) s_rcfg_seq = 1U;
-    uint8_t wire[sizeof(remote_cfg_req_t)];
-    size_t wire_len = remote_cfg_encode_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq);
+    uint8_t wire[sizeof(remote_cfg_auth_req_t)];
+    size_t wire_len;
+    if (s_rcfg_auth.enabled) {
+        uint64_t nonce = mega_auth_next_nonce(&s_rcfg_auth);
+        s_rcfg_exp_nonce = nonce;
+        wire_len = remote_cfg_encode_auth_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq,
+                                              nonce, s_rcfg_auth.psk);
+    } else {
+        s_rcfg_exp_nonce = 0U;
+        wire_len = remote_cfg_encode_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq);
+    }
     if (wire_len == 0U) {
         ESP_LOGE(TAG, "Remote cfg: invalid op=%u arg=%u", (unsigned)op, (unsigned)arg0);
         return ESP_ERR_INVALID_ARG;
@@ -890,12 +906,8 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             s_rx.ch_mismatch   = ch_res.fixed_mismatch;
             s_rx.tx_req_ch     = cp->primary_ch;
             tx_tpc_init(&s_rx.tpc, CONFIG_BENCH_MAX_TX_POWER_QDBM, TX_TPC_DEFAULT_ENABLED);
-            if (s_rx.agreed_ch == FAST_ESPNOW_RENDEZVOUS_CH) {
-                s_rx.target_tx_pwr = tx_tpc_update(&s_rx.tpc, rssi, NULL);
-            } else {
-                /* Do not carry rendezvous Ch 6 RSSI across a hop to a different data channel */
-                s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
-            }
+            s_rx.target_tx_pwr = tx_tpc_seed_from_handshake(
+                &s_rx.tpc, rssi, (s_rx.agreed_ch == FAST_ESPNOW_RENDEZVOUS_CH), NULL);
             s_rx.last_rssi     = rssi;
             s_rx.last_nf       = nf;
             s_rx.last_rx_us    = now;
@@ -998,11 +1010,8 @@ static void rx_ctrl_task(void *arg) {
             portENTER_CRITICAL(&s_rx_fb_trig_mux);
             rx_fb_trig_init(&s_rx.fb_trig, 8U, last_fb_us);
             portEXIT_CRITICAL(&s_rx_fb_trig_mux);
-            if (s_rx.agreed_ch == FAST_ESPNOW_RENDEZVOUS_CH) {
-                tx_tpc_apply(&s_rx.tpc, (int8_t)s_rx.last_rssi, TAG, "RX");
-            } else {
-                tx_tpc_apply_reset(&s_rx.tpc, TAG, "RX");
-            }
+            tx_tpc_apply_handshake(&s_rx.tpc, (int8_t)s_rx.last_rssi,
+                                   (s_rx.agreed_ch == FAST_ESPNOW_RENDEZVOUS_CH), TAG, "RX");
             s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
             s_rx.linked = true;
             s_rx.last_rx_us = esp_timer_get_time();

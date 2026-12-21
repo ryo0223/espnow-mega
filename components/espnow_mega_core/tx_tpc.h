@@ -42,6 +42,7 @@ extern "C" {
  *   regression (< 0.80x baseline) inside the -56..-63 dBm deadband.
  */
 #define TX_TPC_SAT_RSSI_DBM          (-25)
+#define TX_TPC_CROSS_CH_SAT_MARGIN_DB 4    /* Inter-channel variance margin for cross-hop HELLO overload seed */
 #define TX_TPC_REDUCE_RSSI_DBM       (-52)
 #define TX_TPC_DEADBAND_CHECK_DBM    (-56)
 #define TX_TPC_RESTORE_RSSI_DBM      (-64)
@@ -138,6 +139,17 @@ int8_t tx_tpc_update_ex(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
 int8_t tx_tpc_update(tx_tpc_state_t *st, int8_t peer_rssi_dbm, bool *changed);
 
 /*
+ * Seed TPC from handshake (HELLO) RSSI without overfitting to ambiguous strong-RSSI links:
+ * - If `same_channel` is true: delegates directly to `tx_tpc_update()`.
+ * - If `same_channel` is false (rendezvous -> data channel hop): reduces immediately
+ *   ONLY for unambiguous cross-channel near-field overload
+ *   (`peer_rssi_dbm > TX_TPC_SAT_RSSI_DBM + TX_TPC_CROSS_CH_SAT_MARGIN_DB`), and
+ *   otherwise keeps `max_pwr_qdbm` without polluting the data-channel RSSI EWMA.
+ */
+int8_t tx_tpc_seed_from_handshake(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
+                                  bool same_channel, bool *changed);
+
+/*
  * Follower sync (TX side adopting peer-coordinated `target_pwr_qdbm` from RX):
  * - If `target_pwr_qdbm` is within [40, 78], adopts it clamped to `max_pwr_qdbm`
  *   (when enabled). If `target_pwr_qdbm <= 0` (legacy peer), falls back to
@@ -172,6 +184,10 @@ bool   tx_tpc_apply_ex(tx_tpc_state_t *st, int8_t peer_rssi_dbm, float goodput_m
 /* RSSI-only coordinator apply wrapper (for handshake / idle). */
 bool   tx_tpc_apply(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
                     const char *log_tag, const char *role);
+
+/* Apply handshake (HELLO) TPC seed to Wi-Fi hardware (safe across channel hops). */
+bool   tx_tpc_apply_handshake(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
+                              bool same_channel, const char *log_tag, const char *role);
 
 /* Follower apply (TX side): adopt RX-coordinated `target_pwr_qdbm`. */
 bool   tx_tpc_apply_target(tx_tpc_state_t *st, int8_t target_pwr_qdbm,

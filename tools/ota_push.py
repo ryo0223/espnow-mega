@@ -32,7 +32,7 @@ from typing import Callable, Optional, Tuple
 
 ESP_IMAGE_MAGIC = 0xE9
 DEFAULT_BAUD = 115200
-DEFAULT_WINDOW = 4
+DEFAULT_WINDOW = 12
 MAX_WINDOW = 16
 
 OTA_BIN_MAGIC = b"OTB1"
@@ -288,11 +288,15 @@ def push_firmware_binary(
                 rtag, rargs = _wait_for_host_reply(transport, chunk_timeout_s, verbose=verbose)
                 handle_reply(rtag, rargs)
 
-            chunk = image_bytes[next_off : next_off + chunk_size]
-            frame = pack_bin_frame(OTA_BIN_OP_DATA, seq=next_seq, payload=chunk)
-            transport.write_bytes(frame)
-            next_off += len(chunk)
-            next_seq += 1
+            # Batch all immediately-available window slots into one USB write for lower latency
+            batch = bytearray()
+            while next_off < info.size and (next_seq - acked_seq) < eff_win:
+                chunk = image_bytes[next_off : next_off + chunk_size]
+                batch.extend(pack_bin_frame(OTA_BIN_OP_DATA, seq=next_seq, payload=chunk))
+                next_off += len(chunk)
+                next_seq += 1
+            transport.write_bytes(bytes(batch))
+            drain_nowait()
 
         # Send binary COMMIT frame and wait for OTA_HOST_DONE (draining trailing OTA_HOST_BACK)
         transport.write_bytes(pack_bin_frame(OTA_BIN_OP_COMMIT, seq=next_seq))
