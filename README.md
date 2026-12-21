@@ -146,6 +146,17 @@ Both `esp32-p2p-bench` and `espnow-live-video` provide a non-blocking serial con
 
 Uses only unmodified stock Espressif ESP-IDF Wi-Fi / ESP-NOW APIs. External u.FL antennas (`CONFIG_XIAO_C6_RF_SWITCH`), TX power, channel selection, and HT40 bandwidth must comply with your local RF regulations (e.g., Japan TELEC / 技適 with certified module + antenna combinations and `esp_wifi_set_country()`).
 
+## References & Design Inspirations
+
+Standards implemented directly and concepts that inspired parts of `espnow-mega` (adapted for stock ESP-IDF APIs):
+
+- **IEEE 802.11e/k:** BSS Load IE channel occupancy scoring (`chan_select`) and RSSI-feedback damped TPC (`tx_tpc`).
+- **FIPS 180-4 (SHA-256) & RFC 2104 (HMAC):** Pure-C control-plane authentication and anti-replay (`mega_auth`).
+- **Wi-Fi NAN (Neighbor Awareness Networking):** Camps-Mur et al., *Enabling Always-On Service Discovery: Wi-Fi Neighbor Awareness Networking (NAN)*, IEEE Wireless Communications, 2015 (`DOI: 10.1109/MWC.2015.7096294`) — rendezvous and wake-window discovery inspiration.
+- **Outer Loop Link Adaptation (OLLA):** ACK/PER-driven link-adaptation concepts (`rate_ctrl`).
+- **Gilbert-Elliott model** (Gilbert 1960 / Elliott 1963): Two-state burst-loss telemetry.
+- **Cauchy Reed-Solomon erasure coding over `GF(2^8)`:** Systematic `RS(K, M)` block FEC (`fec_rs2`, `bench_fec`).
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
