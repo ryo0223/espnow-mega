@@ -2366,6 +2366,48 @@ static void test_tx_tpc(void) {
     }
     assert(tx_tpc_current(&rx_tpc) == 78 && !tx_tpc_is_reduced(&rx_tpc));
 
+    /* 6b. Post-settle severe goodput collapse (< 0.70x base for 6 epochs) in strong non-saturated zone
+     *     (-56 < RSSI <= -25 dBm): transient 2-epoch dip must NOT flap; sustained 6-epoch collapse reverts
+     *     to max power with exponential cooldown; desk saturation (> -25 dBm) must NEVER revert on drop. */
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    for (int i = 0; i < 4; i++) {
+        tx_tpc_update_ex(&rx_tpc, -44, 32.0f, &changed);
+    }
+    assert(tx_tpc_is_probing(&rx_tpc));
+    tx_tpc_update_ex(&rx_tpc, -45, 35.0f, &changed);
+    tx_tpc_update_ex(&rx_tpc, -45, 35.0f, &changed); /* locks REDUCED at 60 (15.0 dBm), base=32.0 */
+    assert(tx_tpc_is_reduced(&rx_tpc) && !tx_tpc_is_probing(&rx_tpc) && tx_tpc_current(&rx_tpc) == 60);
+    /* Transient 2-epoch dip (19.0 < 0.70*32.0=22.4) resets cleanly when healthy goodput returns */
+    assert(tx_tpc_update_ex(&rx_tpc, -45, 19.0f, &changed) == 60 && !changed && rx_tpc.degrade_count == 1);
+    assert(tx_tpc_update_ex(&rx_tpc, -45, 19.0f, &changed) == 60 && !changed && rx_tpc.degrade_count == 2);
+    assert(tx_tpc_update_ex(&rx_tpc, -45, 33.0f, &changed) == 60 && !changed && rx_tpc.degrade_count == 0);
+    /* Sustained 6-epoch collapse reverts 15.0 -> 19.5 dBm with cooldown */
+    for (int i = 0; i < 5; i++) {
+        assert(tx_tpc_update_ex(&rx_tpc, -45, 19.0f, &changed) == 60 && !changed && tx_tpc_is_reduced(&rx_tpc));
+    }
+    assert(tx_tpc_update_ex(&rx_tpc, -45, 19.0f, &changed) == 78 && changed &&
+           !tx_tpc_is_reduced(&rx_tpc) && rx_tpc.probe_cooldown == TX_TPC_PROBE_BASE_COOLDOWN &&
+           rx_tpc.probe_stage == 1);
+    /* Step-further guard (>= -44 dBm): must NOT step 15 -> 13 dBm while goodput is collapsed, reverts after 6 */
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    for (int i = 0; i < 4; i++) {
+        tx_tpc_update_ex(&rx_tpc, -44, 30.0f, &changed);
+    }
+    tx_tpc_update_ex(&rx_tpc, -44, 33.0f, &changed);
+    tx_tpc_update_ex(&rx_tpc, -44, 33.0f, &changed);
+    assert(tx_tpc_is_reduced(&rx_tpc) && tx_tpc_current(&rx_tpc) == 60);
+    for (int i = 0; i < 5; i++) {
+        assert(tx_tpc_update_ex(&rx_tpc, -43, 18.0f, &changed) == 60 && !changed);
+    }
+    assert(tx_tpc_update_ex(&rx_tpc, -43, 18.0f, &changed) == 78 && changed && !tx_tpc_is_reduced(&rx_tpc));
+    /* Unambiguous desk saturation (> -25 dBm) must NEVER revert even on sustained low goodput */
+    tx_tpc_init(&rx_tpc, TX_TPC_DEFAULT_MAX_QDBM, true);
+    assert(tx_tpc_update_ex(&rx_tpc, -20, 30.0f, &changed) == TX_TPC_NEAR_MIN_QDBM && changed);
+    rx_tpc.base_mbps = 30.0f;
+    for (int i = 0; i < 10; i++) {
+        assert(tx_tpc_update_ex(&rx_tpc, -20, 10.0f, &changed) == TX_TPC_NEAR_MIN_QDBM && !changed);
+    }
+
     /* 7. Far-range RSSI restore (<= -64 dBm sustained, or <= -70 dBm fast restore):
      *    From -20 dBm -> -66 dBm (46 dB step), alpha=1/4 EWMA crosses -64 dBm on step 12
      *    (weak_count=1) and restores max power on step 13 (weak_count=2). */

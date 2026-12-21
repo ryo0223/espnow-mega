@@ -70,6 +70,9 @@ Cross-channel handshake TPC seed (`tx_tpc_seed_from_handshake` / `tx_tpc_apply_h
 | **ESP-NOW OTA (`win=16`, both sides new)** | C6 USB → S3 RX, `831,984 B` (`812.5 KB`) | **`158.2 KB/s`** end-to-end (`5.14 s`) | — | **`331.6 KB/s`** pure data | `cwnd=8 → 16`, **`rtx=0`**; pure transfer **`2.45 s`**, commit **`0.33 s`** (`win=12` already saturates the link) |
 | **ESP-NOW OTA (smart 64 KB pre-erase, cold Push #1)** | C6 USB → S3 RX, `831,872 B` (`812.4 KB`) | **`161.4 KB/s`** end-to-end (`5.03 s`) | — | **`362.7 KB/s`** pure data | Installs post-OTA pre-erase firmware; `cwnd=8 → 12`, **`rtx=0`**, pure transfer **`2.24 s`** |
 | **ESP-NOW OTA (smart 64 KB pre-erase, warm Push #2)** | C6 USB → S3 RX, `831,872 B` (`812.4 KB`) | **`306.2 KB/s`** end-to-end (**`2.65 s`**) | — | **`364.9 KB/s`** pure data | `OTA_BEGIN` **`~0.16 s`** (down from `~2.46 s`!), pure transfer **`2.23 s`**, flash read-back SHA-256 + commit **`0.24 s`**, **`rtx=0`** |
+| **ESP-NOW OTA (`mega_auth` HMAC-SHA256, `required=yes`)** | C6 USB → S3 RX, `832,736–832,912 B` | **`285.4 – 298.8 KB/s`** (`2.72–2.85 s`) | — | — | Signed `OTA1-BEGIN/COMMIT/ACK`, **`rtx=0`**; within ~70 ms of unauthenticated (`2.65 s`), effectively zero overhead |
+| **1 m Unicast (`5 min`, `mega_auth` `required=yes`)** | `Ch 13` fixed, `303` full windows (`1.0–305.2 s`) | **`32.72 Mbps`** (`33.42–36.29 Mbps` `0–240 s`) | `32.68 Mbps` | **`38.23 Mbps`** | `epoch=3`; `remote show` ACK OK; late burst (`271–287 s`) dropped rate ctrl to `18.1–18.8 Mbps` while TPC stayed at `15.00 dBm` (`2,520` drops, `127` `fec_recov`) |
+| **1 m Unicast (`5 min`, post-settle TPC fix + `mega_auth`)** | `Ch 13` fixed, `302` full windows (`1.1–304.5 s`) | **`33.24 Mbps`** (`33.57–35.79 Mbps` `60–305 s`) | **`33.63 Mbps`** | **`37.24 Mbps`** | `epoch=5`; min `19.00 Mbps`, `2,021` drops (`~0.23%`), **`0` `fec_recov`**, `23/302` zero-drop; last min stayed **`33.57–34.72 Mbps`** |
 
 ---
 

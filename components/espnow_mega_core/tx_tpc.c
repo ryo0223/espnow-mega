@@ -182,17 +182,34 @@ int8_t tx_tpc_update_ex(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
             }
         }
     } else { /* TX_TPC_MODE_REDUCED */
-        if (st->rssi_ewma_q4 >= (TX_TPC_STEP_FURTHER_RSSI_DBM * 16)) {
-            /* Only step further down (< 15 dBm) if post-reduction RSSI is still >= -44 dBm */
-            int8_t target = near_range_target_qdbm(st->rssi_ewma_q4, st->max_pwr_qdbm);
+        bool severe_regress = !desk_sat &&
+                              (goodput_mbps > 0.5f) && (st->base_mbps > 0.5f) &&
+                              (goodput_mbps < st->base_mbps * TX_TPC_REDUCED_SEVERE_RATIO);
+        if (st->rssi_ewma_q4 > (TX_TPC_REDUCE_RSSI_DBM * 16)) {
+            /* Strong non-deadband zone: revert on sustained collapse outside desk_sat */
             st->weak_count = 0U;
-            st->degrade_count = 0U;
-            if (target < st->cur_pwr_qdbm) {
-                st->cur_pwr_qdbm = target;
+            if (severe_regress) {
+                if (st->degrade_count < 255U) {
+                    st->degrade_count++;
+                }
+                if (st->degrade_count >= TX_TPC_REDUCED_SEVERE_COUNT) {
+                    enter_max_mode(st);
+                    st->fail_rssi_dbm = smoothed;
+                    st->probe_cooldown = (uint16_t)(TX_TPC_PROBE_BASE_COOLDOWN << st->probe_stage);
+                    if (st->probe_stage < TX_TPC_PROBE_MAX_STAGE) {
+                        st->probe_stage++;
+                    }
+                }
+            } else {
+                st->degrade_count = 0U;
+                if (st->rssi_ewma_q4 >= (TX_TPC_STEP_FURTHER_RSSI_DBM * 16)) {
+                    /* Only step further down (< 15 dBm) if post-reduction RSSI stays >= -44 dBm */
+                    int8_t target = near_range_target_qdbm(st->rssi_ewma_q4, st->max_pwr_qdbm);
+                    if (target < st->cur_pwr_qdbm) {
+                        st->cur_pwr_qdbm = target;
+                    }
+                }
             }
-        } else if (st->rssi_ewma_q4 > (TX_TPC_REDUCE_RSSI_DBM * 16)) {
-            st->weak_count = 0U;
-            st->degrade_count = 0U;
         } else if (st->rssi_ewma_q4 <= (TX_TPC_RESTORE_RSSI_DBM * 16)) {
             if (st->weak_count < 255U) {
                 st->weak_count++;
@@ -202,18 +219,23 @@ int8_t tx_tpc_update_ex(tx_tpc_state_t *st, int8_t peer_rssi_dbm,
                 enter_max_mode(st);
             }
         } else {
-            /* Deadband (-64..-52 dBm): hold power unless goodput regresses at weaker edge (<= -56 dBm) */
+            /* Deadband (-64..-52 dBm): revert fast (2 ep, <0.80x) at <= -56 dBm, or on sustained severe collapse (<0.70x, 6 ep) */
             st->weak_count = 0U;
-            if (st->rssi_ewma_q4 <= (TX_TPC_DEADBAND_CHECK_DBM * 16) &&
-                goodput_mbps > 0.5f && st->base_mbps > 0.5f &&
-                goodput_mbps < st->base_mbps * TX_TPC_REDUCED_REGRESS_RATIO) {
+            bool deadband_regress = (st->rssi_ewma_q4 <= (TX_TPC_DEADBAND_CHECK_DBM * 16)) &&
+                                    goodput_mbps > 0.5f && st->base_mbps > 0.5f &&
+                                    goodput_mbps < st->base_mbps * TX_TPC_REDUCED_REGRESS_RATIO;
+            if (deadband_regress || severe_regress) {
                 if (st->degrade_count < 255U) {
                     st->degrade_count++;
                 }
-                if (st->degrade_count >= TX_TPC_RESTORE_HOLD_COUNT) {
+                uint8_t need = deadband_regress ? TX_TPC_RESTORE_HOLD_COUNT : TX_TPC_REDUCED_SEVERE_COUNT;
+                if (st->degrade_count >= need) {
                     enter_max_mode(st);
                     st->fail_rssi_dbm = smoothed;
-                    st->probe_cooldown = TX_TPC_PROBE_BASE_COOLDOWN;
+                    st->probe_cooldown = (uint16_t)(TX_TPC_PROBE_BASE_COOLDOWN << st->probe_stage);
+                    if (st->probe_stage < TX_TPC_PROBE_MAX_STAGE) {
+                        st->probe_stage++;
+                    }
                 }
             } else {
                 st->degrade_count = 0U;

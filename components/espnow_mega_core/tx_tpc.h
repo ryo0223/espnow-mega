@@ -38,8 +38,10 @@ extern "C" {
  *   2-epoch reversible probe into 15.0 dBm, and keeps reduced power ONLY if
  *   goodput improves by >= 5%; otherwise reverts to max power with exponential
  *   backoff (30 -> 60 -> 120 epochs) and early unlock on +6 dB RSSI rise.
- * - Restore: <= -64 dBm for 2 updates (or <= -70 dBm immediately), or goodput
- *   regression (< 0.80x baseline) inside the -56..-63 dBm deadband.
+ * - Restore: <= -64 dBm for 2 updates (or <= -70 dBm immediately), goodput
+ *   regression (< 0.80x baseline) inside the -56..-63 dBm deadband, or severe
+ *   sustained goodput collapse (< 0.70x baseline for 6 epochs / ~3 s) anywhere
+ *   outside unambiguous desk saturation (> -25 dBm).
  */
 #define TX_TPC_SAT_RSSI_DBM          (-25)
 #define TX_TPC_CROSS_CH_SAT_MARGIN_DB 4    /* Inter-channel variance margin for cross-hop HELLO overload seed */
@@ -54,6 +56,8 @@ extern "C" {
 #define TX_TPC_PROBE_EPOCHS_REQ      2U
 #define TX_TPC_PROBE_GAIN_RATIO      1.05f
 #define TX_TPC_REDUCED_REGRESS_RATIO 0.80f
+#define TX_TPC_REDUCED_SEVERE_RATIO  0.70f /* Severe collapse (< 0.70x base) reverts outside desk_sat */
+#define TX_TPC_REDUCED_SEVERE_COUNT  6U    /* 6 consecutive epochs (~3.0 s at 500 ms) avoids transient flapping */
 #define TX_TPC_STEP_FURTHER_RSSI_DBM (-44) /* Only step below 15 dBm if post-reduction RSSI stays >= -44 dBm */
 #define TX_TPC_PROBE_BASE_COOLDOWN   30U /* 15s -> 30s (60) -> 60s (120) at 500 ms epoch */
 #define TX_TPC_PROBE_MAX_STAGE       2U
