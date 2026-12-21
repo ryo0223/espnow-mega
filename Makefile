@@ -1,13 +1,13 @@
 CC      ?= gcc
 AR      ?= ar
-CFLAGS  ?= -Wall -Wextra -O2 -Iinclude
-SAN_FLAGS ?= -Wall -Wextra -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Iinclude
+CFLAGS  ?= -Wall -Wextra -O2 -Ilegacy/include
+SAN_FLAGS ?= -Wall -Wextra -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Ilegacy/include
 
-LIB_SRC  = src/espnow.c
+LIB_SRC  = legacy/src/espnow.c
 LIB_OBJ  = $(LIB_SRC:.c=.o)
 LIB_OUT  = libespnow.a
 
-CLI_SRC  = examples/cli.c
+CLI_SRC  = legacy/examples/cli.c
 CLI_OUT  = espnow-cli
 
 TEST_OUT     = test_core
@@ -43,7 +43,7 @@ $(LIB_OUT): $(LIB_OBJ)
 $(CLI_OUT): $(CLI_SRC) $(LIB_OUT)
 	$(CC) $(CFLAGS) $< $(LIB_OUT) -o $@
 
-%.o: %.c include/espnow.h
+%.o: %.c legacy/include/espnow.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test: $(TEST_SRCS)

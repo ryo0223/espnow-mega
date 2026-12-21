@@ -95,10 +95,12 @@ S3 Sense Camera TX (`GPIO14=1` u.FL) → C6 USB-Serial/JTAG RX Bridge → ThinkP
 
 | Test | Air / TX Rate | Recorded to X390 (10s MP4) | Signal (`RSSI`) | Artifact |
 | :--- | :--- | :--- | :--- | :--- |
-| **VGA (`640×480` MJPEG, desk)** | `28–30 FPS` on S3 TX | `234 frames` in `10.01s` (**`23.4 FPS`** avg, **`27.6 FPS / 3.95 Mbps`** peak) | Desk | [`espnow-live-video/live_test.mp4`](espnow-live-video/live_test.mp4) (`801 KB`) |
-| **1080p (`1920×1080` MJPEG, desk)** | **`23 FPS / 12.47 Mbps`** (`ok=1087, fail=0`) | `72 frames` in `10.08s` (**`7.1 FPS`** avg, **`7.7 FPS / 5.76 Mbps`** peak)* | Desk | [`espnow-live-video/live_1080p.mp4`](espnow-live-video/live_1080p.mp4) |
-| **1080p (`1920×1080` MJPEG, 5 m)** | — | `36 frames` in `10.46s` (**`3.4 FPS / 2.53 Mbps`** avg, **`8.2 FPS / 4.84 Mbps`** peak)† | **`-41` to `-62 dBm`** (Ch 11) | [`espnow-live-video/live_5m.mp4`](espnow-live-video/live_5m.mp4) & [`live_5m.jpg`](espnow-live-video/live_5m.jpg) |
+| **VGA (`640×480` MJPEG, desk)** | `28–30 FPS` on S3 TX | `234 frames` in `10.01s` (**`23.4 FPS`** avg, **`27.6 FPS / 3.95 Mbps`** peak) | Desk | `v0.0.1` FEC-off (`801 KB` local capture; media not tracked in git) |
+| **1080p (`1920×1080` MJPEG, desk)** | **`23 FPS / 12.47 Mbps`** (`ok=1087, fail=0`) | `72 frames` in `10.08s` (**`7.1 FPS`** avg, **`7.7 FPS / 5.76 Mbps`** peak)* | Desk | `v0.0.1` FEC-off (media not tracked in git) |
+| **1080p (`1920×1080` MJPEG, 5 m)** | — | `36 frames` in `10.46s` (**`3.4 FPS / 2.53 Mbps`** avg, **`8.2 FPS / 4.84 Mbps`** peak)† | **`-41` to `-62 dBm`** (Ch 11) | `v0.0.1` FEC-off (media not tracked in git) |
 | **Dynamic-Q retest (`640×480` MJPEG, ~1 m, Ch 13)** | — | `749 frames` in `30.2 s` (**`24.8 FPS`**, ~`3.3 Mbps`) | Desk | `v0.0.4`; frame-size feedback stabilised FPS by stepping down to VGA |
+| **Live 720p30 (`1280×720` MJPEG, `private/main` `98c8406d`, Ch 13)** | — | `296 frames` in `10.03 s` (**`29.5 FPS`** avg, **`30.3 FPS` / `4.79 Mbps`** peak, `4.66 Mbps` avg) | **`-51` to `-53 dBm`** | Active FEC (`+0..+3`), reasm `p50/95/99 = 4/16/18 ms` (media not tracked in git) |
+| **Video Wireless OTA (C6 RX → S3 TX, Option A)** | — | `893,104 B` verified & committed in **`5.95 s`** (**`146.6 KB/s`**) | Desk | `ota_service` `before_tx_alloc` releases `s_rx_buf[1]` (`104.5 KB`) during OTA TX |
 | **Still photos (QXGA JPEG, ~1 m, Ch 13)** | — | 3 photos, ~`79.6 KB` each, `51–60 ms`/photo (**`10.9–12.8 Mbps`**) | Desk | `v0.0.4` |
 | **Flash burst recording (`640×480`, ~1 m, Ch 13)** | — | `46 frames` in `3.04 s` (**`15.1 FPS` / `2.70 Mbps`**) recorded to C6 flash | Desk | `v0.0.4`, `CONFIG_VIDEO_FLASH_REC=y` (default off, removable); overwrites inactive OTA slot (rollback lost), erased after dump |
 | **720p OV3660 Tuned Null-Sink (`1280×720`, Q45, ~1 m, Ch 13)** | **`36.7 FPS / 5.80 Mbps`** (`1,285` ok, `3` drop over `35 s`, `avg=19.3 KB`, `cap=22.7 ms`, `tx=4.3 ms`, `reasm_p95=13.5 ms`) | *(Null-Sink: USB JPEG bypassed)* | `-46` to `-49 dBm` | `2026-12-21`, `CONFIG_VIDEO_RX_NULL_SINK=y` + `CONFIG_VIDEO_TX_TIMING_DIAG=y` (720p crop `@50 MHz`) |

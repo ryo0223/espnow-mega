@@ -316,6 +316,7 @@ static uint8_t tier_to_vid_res(vid_res_tier_t tier) {
 static atomic_int   s_vid_pending_q      = -1;
 static atomic_int   s_vid_pending_fps    = -1;
 static atomic_bool  s_vid_rcfg_tx_pause  = false;
+static atomic_bool  s_vid_tx_stopped     = false;
 static uint8_t      s_vid_active_res     = VID_TX_DEFAULT_RES;
 static uint8_t      s_vid_active_q       = VID_TX_DEFAULT_Q;
 static uint8_t      s_vid_active_fb      = VID_TX_DEFAULT_FB;
@@ -403,7 +404,7 @@ static void vid_tx_check_idle_sleep(bool deinit_camera) {
     }
     idle_sleep_inputs_t in = {
         .now_us          = now_us,
-        .link_active     = s_tx_got_ack,
+        .link_active     = s_tx_got_ack && !atomic_load_explicit(&s_vid_tx_stopped, memory_order_acquire),
         .ota_active      = ota_service_is_busy(),
         .remote_active   = atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire),
         .usb_connected   = idle_sleep_is_usb_host_connected(),
@@ -419,7 +420,7 @@ static void vid_tx_check_idle_sleep(bool deinit_camera) {
         int64_t check_us = esp_timer_get_time();
         int64_t late_con_us = rt_cfg_last_activity_us();
         bool pending_rx = rt_cfg_console_has_pending_rx();
-        bool late_link = s_tx_got_ack;
+        bool late_link = s_tx_got_ack && !atomic_load_explicit(&s_vid_tx_stopped, memory_order_acquire);
         bool late_ota = ota_service_is_busy();
         bool late_rcfg = atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire);
         bool disabled_now = false;
@@ -730,6 +731,12 @@ static void vid_tx_rcfg_worker_task(void *arg) {
             } else {
                 st = REMOTE_CFG_STATUS_ERR_NVS;
             }
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_TX_RUN) {
+            bool stop_now = (req.arg0 == 0U);
+            atomic_store_explicit(&s_vid_tx_stopped, stop_now, memory_order_release);
+            if (!stop_now) {
+                vid_tx_note_idle_activity(esp_timer_get_time());
+            }
         } else if (req.op != (uint8_t)REMOTE_CFG_OP_SHOW) {
             st = REMOTE_CFG_STATUS_ERR_UNSUP;
         }
@@ -760,6 +767,9 @@ static void vid_tx_rcfg_worker_task(void *arg) {
         ack.vid_cfg_packed = remote_cfg_pack_vid(next_res, next_q, next_fb);
         if (sleep_sec > 0U) {
             ack.vid_cfg_packed |= 0x2000U; /* bit13: video TX idle sleep enabled */
+        }
+        if (atomic_load_explicit(&s_vid_tx_stopped, memory_order_acquire)) {
+            ack.vid_cfg_packed |= 0x1000U; /* bit12: video TX stopped/paused */
         }
         if (req.op == (uint8_t)REMOTE_CFG_OP_SET_SLEEP) {
             /* Carry exact sleep_timeout_s in SET_SLEEP ACK (bit14 stays 0) */
@@ -1188,12 +1198,17 @@ static void camera_tx_task(void *arg) {
         int64_t next_pace_us = last_log;
 
         while (1) {
-            if (ota_service_is_busy() || atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire)) {
+            if (ota_service_is_busy() ||
+                atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire) ||
+                atomic_load_explicit(&s_vid_tx_stopped, memory_order_acquire)) {
                 atomic_store_explicit(&s_inflight, 0, memory_order_release);
-                vTaskDelay(pdMS_TO_TICKS(20));
+                vTaskDelay(pdMS_TO_TICKS(50));
                 int64_t ota_now = esp_timer_get_time();
                 last_fb_rx_us = ota_now;
                 last_log = ota_now;
+                if (atomic_load_explicit(&s_vid_tx_stopped, memory_order_acquire)) {
+                    vid_tx_check_idle_sleep(true);
+                }
                 continue;
             }
             int pending_q = atomic_exchange_explicit(&s_vid_pending_q, -1, memory_order_acq_rel);
@@ -1621,6 +1636,7 @@ typedef struct {
 } rx_fec_slot_t;
 
 static uint8_t       *s_rx_buf[2];
+static atomic_bool    s_rx_ota_mem_paused = false;
 static rx_fec_slot_t *s_fec_slots = NULL; /* RX_FEC_WINDOW_BLKS slots (~11.6 KB vs old 55 KB) */
 static bool           s_rx_fec_enabled = false;
 
@@ -1925,10 +1941,11 @@ static esp_err_t vid_rx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
                 rt_cfg_format_vid_fps(vfps, vfps_s, sizeof(vfps_s));
             }
             const char *slp_en = (ack.vid_cfg_packed & 0x2000U) ? "on" : "off";
-            rt_cfg_console_reply_ext('I', "Remote TX ACK [%s]: status=%s | res=%s q=%u fb=%u fps=%s sleep=%s | ch=%u next_ch=%s | reboot=%s | up=%lums",
+            const char *tx_st  = (ack.vid_cfg_packed & 0x1000U) ? "stopped" : "on";
+            rt_cfg_console_reply_ext('I', "Remote TX ACK [%s]: status=%s | tx=%s res=%s q=%u fb=%u fps=%s sleep=%s | ch=%u next_ch=%s | reboot=%s | up=%lums",
                                      remote_cfg_op_name((remote_cfg_op_t)ack.op),
                                      remote_cfg_status_name((remote_cfg_status_t)ack.status),
-                                     rt_cfg_vid_res_name(vres), (unsigned)vq, (unsigned)vfb, vfps_s, slp_en,
+                                     tx_st, rt_cfg_vid_res_name(vres), (unsigned)vq, (unsigned)vfb, vfps_s, slp_en,
                                      (unsigned)ack.active_ch,
                                      rt_cfg_format_ch(ack.next_fixed_ch, next_ch_s, sizeof(next_ch_s)),
                                      ack.will_reboot ? "yes" : "no",
@@ -1978,6 +1995,10 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             h->fec_k <= FEC_RS_MAX_K && h->fec_m <= FEC_RS_MAX_M &&
             clen_chk <= VID_CHUNK_PAYLOAD_MAX) {
 
+            if (atomic_load_explicit(&s_rx_ota_mem_paused, memory_order_acquire) ||
+                !s_rx_buf[0] || !s_rx_buf[1]) {
+                return;
+            }
             s_last_rx_us = now;
             if (info && info->rx_ctrl) {
                 s_last_rssi = info->rx_ctrl->rssi;
@@ -2166,6 +2187,27 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
     }
 }
 
+static void vid_rx_ota_release_buf(void) {
+    atomic_store_explicit(&s_rx_ota_mem_paused, true, memory_order_release);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    s_usb_ready_idx = -1;
+    s_cur_frame_id = 0xFFFFFFFFU;
+    s_cur_delivered = true;
+    if (s_rx_buf[1]) {
+        free(s_rx_buf[1]);
+        s_rx_buf[1] = NULL;
+    }
+}
+
+static void vid_rx_ota_restore_buf(void) {
+    if (!s_rx_buf[1]) {
+        s_rx_buf[1] = calloc(1, RX_FRAME_BUF_SIZE);
+    }
+    if (s_rx_buf[0] && s_rx_buf[1]) {
+        atomic_store_explicit(&s_rx_ota_mem_paused, false, memory_order_release);
+    }
+}
+
 static void usb_video_tx_task(void *arg) {
     (void)arg;
     s_usb_task = xTaskGetCurrentTaskHandle();
@@ -2183,11 +2225,13 @@ static void usb_video_tx_task(void *arg) {
     rt_cfg_console_set_remote_hook(vid_rx_remote_cfg_cmd);
     rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, s_rx_fixed_ch);
     ota_service_cfg_t ota_cfg = {
-        .get_peer_mac = vid_rx_ota_get_peer,
-        .get_channel  = vid_rx_ota_get_channel,
-        .on_activity  = vid_rx_ota_on_activity,
-        .enable_rx    = true,
-        .enable_tx    = true,
+        .get_peer_mac    = vid_rx_ota_get_peer,
+        .get_channel     = vid_rx_ota_get_channel,
+        .on_activity     = vid_rx_ota_on_activity,
+        .before_tx_alloc = vid_rx_ota_release_buf,
+        .after_tx_done   = vid_rx_ota_restore_buf,
+        .enable_rx       = true,
+        .enable_tx       = true,
     };
     ota_service_start(&ota_cfg);
     vid_flash_rec_init(s_usb_task, s_rx_ctrl_task);

@@ -12,10 +12,17 @@ test_core_san
 **/managed_components/
 **/dependencies.lock
 **/sdkconfig
-**/sdkconfig.old
-**/sdkconfig.s3
+**/sdkconfig.*
+!**/sdkconfig.defaults
+!**/sdkconfig.defaults.*
 **/sdkconfig.defaults.s3
 **/sdkconfig.defaults.ab_*
+
+# Captured live videos, photos & logs (keep out of git)
+espnow-live-video/*.mp4
+espnow-live-video/*.jpg
+espnow-live-video/*.jpeg
+espnow-live-video/*.csv
 
 # Python
 __pycache__/

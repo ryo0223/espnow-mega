@@ -31,6 +31,8 @@ typedef struct {
     bool    (*get_peer_mac)(uint8_t out_mac[6]); /* Target peer MAC for OTA TX (NULL if RX-only) */
     uint8_t (*get_channel)(void);                /* Active Wi-Fi channel hint (0 -> query driver) */
     void    (*on_activity)(void);                /* Optional keepalive hook on OTA RX/TX activity */
+    void    (*before_tx_alloc)(void);            /* Optional hook to release app buffers before OTA TX window alloc */
+    void    (*after_tx_done)(void);              /* Optional hook to restore app buffers after OTA TX finishes/fails */
     bool     enable_rx;                          /* Enable OTA RX worker task & packet intake */
     bool     enable_tx;                          /* Register rt_cfg console OTA TX/bpush hooks */
 } ota_service_cfg_t;

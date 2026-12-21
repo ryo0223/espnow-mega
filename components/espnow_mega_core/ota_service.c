@@ -219,6 +219,7 @@ static void ota_svc_trigger_send(void) {
 static void ota_svc_abort_tx(void) {
     atomic_store_explicit(&s_ota_tx_starting, false, memory_order_release);
     ota_mgr_tx_abort(&s_ota_tx);
+    if (s_cfg.after_tx_done) s_cfg.after_tx_done();
 }
 
 static esp_err_t ota_svc_push_begin(uint32_t image_size, uint16_t chip_id,
@@ -230,7 +231,9 @@ static esp_err_t ota_svc_push_begin(uint32_t image_size, uint16_t chip_id,
     if (chunk_size_out) *chunk_size_out = csz;
     atomic_store_explicit(&s_ota_tx_starting, true, memory_order_release);
     ota_svc_drain_binary_usb_if_needed();
+    if (s_cfg.before_tx_alloc) s_cfg.before_tx_alloc();
     esp_err_t err = ota_mgr_tx_begin(&s_ota_tx, peer_mac, chip_id, image_size, csz, sha256, "host-push");
+    if (err != ESP_OK && s_cfg.after_tx_done) s_cfg.after_tx_done();
     atomic_store_explicit(&s_ota_tx_starting, false, memory_order_release);
     return err;
 }
@@ -243,7 +246,9 @@ static esp_err_t ota_svc_push_chunk(uint32_t seq, const uint8_t *payload,
 
 static esp_err_t ota_svc_push_commit(void) {
     if (s_cfg.on_activity) s_cfg.on_activity();
-    return ota_mgr_tx_commit(&s_ota_tx);
+    esp_err_t err = ota_mgr_tx_commit(&s_ota_tx);
+    if (s_cfg.after_tx_done) s_cfg.after_tx_done();
+    return err;
 }
 
 static esp_err_t ota_svc_bpush_begin(uint32_t image_size, uint16_t chip_id,
@@ -258,7 +263,9 @@ static esp_err_t ota_svc_bpush_begin(uint32_t image_size, uint16_t chip_id,
     if (eff_win_out) *eff_win_out = win;
     atomic_store_explicit(&s_ota_tx_starting, true, memory_order_release);
     ota_svc_drain_binary_usb_if_needed();
+    if (s_cfg.before_tx_alloc) s_cfg.before_tx_alloc();
     esp_err_t err = ota_mgr_tx_begin_ex(&s_ota_tx, peer_mac, chip_id, image_size, csz, win, sha256, "host-bpush");
+    if (err != ESP_OK && s_cfg.after_tx_done) s_cfg.after_tx_done();
     atomic_store_explicit(&s_ota_tx_starting, false, memory_order_release);
     return err;
 }
@@ -279,7 +286,9 @@ static esp_err_t ota_svc_bpush_poll(uint32_t *acked_seq_out, uint32_t *acked_off
 
 static esp_err_t ota_svc_bpush_commit(void) {
     if (s_cfg.on_activity) s_cfg.on_activity();
-    return ota_mgr_tx_commit(&s_ota_tx);
+    esp_err_t err = ota_mgr_tx_commit(&s_ota_tx);
+    if (s_cfg.after_tx_done) s_cfg.after_tx_done();
+    return err;
 }
 
 void ota_service_start(const ota_service_cfg_t *cfg) {

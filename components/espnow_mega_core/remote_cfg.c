@@ -36,6 +36,8 @@ bool remote_cfg_op_valid(uint8_t op, uint16_t arg0) {
             return (arg0 >= 1U && arg0 <= 6U) || (arg0 == 0U) || (arg0 == REMOTE_CFG_VID_RESET_ARG);
         case REMOTE_CFG_OP_SET_VID_FPS:
             return (arg0 == 0U) || (arg0 >= 5U && arg0 <= 60U) || (arg0 == REMOTE_CFG_VID_RESET_ARG);
+        case REMOTE_CFG_OP_SET_TX_RUN:
+            return (arg0 <= 1U); /* 0 = stop/pause, 1 = start/resume */
         default:
             return false;
     }
@@ -165,6 +167,7 @@ const char *remote_cfg_op_name(remote_cfg_op_t op) {
         case REMOTE_CFG_OP_SET_VID_Q:   return "q";
         case REMOTE_CFG_OP_SET_VID_FB:  return "fb";
         case REMOTE_CFG_OP_SET_VID_FPS: return "fps";
+        case REMOTE_CFG_OP_SET_TX_RUN:  return "tx";
         default:                        return "unknown";
     }
 }

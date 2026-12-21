@@ -41,12 +41,12 @@ Full details, logs, and recorded artifacts are compiled in [`BENCHMARKS.md`](BEN
 | **`fast_espnow` Broadcast (Desk, `HT40 MCS7 SGI`, `~5.7%` unpaced loss)** | **`39.06 – 42.64 Mbps`** *(41.85 Mbps S3 RX)* | **`60.1× – 65.6×` peak** |
 
 ### Live Video Tests (`espnow-live-video`)
-- **VGA (`640×480` MJPEG, desk):** `28–30 FPS` S3 TX → `23.4 FPS` avg / `27.6 FPS` (`3.95 Mbps`) recorded ([`live_test.mp4`](espnow-live-video/live_test.mp4))
-- **1080p (`1920×1080` MJPEG, desk):** **`23 FPS / 12.47 Mbps`** over the air (`0` drops) → `7.1 FPS` avg / `5.76 Mbps` recorded over C6 USB-Serial/JTAG ([`live_1080p.mp4`](espnow-live-video/live_1080p.mp4))
+- **VGA (`640×480` MJPEG, desk):** `28–30 FPS` S3 TX → `23.4 FPS` avg / `27.6 FPS` (`3.95 Mbps`) recorded locally
+- **1080p (`1920×1080` MJPEG, desk):** **`23 FPS / 12.47 Mbps`** over the air (`0` drops) → `7.1 FPS` avg / `5.76 Mbps` recorded over C6 USB-Serial/JTAG
 - **Dynamic-Q retest (`640×480` MJPEG, ~1 m, Ch 13):** `749 frames` in `30.2 s` (**`24.8 FPS`**, ~`3.3 Mbps`); frame-size feedback (18–28 KB target, USB budget) stabilised FPS by stepping resolution down to VGA.
 - **Still photos (QXGA JPEG, ~1 m, Ch 13):** 3 photos, ~`79.6 KB` each, `51–60 ms` per photo (**`10.9–12.8 Mbps`**).
 - **Flash burst recording (`CONFIG_VIDEO_FLASH_REC`, default off, removable):** `3 s` clip recorded to C6 flash — `46 frames`, **`15.1 FPS` / `2.70 Mbps`**, `640×480`. Recording reuses the inactive OTA slot, so the rollback image is overwritten (rollback lost until next OTA/USB flash); erase after dump (`tools/video_flash_dump.py`).
-- **1080p (`1920×1080` MJPEG, 5 m):** `3.4 FPS` avg (`8.2 FPS / 4.84 Mbps` peak, `RSSI -41` to `-62 dBm`, wireless-link-bound) ([`live_5m.mp4`](espnow-live-video/live_5m.mp4), [`live_5m.jpg`](espnow-live-video/live_5m.jpg))
+- **1080p (`1920×1080` MJPEG, 5 m):** `3.4 FPS` avg (`8.2 FPS / 4.84 Mbps` peak, `RSSI -41` to `-62 dBm`, wireless-link-bound)
 
 ## Project Layout
 - [`components/espnow_mega_core/`](components/espnow_mega_core/) — Shared ESP-IDF component (`rate_ctrl`, `chan_select`, `fec_rs2`, `bench_fec`, `vid_pacing`, `tx_tpc`, `link_obs`, `rt_cfg`, `remote_cfg`, `idle_sleep`, `ota_proto`, `ota_mgr`, `ota_service`, `rx_fb_trig`, `hw_debug_stats`) used by bench, video, and still-photo modes.
@@ -54,7 +54,8 @@ Full details, logs, and recorded artifacts are compiled in [`BENCHMARKS.md`](BEN
 - [`esp32-p2p-bench/`](esp32-p2p-bench/) — Benchmark firmware & [`fast_espnow.h`](esp32-p2p-bench/main/fast_espnow.h) / [`fast_espnow.c`](esp32-p2p-bench/main/fast_espnow.c) transport module.
 - [`espnow-live-video/`](espnow-live-video/) — Zero-AP live camera TX (XIAO ESP32S3 Sense) + USB RX Bridge (XIAO ESP32C6) + [`viewer.py`](espnow-live-video/viewer.py) (web viewer & MP4 recorder).
 - [`examples/still-photo-test/`](examples/still-photo-test/) — Periodic `2048×1536` (QXGA) still-photo transfer test (C6 RX sends start/stop over 5 min; S3 OV3660 TX captures every 30 s with `RS(K,2)` FEC, adaptive pacing, and rate control; [`receiver.py`](examples/still-photo-test/receiver.py) saves JPEGs & logs transfer metrics over USB-Serial/JTAG).
-- [`include/espnow.h`](include/espnow.h) & [`src/espnow.c`](src/espnow.c) — Linux raw `AF_PACKET` C library supporting ESP-NOW v1.0 (`250 B`) and v2.0 (`1,470 B` multi-IE) frames (built via `make` into `libespnow.a`).
+- [`legacy/`](legacy/) — Legacy Linux raw `AF_PACKET` C library ([`legacy/include/espnow.h`](legacy/include/espnow.h), [`legacy/src/espnow.c`](legacy/src/espnow.c), [`legacy/examples/`](legacy/examples/)), built via `make` into `libespnow.a`.
+- [`partitions_ota.csv`](partitions_ota.csv) — Single canonical dual-OTA partition table shared by `esp32-p2p-bench`, `espnow-live-video`, and `examples/still-photo-test`.
 
 ## Quick Start
 
@@ -184,6 +185,8 @@ Both `esp32-p2p-bench` and `espnow-live-video` expose a non-blocking USB-Serial-
   - `remote sleep <10..3600|off>` — save peer idle-sleep timeout (`0` = off) to NVS, **apply immediately**, and ACK (no reboot).
   - `remote reboot` — ACK, then reboot peer.
 - **Video TX remote camera controls (C6 RX → S3 TX):**
+  - `remote stop` *(aliases: `remote pause`, `remote tx stop` / `off`)* — pause S3 camera capture/TX immediately (no reboot), report `tx=stopped`, and allow `idle_sleep` to enter deep sleep after `timeout_s` if enabled while keeping `remote` / `ota` responsive.
+  - `remote start` *(aliases: `remote resume`, `remote tx start` / `on`)* — resume S3 camera capture/TX immediately (no reboot), report `tx=on`.
   - `remote res <1080p|720p|vga|reset>` — save S3 resolution to NVS, ACK, then **auto-reboot** S3 to re-init camera.
   - `remote q <4..63|reset>` *(or `remote quality ...`)* — save S3 JPEG quality to NVS and **apply on next frame** (no reboot).
   - `remote fb <1..6|reset>` *(or `remote fb_count ...`)* — save S3 `fb_count` to NVS, ACK, then **auto-reboot** S3.
@@ -192,6 +195,8 @@ Both `esp32-p2p-bench` and `espnow-live-video` expose a non-blocking USB-Serial-
 Example C6 RX -> S3 TX workflow (via `tools/serial_safe.py` or serial console):
 ```text
 remote show
+remote stop          # pause S3 camera capture/TX (reports tx=stopped; lets idle_sleep trigger)
+remote start         # resume S3 camera capture/TX (reports tx=on)
 remote res 720p      # saves to NVS & reboots S3 (~2s reconnect)
 remote q 45          # immediate, no reboot
 remote fps 30        # immediate VTS update, no reboot
@@ -223,6 +228,9 @@ This project uses only unmodified stock Espressif ESP-IDF Wi-Fi / ESP-NOW APIs a
 ## Changelog
 
 ### Unreleased / Private `main` (2026-12-21)
+- **Remote TX Stop/Start (`remote_cfg`, `rt_cfg`, `espnow-live-video`):** Added `REMOTE_CFG_OP_SET_TX_RUN = 10` (`remote stop`/`pause`/`tx stop`, `remote start`/`resume`/`tx start`) using `bit12` (`0x1000`) of `vid_cfg_packed` (zero wire-size change); stopped TX pauses capture/RF, reports `tx=stopped`, and allows `idle_sleep` to trigger after `timeout_s`. Verified live on C6 RX → S3 TX.
+- **Video RX OTA TX Memory Hooks (`ota_service`, `espnow-live-video`):** Added optional `before_tx_alloc` / `after_tx_done` hooks so C6 RX releases `s_rx_buf[1]` (`104.5 KB`) during OTA TX, fixing `BEGIN_0x101` (`ESP_ERR_NO_MEM`) and enabling wireless C6 RX → S3 TX video OTA (`893,104 B` in `5.95 s` = `146.6 KB/s`).
+- **Live 720p30 Video Capture (`espnow-live-video`):** Verified `1280×720` MJPEG at **`29.5 FPS` avg / `30.3 FPS` peak**, **`4.66 Mbps`**, `4 ms` median reassembly latency, active FEC (`+0..+3`) on Ch 13 (`RSSI -51` to `-53 dBm`).
 - **Video TX Boot-Safe Camera Init & Rollback (`espnow-live-video`):** Starts `rt_cfg_console`, `idle_sleep`, and `ota_service` before camera init, defers `ota_mgr_confirm_boot_health()` until camera init succeeds, adds 3-tier retry/fallback (`20 MHz` -> `720p fb=2` -> `VGA@10MHz fb=1`), and falls back to `ota_mgr_rollback_now()` or safe recovery mode on Ch 11 instead of boot-looping.
 - **OV3660 Framerate & AE Tuning:** Adds `tune_ov3660_framerate()` (`XCLK=20 MHz`, `60 MHz SYSCLK`): `720p` (`1600×900` crop + ISP `1.25×` scale -> `1280×720`, ~`33.2 FPS` max), `1080p` (~`20.9 FPS` max), `VGA` (~`33.3 FPS` max), with night-mode off (`set_aec2(0)`) and 50/60 Hz max exposure clamped to `VTS - 4`.
 - **Video TX Local/Remote Config & Idle Sleep (`rt_cfg`, `remote_cfg`, `espnow-live-video`):** Adds NVS-persisted `res`, `q`, `fb`, `fps`, and `sleep` commands locally on S3 TX and remotely from C6 RX (`remote <show|res|q|fb|fps|sleep|chan|reboot>`), with immediate live apply for `q`, `fps`, and `sleep`.

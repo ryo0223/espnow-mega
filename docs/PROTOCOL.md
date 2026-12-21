@@ -223,9 +223,9 @@ Used by both `esp32-p2p-bench` (symmetric TX ↔ RX) and `espnow-live-video` (C6
 | 0 | 4 | `uint32` | `magic` | `0x52434647` (`"RCFG"`) |
 | 4 | 1 | `uint8` | `version` | `1` |
 | 5 | 1 | `uint8` | `msg_type` | `1 = REMOTE_CFG_MSG_REQ` |
-| 6 | 1 | `uint8` | `op` | `1=SHOW`, `2=SET_CHAN`, `3=SET_ROLE`, `4=REBOOT`, `5=SET_SLEEP`, `6=SET_VID_RES`, `7=SET_VID_Q`, `8=SET_VID_FB`, `9=SET_VID_FPS` |
+| 6 | 1 | `uint8` | `op` | `1=SHOW`, `2=SET_CHAN`, `3=SET_ROLE`, `4=REBOOT`, `5=SET_SLEEP`, `6=SET_VID_RES`, `7=SET_VID_Q`, `8=SET_VID_FB`, `9=SET_VID_FPS`, `10=SET_TX_RUN` |
 | 7 | 1 | `uint8` | `reserved` | `0` |
-| 8 | 2 | `uint16` | `arg0` | `SET_CHAN`: `0..13`; `SET_ROLE`: `0=rx, 1=tx`; `SET_SLEEP`: `0` or `10..3600`; `SET_VID_RES`: `0=vga, 1=720p, 2=1080p, 0xFFFF=reset`; `SET_VID_Q`: `4..63` or `0/0xFFFF=reset`; `SET_VID_FB`: `1..6` or `0/0xFFFF=reset`; `SET_VID_FPS`: `0=auto, 5..60, 0xFFFF=reset` |
+| 8 | 2 | `uint16` | `arg0` | `SET_CHAN`: `0..13`; `SET_ROLE`: `0=rx, 1=tx`; `SET_SLEEP`: `0` or `10..3600`; `SET_VID_RES`: `0=vga, 1=720p, 2=1080p, 0xFFFF=reset`; `SET_VID_Q`: `4..63` or `0/0xFFFF=reset`; `SET_VID_FB`: `1..6` or `0/0xFFFF=reset`; `SET_VID_FPS`: `0=auto, 5..60, 0xFFFF=reset`; `SET_TX_RUN`: `0=stop/pause, 1=start/resume` |
 | 10 | 2 | `uint16` | `reserved2` | `0` |
 | 12 | 4 | `uint32` | `seq` | Request sequence number echoed in ACK |
 | 16 | 4 | `uint32` | `crc32` | IEEE 802.3 CRC-32 over bytes `0..15` |
@@ -249,7 +249,7 @@ Used by both `esp32-p2p-bench` (symmetric TX ↔ RX) and `espnow-live-video` (C6
 | 23 | 1 | `uint8` | `flags` | `bit0=CH_NVS`, `bit1=ROLE_NVS`, `bit2=PEER_SET`, `bit3=SLEEP_NVS` |
 | 24 | 4 | `uint32` | `uptime_ms` | Responder uptime (ms) |
 | 28 | 2 | `uint16` | `sleep_timeout_s` | Bench: idle sleep timeout (s). Video TX: exact sleep timeout (s) on `SET_SLEEP` ACK, or target `fps` (`0=auto`, `5..60`) when `vid_cfg_packed` `bit14=1` |
-| 30 | 2 | `uint16` | `vid_cfg_packed` | `0` on bench. Video TX: `bit15=valid`, `bit14=fps_in_sleep_field`, `bit13=tx_sleep_enabled`, `[11:8]=fb(1..6)`, `[7:2]=q(4..63)`, `[1:0]=res(0..2)` |
+| 30 | 2 | `uint16` | `vid_cfg_packed` | `0` on bench. Video TX: `bit15=valid`, `bit14=fps_in_sleep_field`, `bit13=tx_sleep_enabled`, `bit12=tx_stopped`, `[11:8]=fb(1..6)`, `[7:2]=q(4..63)`, `[1:0]=res(0..2)` |
 | 32 | 4 | `uint32` | `crc32` | IEEE 802.3 CRC-32 over bytes `0..31` |
 
 ## 9. Distance-Sweep CSV Telemetry Format

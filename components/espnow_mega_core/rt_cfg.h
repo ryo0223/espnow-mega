@@ -103,7 +103,9 @@ typedef enum {
     RT_CFG_CMD_REMOTE_VID_FB  = 40, /* "remote fb <1..6|reset|default>" */
     RT_CFG_CMD_VID_FPS_SET    = 41, /* "fps <5..60|auto|0>" */
     RT_CFG_CMD_VID_FPS_CLR    = 42, /* "fps reset", "fps default" */
-    RT_CFG_CMD_REMOTE_VID_FPS = 43, /* "remote fps <5..60|auto|0|reset|default>" */
+    RT_CFG_CMD_REMOTE_VID_FPS  = 43, /* "remote fps <5..60|auto|0|reset|default>" */
+    RT_CFG_CMD_REMOTE_TX_STOP  = 44, /* "remote stop", "remote pause", "remote tx stop" */
+    RT_CFG_CMD_REMOTE_TX_START = 45, /* "remote start", "remote resume", "remote tx start" */
 } rt_cfg_cmd_type_t;
 
 typedef struct {

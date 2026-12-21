@@ -44,7 +44,8 @@ typedef enum {
     REMOTE_CFG_OP_SET_VID_RES = 6, /* arg0: 0=vga, 1=720p, 2=1080p, 0xFFFF=reset */
     REMOTE_CFG_OP_SET_VID_Q   = 7, /* arg0: 4..63, or 0/0xFFFF=reset */
     REMOTE_CFG_OP_SET_VID_FB  = 8, /* arg0: 1..6, or 0/0xFFFF=reset */
-    REMOTE_CFG_OP_SET_VID_FPS = 9, /* arg0: 0=auto, 5..60=target fps, 0xFFFF=reset */
+    REMOTE_CFG_OP_SET_VID_FPS = 9,  /* arg0: 0=auto, 5..60=target fps, 0xFFFF=reset */
+    REMOTE_CFG_OP_SET_TX_RUN  = 10, /* arg0: 0=stop/pause TX, 1=start/resume TX */
 } remote_cfg_op_t;
 
 #define REMOTE_CFG_VID_RESET_ARG 0xFFFFU
@@ -90,7 +91,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  flags;         /* REMOTE_CFG_FLAG_* bitmask */
     uint32_t uptime_ms;       /* Responder uptime in milliseconds */
     uint16_t sleep_timeout_s; /* Peer idle deep-sleep timeout (0=off, 10..3600=sec) */
-    uint16_t vid_cfg_packed;  /* bit15=valid, [1:0]=res(0..2), [7:2]=q(4..63), [11:8]=fb(1..6); 0 on bench */
+    uint16_t vid_cfg_packed;  /* bit15=valid, bit14=fps_valid, bit13=sleep_en, bit12=tx_stopped, [11:8]=fb, [7:2]=q, [1:0]=res; 0 on bench */
     uint32_t crc32;           /* IEEE 802.3 CRC-32 over preceding 32 bytes */
 } remote_cfg_ack_t;
 

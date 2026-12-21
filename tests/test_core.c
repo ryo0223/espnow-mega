@@ -3116,6 +3116,31 @@ static void test_remote_cfg(void) {
     uint8_t ufps = 0U;
     assert(remote_cfg_unpack_vid(fack.vid_cfg_packed, &ur, &uq, &ufb) && ur == RT_CFG_VID_RES_720P && uq == 45U && ufb == 6U);
     assert(remote_cfg_ack_get_vid_fps(&fack, &ufps) && ufps == 30U);
+
+    /* Remote TX stop/start (pause/resume) */
+    rc = rt_cfg_parse_line("remote stop");
+    assert(rc.type == RT_CFG_CMD_REMOTE_TX_STOP);
+    rc = rt_cfg_parse_line("remote pause");
+    assert(rc.type == RT_CFG_CMD_REMOTE_TX_STOP);
+    rc = rt_cfg_parse_line("remote tx stop");
+    assert(rc.type == RT_CFG_CMD_REMOTE_TX_STOP);
+    rc = rt_cfg_parse_line("remote start");
+    assert(rc.type == RT_CFG_CMD_REMOTE_TX_START);
+    rc = rt_cfg_parse_line("remote resume");
+    assert(rc.type == RT_CFG_CMD_REMOTE_TX_START);
+    rc = rt_cfg_parse_line("remote tx start");
+    assert(rc.type == RT_CFG_CMD_REMOTE_TX_START);
+    rc = rt_cfg_parse_line("remote tx bogus");
+    assert(rc.type == RT_CFG_CMD_INVALID);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_TX_RUN, 0, 22) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) && req.op == REMOTE_CFG_OP_SET_TX_RUN && req.arg0 == 0);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_TX_RUN, 1, 23) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) && req.op == REMOTE_CFG_OP_SET_TX_RUN && req.arg0 == 1);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_TX_RUN, 2, 24) == 0U);
+    assert(strcmp(remote_cfg_op_name(REMOTE_CFG_OP_SET_TX_RUN), "tx") == 0);
+    fack.vid_cfg_packed |= 0x1000U;
+    assert(remote_cfg_unpack_vid(fack.vid_cfg_packed, &ur, &uq, &ufb) && ur == RT_CFG_VID_RES_720P && uq == 45U && ufb == 6U);
+    assert(remote_cfg_ack_get_vid_fps(&fack, &ufps) && ufps == 30U);
 }
 
 static void test_idle_sleep(void) {

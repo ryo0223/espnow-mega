@@ -562,6 +562,26 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
             out.type = RT_CFG_CMD_INVALID;
             return out;
         }
+        if (ntok == 2 && (ascii_strieq(tok[1], "stop") || ascii_strieq(tok[1], "pause"))) {
+            out.type = RT_CFG_CMD_REMOTE_TX_STOP;
+            return out;
+        }
+        if (ntok == 2 && (ascii_strieq(tok[1], "start") || ascii_strieq(tok[1], "resume"))) {
+            out.type = RT_CFG_CMD_REMOTE_TX_START;
+            return out;
+        }
+        if (ntok == 3 && ascii_strieq(tok[1], "tx")) {
+            if (ascii_strieq(tok[2], "stop") || ascii_strieq(tok[2], "pause") || ascii_strieq(tok[2], "off")) {
+                out.type = RT_CFG_CMD_REMOTE_TX_STOP;
+                return out;
+            }
+            if (ascii_strieq(tok[2], "start") || ascii_strieq(tok[2], "resume") || ascii_strieq(tok[2], "on")) {
+                out.type = RT_CFG_CMD_REMOTE_TX_START;
+                return out;
+            }
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
         if (ntok == 3 && ascii_strieq(tok[1], "fps")) {
             if (ascii_strieq(tok[2], "reset") || ascii_strieq(tok[2], "default")) {
                 out.type = RT_CFG_CMD_REMOTE_VID_FPS;
@@ -1915,13 +1935,29 @@ static void rt_cfg_handle_line(const char *line) {
             }
             return;
 
+        case RT_CFG_CMD_REMOTE_TX_STOP:
+            if (s_remote_cb) {
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_TX_RUN, 0U);
+            } else {
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
+            }
+            return;
+
+        case RT_CFG_CMD_REMOTE_TX_START:
+            if (s_remote_cb) {
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_TX_RUN, 1U);
+            } else {
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
+            }
+            return;
+
         case RT_CFG_CMD_HELP:
             if (s_bench_cfg_enabled) {
                 rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'remote <show|chan|role|sleep|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'");
             } else if (s_vid_cfg_enabled && s_vid_cfg_is_tx) {
                 rt_cfg_console_reply('I', "Commands: 'vid [show|reset]' | 'res <1080p|720p|vga|reset>' | 'q <4..63|reset>' | 'fb <1..6|reset>' | 'fps <5..60|auto|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'");
             } else if (s_vid_cfg_enabled) {
-                rt_cfg_console_reply('I', "Commands: 'remote <show|res <1080p|720p|vga|reset>|q <4..63|reset>|fb <1..6|reset>|fps <5..60|auto|reset>|sleep <10..3600|off>|chan <1..13|auto>|reboot>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'");
+                rt_cfg_console_reply('I', "Commands: 'remote <show|stop|start|res <1080p|720p|vga|reset>|q <4..63|reset>|fb <1..6|reset>|fps <5..60|auto|reset>|sleep <10..3600|off>|chan <1..13|auto>|reboot>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'");
             } else {
                 rt_cfg_console_reply('I', "Commands: 'chan' (show) | 'chan <1..13>' (fixed JP) | 'chan auto' (scan) | 'chan reset' (kconfig default) | 'ota [status|send|rollback|abort]' | 'reboot'");
             }
