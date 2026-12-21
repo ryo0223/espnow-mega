@@ -27,6 +27,8 @@
 #include "rate_ctrl.h"
 #include "tx_tpc.h"
 #include "rt_cfg.h"
+#include "remote_cfg.h"
+#include "idle_sleep.h"
 #include "async_log.h"
 #include "ota_mgr.h"
 #include "ota_service.h"
@@ -279,6 +281,11 @@ static atomic_int        s_olla_cdb   = 0;
 static volatile uint32_t s_cb_ok      = 0;
 static volatile uint32_t s_cb_fail    = 0;
 
+#define VID_TX_DEFAULT_RES ((uint8_t)RT_CFG_VID_RES_720P)
+#define VID_TX_DEFAULT_Q   45U
+#define VID_TX_DEFAULT_FB  6U
+#define VID_TX_DEFAULT_FPS 0U /* 0 = auto max per tier (720p ~33fps, 1080p ~21fps, VGA ~33fps) */
+
 static framesize_t tier_to_framesize(vid_res_tier_t tier) {
     switch (tier) {
         case VID_TIER_FHD: return FRAMESIZE_FHD;
@@ -288,7 +295,160 @@ static framesize_t tier_to_framesize(vid_res_tier_t tier) {
     }
 }
 
-static esp_err_t init_xiao_s3_camera(void) {
+static vid_res_tier_t vid_res_to_tier(uint8_t res) {
+    switch (res) {
+        case RT_CFG_VID_RES_1080P: return VID_TIER_FHD;
+        case RT_CFG_VID_RES_720P:  return VID_TIER_HD;
+        case RT_CFG_VID_RES_VGA:
+        default:                   return VID_TIER_VGA;
+    }
+}
+
+static uint8_t tier_to_vid_res(vid_res_tier_t tier) {
+    switch (tier) {
+        case VID_TIER_FHD: return (uint8_t)RT_CFG_VID_RES_1080P;
+        case VID_TIER_HD:  return (uint8_t)RT_CFG_VID_RES_720P;
+        case VID_TIER_VGA:
+        default:           return (uint8_t)RT_CFG_VID_RES_VGA;
+    }
+}
+
+static atomic_int   s_vid_pending_q      = -1;
+static atomic_int   s_vid_pending_fps    = -1;
+static atomic_bool  s_vid_rcfg_tx_pause  = false;
+static uint8_t      s_vid_active_res     = VID_TX_DEFAULT_RES;
+static uint8_t      s_vid_active_q       = VID_TX_DEFAULT_Q;
+static uint8_t      s_vid_active_fb      = VID_TX_DEFAULT_FB;
+static uint8_t      s_vid_active_fps     = VID_TX_DEFAULT_FPS;
+static portMUX_TYPE s_vid_rcfg_mux       = portMUX_INITIALIZER_UNLOCKED;
+static bool         s_vid_rcfg_pending   = false;
+static uint8_t      s_vid_rcfg_src[6];
+static uint8_t      s_vid_rcfg_buf[sizeof(remote_cfg_req_t)];
+static int          s_vid_rcfg_len       = 0;
+static TaskHandle_t s_vid_rcfg_task      = NULL;
+
+static void vid_tx_on_q_changed(uint8_t new_q) {
+    if (!rt_cfg_vid_q_valid(new_q)) return;
+    s_vid_active_q = new_q;
+    atomic_store_explicit(&s_vid_pending_q, (int)new_q, memory_order_release);
+}
+
+static void vid_tx_on_fps_changed(uint8_t new_fps) {
+    if (!rt_cfg_vid_fps_valid(new_fps)) return;
+    s_vid_active_fps = new_fps;
+    atomic_store_explicit(&s_vid_pending_fps, (int)new_fps, memory_order_release);
+}
+
+/* Video TX idle deep sleep (unlinked-only; zero streaming hot-path cost) */
+static idle_sleep_state_t s_vid_idle_sleep;
+static portMUX_TYPE       s_vid_idle_sleep_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void vid_tx_note_idle_activity(int64_t now_us) {
+    portENTER_CRITICAL(&s_vid_idle_sleep_mux);
+    idle_sleep_note_activity(&s_vid_idle_sleep, now_us);
+    portEXIT_CRITICAL(&s_vid_idle_sleep_mux);
+}
+
+static void vid_tx_reset_idle_window(int64_t now_us) {
+    portENTER_CRITICAL(&s_vid_idle_sleep_mux);
+    idle_sleep_reset_window(&s_vid_idle_sleep, now_us);
+    portEXIT_CRITICAL(&s_vid_idle_sleep_mux);
+}
+
+static void vid_tx_on_sleep_cfg_changed(uint16_t timeout_s) {
+    int64_t now_us = esp_timer_get_time();
+    portENTER_CRITICAL(&s_vid_idle_sleep_mux);
+    idle_sleep_set_timeout(&s_vid_idle_sleep, timeout_s, now_us);
+    portEXIT_CRITICAL(&s_vid_idle_sleep_mux);
+}
+
+static void vid_tx_on_sleep_usb_changed(bool inhibit) {
+    portENTER_CRITICAL(&s_vid_idle_sleep_mux);
+    idle_sleep_set_usb_inhibit(&s_vid_idle_sleep, inhibit);
+    portEXIT_CRITICAL(&s_vid_idle_sleep_mux);
+}
+
+static void vid_tx_init_idle_sleep(void) {
+    bool from_nvs = false;
+    uint16_t timeout_s = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, &from_nvs);
+    bool usb_inhibit = rt_cfg_load_sleep_usb_inhibit(NULL);
+    bool woke_timer = idle_sleep_woke_from_timer();
+    idle_sleep_cfg_t cfg = {
+        .timeout_s       = timeout_s,
+        .listen_s        = IDLE_SLEEP_LISTEN_WINDOW_S,
+        .usb_listen_s    = IDLE_SLEEP_USB_LISTEN_WINDOW_S,
+        .sleep_s         = IDLE_SLEEP_WAKE_PERIOD_S,
+        .console_grace_s = IDLE_SLEEP_CONSOLE_GRACE_S,
+        .inhibit_on_usb  = usb_inhibit,
+    };
+    portENTER_CRITICAL(&s_vid_idle_sleep_mux);
+    idle_sleep_init(&s_vid_idle_sleep, &cfg, woke_timer, esp_timer_get_time());
+    portEXIT_CRITICAL(&s_vid_idle_sleep_mux);
+    rt_cfg_console_set_sleep_hook(vid_tx_on_sleep_cfg_changed);
+    rt_cfg_console_set_sleep_usb_hook(vid_tx_on_sleep_usb_changed);
+    if (timeout_s > 0U) {
+        ESP_LOGI(TAG, "Video TX idle deep sleep: timeout=%us (src=%s, wake=%s, listen=%us/usb=%us, sleep=%us, usb_inhibit=%s)",
+                 (unsigned)timeout_s, from_nvs ? "nvs" : "default",
+                 woke_timer ? "timer" : "boot/reset",
+                 (unsigned)cfg.listen_s, (unsigned)cfg.usb_listen_s, (unsigned)cfg.sleep_s,
+                 usb_inhibit ? "on" : "off");
+    }
+}
+
+static void vid_tx_check_idle_sleep(bool deinit_camera) {
+    int64_t now_us = esp_timer_get_time();
+    int64_t last_con_us = rt_cfg_last_activity_us();
+    if (rt_cfg_console_has_pending_rx()) {
+        last_con_us = now_us;
+    }
+    idle_sleep_inputs_t in = {
+        .now_us          = now_us,
+        .link_active     = s_tx_got_ack,
+        .ota_active      = ota_service_is_busy(),
+        .remote_active   = atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire),
+        .usb_connected   = idle_sleep_is_usb_host_connected(),
+        .last_console_us = last_con_us,
+    };
+    idle_sleep_eval_t ev;
+    portENTER_CRITICAL(&s_vid_idle_sleep_mux);
+    idle_sleep_step(&s_vid_idle_sleep, &in, &ev);
+    portEXIT_CRITICAL(&s_vid_idle_sleep_mux);
+    if (ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP) {
+        fflush(stdout);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        int64_t check_us = esp_timer_get_time();
+        int64_t late_con_us = rt_cfg_last_activity_us();
+        bool pending_rx = rt_cfg_console_has_pending_rx();
+        bool late_link = s_tx_got_ack;
+        bool late_ota = ota_service_is_busy();
+        bool late_rcfg = atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire);
+        bool disabled_now = false;
+        portENTER_CRITICAL(&s_vid_idle_sleep_mux);
+        disabled_now = (s_vid_idle_sleep.cfg.timeout_s == 0U);
+        portEXIT_CRITICAL(&s_vid_idle_sleep_mux);
+        if (disabled_now || pending_rx || late_link || late_ota || late_rcfg ||
+            (late_con_us >= 0 && late_con_us >= now_us)) {
+            vid_tx_note_idle_activity(check_us);
+            return;
+        }
+        if (deinit_camera) {
+            (void)esp_camera_deinit();
+        }
+        idle_sleep_enter_deep_sleep(ev.sleep_s, -1);
+    }
+}
+
+typedef struct {
+    const char    *label;
+    int            xclk_hz;
+    framesize_t    frame_size;
+    vid_res_tier_t tier;
+    int            jpeg_quality;
+    size_t         fb_count;
+    int            attempts;
+} cam_init_profile_t;
+
+static esp_err_t init_xiao_s3_camera_once(const cam_init_profile_t *prof) {
     camera_config_t config = {
         .pin_pwdn     = -1,
         .pin_reset    = -1,
@@ -306,34 +466,166 @@ static esp_err_t init_xiao_s3_camera(void) {
         .pin_vsync    = 38,
         .pin_href     = 47,
         .pin_pclk     = 13,
-        .xclk_freq_hz = 24000000,
+        .xclk_freq_hz = prof->xclk_hz,
         .ledc_timer   = LEDC_TIMER_0,
         .ledc_channel = LEDC_CHANNEL_0,
         .pixel_format = PIXFORMAT_JPEG,
-        .frame_size   = FRAMESIZE_FHD,
-        .jpeg_quality = 20,
-        .fb_count     = 2,
+        .frame_size   = prof->frame_size,
+        .jpeg_quality = prof->jpeg_quality,
+        .fb_count     = prof->fb_count,
         .fb_location  = CAMERA_FB_IN_PSRAM,
         .grab_mode    = CAMERA_GRAB_LATEST,
     };
-    esp_err_t err = esp_camera_init(&config);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Camera init failed: 0x%x", err);
-        return err;
+    return esp_camera_init(&config);
+}
+
+/*
+ * OV3660 framerate & AE tuning (XCLK = 20 MHz):
+ * - Stock ov3660.c set_framesize() uses 50 MHz SYSCLK and full 1080p readout
+ *   (HTS=2172, VTS=1322) for BOTH 1080p and 720p -> 50M / (2172*1322) = 17.4 fps.
+ * - Here:
+ *   * 720p (VID_TIER_HD): centered 1600x900 crop + ISP 1.25x downscale to 1280x720
+ *     (83.3% of 1080p FOV, scale=true, binning=false, HTS=1880, min VTS=960) with
+ *     60 MHz SYSCLK / 12 MHz PCLK -> ~33.2 fps (target >=30 fps, exact 1280x720 output).
+ *   * 1080p (VID_TIER_FHD): full 1920x1080 window (HTS=2172, VTS=1322) with
+ *     60 MHz SYSCLK / 12 MHz PCLK (VCO=240MHz) -> 60M / 2.871M = 20.9 fps (target ~20 fps).
+ *   * VGA (VID_TIER_VGA): stock binned window (HTS=2300, VTS=783) with
+ *     60 MHz SYSCLK / 12 MHz PCLK -> 60M / 1.801M = 33.3 fps.
+ * - AE guard: explicitly keep night-mode OFF (set_aec2(0)), AEC/AGC ON (leaving
+ *   ov3660_settings.h gain ceiling 0x3A18/0x3A19=0x00F8 ~15.5x untouched), and
+ *   clamp 50/60Hz max exposure (0x3A02/0x3A14) to VTS-4 so low light never drops FPS.
+ */
+static uint16_t ov3660_vts_for_fps(uint32_t sysclk_hz, uint16_t hts, uint16_t min_vts, uint8_t target_fps) {
+    if (target_fps == 0U) {
+        return min_vts;
     }
-    sensor_t *s = esp_camera_sensor_get();
-    if (s) {
-        s->set_vflip(s, 0);
-        s->set_hmirror(s, 0);
+    uint32_t denom = (uint32_t)hts * (uint32_t)target_fps;
+    if (denom == 0U) return min_vts;
+    uint32_t vts = (sysclk_hz + (denom / 2U)) / denom;
+    if (vts < min_vts) vts = min_vts;
+    if (vts > 16380U)  vts = 16380U;
+    return (uint16_t)vts;
+}
+
+static void tune_ov3660_framerate(sensor_t *s, vid_res_tier_t tier, uint8_t target_fps) {
+    if (!s || s->id.PID != OV3660_PID) {
+        return;
     }
-    ESP_LOGI(TAG, "Camera initialized (initial 1080p JPEG, dynamic_q=%d, FEC=%d+%d)",
+
+    uint32_t sysclk_hz = 50000000U;
+    uint16_t hts = 2172U;
+    uint16_t target_vts = 1322U;
+    const char *mode_desc = "default";
+
+    if (tier == VID_TIER_HD) {
+        /* Centered 1600x900 crop (active 1632x912, start=224,318 end=1855,1229, offset=16,6)
+         * + ISP 1.25x downscale to 1280x720 (83.3% of 1080p FOV, scale=true, binning=false).
+         * HTS=1880, min VTS=960 -> up to 33.2 fps @ 60 MHz SYSCLK (27.7 fps @ 50 MHz). */
+        hts = 1880U;
+        sysclk_hz = (s->xclk_freq_hz == 20000000) ? 60000000U : 50000000U;
+        target_vts = ov3660_vts_for_fps(sysclk_hz, hts, 960U, target_fps);
+        if (s->set_res_raw &&
+            s->set_res_raw(s, 224, 318, 1855, 1229, 16, 6, hts, target_vts, 1280, 720, true, false) == 0) {
+            mode_desc = "720p crop1600x900+scale @50MHz";
+            if (s->xclk_freq_hz == 20000000 && s->set_pll &&
+                s->set_pll(s, 0, 24, 1, 0, 2, 0, 1, 10) == 0) {
+                mode_desc = "720p crop1600x900+scale @60MHz";
+            }
+        }
+    } else if (tier == VID_TIER_FHD) {
+        hts = 2172U;
+        sysclk_hz = (s->xclk_freq_hz == 20000000) ? 60000000U : 50000000U;
+        target_vts = ov3660_vts_for_fps(sysclk_hz, hts, 1322U, target_fps);
+        if (s->xclk_freq_hz == 20000000 && s->set_pll) {
+            /* VCO = 20M * 24 / 2 = 240 MHz -> SYSCLK = 60 MHz, PCLK = 12 MHz -> up to ~20.9 fps */
+            if (s->set_pll(s, 0, 24, 1, 0, 2, 0, 1, 10) == 0) {
+                mode_desc = "1080p @60MHz";
+            }
+        }
+        if (s->set_reg) {
+            s->set_reg(s, 0x380e, 0xFFFF, target_vts);
+        }
+    } else {
+        hts = 2300U;
+        sysclk_hz = (s->xclk_freq_hz == 20000000) ? 60000000U : 50000000U;
+        target_vts = ov3660_vts_for_fps(sysclk_hz, hts, 783U, target_fps);
+        if (s->xclk_freq_hz == 20000000 && s->set_pll) {
+            /* VCO = 240 MHz -> SYSCLK = 60 MHz, PCLK = 12 MHz -> up to ~33.3 fps */
+            if (s->set_pll(s, 0, 24, 1, 0, 2, 0, 1, 10) == 0) {
+                mode_desc = "VGA binned @60MHz";
+            }
+        }
+        if (s->set_reg) {
+            s->set_reg(s, 0x380e, 0xFFFF, target_vts);
+        }
+    }
+
+    /* Keep Auto Exposure & Auto Gain enabled, disable night-mode frame-rate drop */
+    if (s->set_aec2)          s->set_aec2(s, 0);
+    if (s->set_exposure_ctrl) s->set_exposure_ctrl(s, 1);
+    if (s->set_gain_ctrl)     s->set_gain_ctrl(s, 1);
+
+    /* Clamp AEC 60Hz (0x3A02) and 50Hz (0x3A14) max exposure lines to VTS - 4 */
+    uint16_t max_exp = (target_vts > 4U) ? (uint16_t)(target_vts - 4U) : target_vts;
+    if (s->set_reg) {
+        s->set_reg(s, 0x3a02, 0xFFFF, max_exp);
+        s->set_reg(s, 0x3a14, 0xFFFF, max_exp);
+    }
+
+    float est_fps = (float)sysclk_hz / ((float)hts * (float)target_vts);
+    char req_s[8];
+    ESP_LOGI(TAG, "OV3660 tuned: %s (req_fps=%s -> %.1ffps, HTS=%u VTS=%u) | AE=on, AGC=on, night_mode=off, max_exp=%u",
+             mode_desc, rt_cfg_format_vid_fps(target_fps, req_s, sizeof(req_s)),
+             est_fps, (unsigned)hts, (unsigned)target_vts, (unsigned)max_exp);
+}
+
+static esp_err_t init_xiao_s3_camera(uint8_t req_res, uint8_t req_q, uint8_t req_fb, uint8_t req_fps,
+                                     vid_res_tier_t *init_tier_out, int *init_q_out, uint8_t *init_fb_out) {
+    vid_res_tier_t pri_tier = vid_res_to_tier(req_res);
+    char pri_label[48];
+    snprintf(pri_label, sizeof(pri_label), "primary %s@20MHz fb=%u q%u",
+             rt_cfg_vid_res_name(req_res), (unsigned)req_fb, (unsigned)req_q);
+
+    const cam_init_profile_t profiles[] = {
+        { pri_label,                  20000000, tier_to_framesize(pri_tier), pri_tier, (int)req_q, (size_t)req_fb, 3 },
+        { "fallback 720p@20MHz fb=2", 20000000, FRAMESIZE_HD,  VID_TIER_HD,  20, 2, 2 },
+        { "fallback VGA@10MHz fb=1",  10000000, FRAMESIZE_VGA, VID_TIER_VGA, 24, 1, 2 },
+    };
+
+    esp_err_t last_err = ESP_FAIL;
+    for (size_t pi = 0; pi < (sizeof(profiles) / sizeof(profiles[0])); pi++) {
+        const cam_init_profile_t *prof = &profiles[pi];
+        for (int attempt = 1; attempt <= prof->attempts; attempt++) {
+            esp_err_t err = init_xiao_s3_camera_once(prof);
+            if (err == ESP_OK) {
+                sensor_t *s = esp_camera_sensor_get();
+                if (s) {
+                    s->set_vflip(s, 0);
+                    s->set_hmirror(s, 0);
+                    tune_ov3660_framerate(s, prof->tier, req_fps);
+                }
+                if (init_tier_out) *init_tier_out = prof->tier;
+                if (init_q_out)    *init_q_out    = prof->jpeg_quality;
+                if (init_fb_out)   *init_fb_out   = (uint8_t)prof->fb_count;
+                ESP_LOGI(TAG, "Camera initialized (%s, attempt=%d/%d, dynamic_q=%d, FEC=%d+%d)",
+                         prof->label, attempt, prof->attempts,
 #ifdef CONFIG_VIDEO_DYNAMIC_QUALITY
-             1,
+                         1,
 #else
-             0,
+                         0,
 #endif
-             CONFIG_VIDEO_FEC_K, CONFIG_VIDEO_FEC_M);
-    return ESP_OK;
+                         CONFIG_VIDEO_FEC_K, CONFIG_VIDEO_FEC_M);
+                return ESP_OK;
+            }
+            last_err = err;
+            ESP_LOGW(TAG, "Camera init failed (%s, attempt %d/%d): %s (0x%x)",
+                     prof->label, attempt, prof->attempts, esp_err_to_name(err), (unsigned)err);
+            (void)esp_camera_deinit();
+            vTaskDelay(pdMS_TO_TICKS(300));
+        }
+    }
+    ESP_LOGE(TAG, "Camera init exhausted all retries and fallbacks (last_err=0x%x)", (unsigned)last_err);
+    return last_err;
 }
 
 static bool vid_tx_ota_get_peer(uint8_t out_mac[6]) {
@@ -341,9 +633,195 @@ static bool vid_tx_ota_get_peer(uint8_t out_mac[6]) {
     return true;
 }
 
+static uint8_t vid_tx_current_channel(void) {
+    uint8_t ch = 0U;
+    wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
+    if (esp_wifi_get_channel(&ch, &sec) == ESP_OK && ch >= 1U && ch <= 13U) {
+        return ch;
+    }
+    return VID_RENDEZVOUS_CH;
+}
+
+static void vid_tx_rcfg_worker_task(void *arg) {
+    (void)arg;
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
+
+        uint8_t src_mac[6];
+        uint8_t buf[sizeof(remote_cfg_req_t)];
+        int len = 0;
+        bool has_req = false;
+
+        portENTER_CRITICAL(&s_vid_rcfg_mux);
+        if (s_vid_rcfg_pending) {
+            memcpy(src_mac, s_vid_rcfg_src, 6);
+            memcpy(buf, s_vid_rcfg_buf, sizeof(buf));
+            len = s_vid_rcfg_len;
+            s_vid_rcfg_pending = false;
+            has_req = true;
+        }
+        portEXIT_CRITICAL(&s_vid_rcfg_mux);
+
+        if (!has_req) continue;
+
+        remote_cfg_req_t req;
+        if (!remote_cfg_decode_req(buf, (size_t)len, &req)) {
+            ESP_LOGW(TAG, "Video TX remote cfg: invalid/corrupt request dropped");
+            continue;
+        }
+        if (!remote_cfg_peer_mac_allowed(src_mac, C6_RX_MAC, true)) {
+            char src_s[18], exp_s[18];
+            rt_cfg_format_mac(src_mac, src_s);
+            rt_cfg_format_mac(C6_RX_MAC, exp_s);
+            ESP_LOGW(TAG, "Video TX remote cfg REJECTED (untrusted src=%s, peer=%s)", src_s, exp_s);
+            continue;
+        }
+
+        remote_cfg_status_t st = REMOTE_CFG_STATUS_OK;
+        bool will_reboot = false;
+
+        vid_tx_note_idle_activity(esp_timer_get_time());
+
+        if (req.op == (uint8_t)REMOTE_CFG_OP_SET_CHAN) {
+            if (rt_cfg_save_fixed_ch((uint8_t)req.arg0) == ESP_OK) {
+                will_reboot = true;
+            } else {
+                st = REMOTE_CFG_STATUS_ERR_NVS;
+            }
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_REBOOT) {
+            will_reboot = true;
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_VID_RES) {
+            esp_err_t err = (req.arg0 == REMOTE_CFG_VID_RESET_ARG)
+                ? rt_cfg_clear_vid_res()
+                : rt_cfg_save_vid_res((uint8_t)req.arg0);
+            if (err == ESP_OK) {
+                will_reboot = true;
+            } else {
+                st = REMOTE_CFG_STATUS_ERR_NVS;
+            }
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_VID_Q) {
+            bool is_reset = (req.arg0 == 0U || req.arg0 == REMOTE_CFG_VID_RESET_ARG);
+            esp_err_t err = is_reset ? rt_cfg_clear_vid_q() : rt_cfg_save_vid_q((uint8_t)req.arg0);
+            if (err == ESP_OK) {
+                vid_tx_on_q_changed(is_reset ? VID_TX_DEFAULT_Q : (uint8_t)req.arg0);
+            } else {
+                st = REMOTE_CFG_STATUS_ERR_NVS;
+            }
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_VID_FB) {
+            bool is_reset = (req.arg0 == 0U || req.arg0 == REMOTE_CFG_VID_RESET_ARG);
+            esp_err_t err = is_reset ? rt_cfg_clear_vid_fb() : rt_cfg_save_vid_fb((uint8_t)req.arg0);
+            if (err == ESP_OK) {
+                will_reboot = true;
+            } else {
+                st = REMOTE_CFG_STATUS_ERR_NVS;
+            }
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_VID_FPS) {
+            bool is_reset = (req.arg0 == REMOTE_CFG_VID_RESET_ARG);
+            uint8_t new_fps = is_reset ? VID_TX_DEFAULT_FPS : (uint8_t)req.arg0;
+            esp_err_t err = is_reset ? rt_cfg_clear_vid_fps() : rt_cfg_save_vid_fps(new_fps);
+            if (err == ESP_OK) {
+                vid_tx_on_fps_changed(new_fps);
+            } else {
+                st = REMOTE_CFG_STATUS_ERR_NVS;
+            }
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_SLEEP) {
+            if (rt_cfg_save_idle_sleep(req.arg0) == ESP_OK) {
+                vid_tx_on_sleep_cfg_changed(req.arg0);
+            } else {
+                st = REMOTE_CFG_STATUS_ERR_NVS;
+            }
+        } else if (req.op != (uint8_t)REMOTE_CFG_OP_SHOW) {
+            st = REMOTE_CFG_STATUS_ERR_UNSUP;
+        }
+
+        bool ch_nvs = false, slp_nvs = false;
+        uint8_t next_ch      = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_nvs);
+        uint8_t next_res     = rt_cfg_load_vid_res(VID_TX_DEFAULT_RES, NULL);
+        uint8_t next_q       = rt_cfg_load_vid_q(VID_TX_DEFAULT_Q, NULL);
+        uint8_t next_fb      = rt_cfg_load_vid_fb(VID_TX_DEFAULT_FB, NULL);
+        uint8_t next_fps     = rt_cfg_load_vid_fps(VID_TX_DEFAULT_FPS, NULL);
+        uint16_t sleep_sec   = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, &slp_nvs);
+
+        remote_cfg_ack_t ack;
+        memset(&ack, 0, sizeof(ack));
+        ack.op             = req.op;
+        ack.status         = (uint8_t)st;
+        ack.seq            = req.seq;
+        ack.active_ch      = vid_tx_current_channel();
+        ack.next_fixed_ch  = next_ch;
+        ack.active_role    = (uint8_t)RT_CFG_ROLE_TX;
+        ack.next_role      = (uint8_t)RT_CFG_ROLE_TX;
+        memcpy(ack.peer_mac, C6_RX_MAC, 6);
+        ack.flags          = REMOTE_CFG_FLAG_PEER_SET |
+                             (ch_nvs ? REMOTE_CFG_FLAG_CH_NVS : 0U) |
+                             (slp_nvs ? REMOTE_CFG_FLAG_SLEEP_NVS : 0U);
+        ack.will_reboot    = will_reboot ? 1U : 0U;
+        ack.uptime_ms      = (uint32_t)(esp_timer_get_time() / 1000LL);
+        ack.vid_cfg_packed = remote_cfg_pack_vid(next_res, next_q, next_fb);
+        if (sleep_sec > 0U) {
+            ack.vid_cfg_packed |= 0x2000U; /* bit13: video TX idle sleep enabled */
+        }
+        if (req.op == (uint8_t)REMOTE_CFG_OP_SET_SLEEP) {
+            /* Carry exact sleep_timeout_s in SET_SLEEP ACK (bit14 stays 0) */
+            ack.sleep_timeout_s = sleep_sec;
+        } else {
+            remote_cfg_ack_set_vid_fps(&ack, next_fps);
+        }
+
+        char nfps_s[8];
+        ESP_LOGI(TAG, "Video TX remote cfg op=%s arg=%u -> %s (res=%s q=%u fb=%u fps=%s sleep=%us reboot=%u)",
+                 remote_cfg_op_name((remote_cfg_op_t)req.op), (unsigned)req.arg0,
+                 remote_cfg_status_name(st), rt_cfg_vid_res_name(next_res),
+                 (unsigned)next_q, (unsigned)next_fb,
+                 rt_cfg_format_vid_fps(next_fps, nfps_s, sizeof(nfps_s)),
+                 (unsigned)sleep_sec, (unsigned)ack.will_reboot);
+
+        uint8_t ack_wire[sizeof(remote_cfg_ack_t)];
+        size_t ack_len = remote_cfg_encode_ack(ack_wire, sizeof(ack_wire), &ack);
+        if (ack_len > 0U) {
+            atomic_store_explicit(&s_vid_rcfg_tx_pause, true, memory_order_release);
+            vTaskDelay(pdMS_TO_TICKS(25));
+            add_or_update_peer(src_mac, vid_tx_current_channel(), WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            esp_now_send(src_mac, ack_wire, ack_len);
+            vTaskDelay(pdMS_TO_TICKS(25));
+            if (!will_reboot) {
+                atomic_store_explicit(&s_vid_rcfg_tx_pause, false, memory_order_release);
+            }
+        }
+
+        if (will_reboot && st == REMOTE_CFG_STATUS_OK) {
+            ESP_LOGI(TAG, "Video TX remote cfg: rebooting now to apply changes...");
+            vTaskDelay(pdMS_TO_TICKS(250));
+            esp_restart();
+        }
+    }
+}
+
 static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     if (ota_service_on_rx_frame((info && info->src_addr) ? info->src_addr : C6_RX_MAC, data, len)) {
         return;
+    }
+    if (len >= (int)sizeof(remote_cfg_req_t)) {
+        uint32_t rmagic = 0U;
+        memcpy(&rmagic, data, sizeof(rmagic));
+        if (rmagic == REMOTE_CFG_MAGIC && data[5] == (uint8_t)REMOTE_CFG_MSG_REQ) {
+            portENTER_CRITICAL(&s_vid_rcfg_mux);
+            if (!s_vid_rcfg_pending) {
+                if (info && info->src_addr) {
+                    memcpy(s_vid_rcfg_src, info->src_addr, 6);
+                } else {
+                    memset(s_vid_rcfg_src, 0, 6);
+                }
+                memcpy(s_vid_rcfg_buf, data, sizeof(remote_cfg_req_t));
+                s_vid_rcfg_len = (int)sizeof(remote_cfg_req_t);
+                s_vid_rcfg_pending = true;
+            }
+            portEXIT_CRITICAL(&s_vid_rcfg_mux);
+            if (s_vid_rcfg_task) {
+                xTaskNotifyGive(s_vid_rcfg_task);
+            }
+            return;
+        }
     }
     if (len < (int)offsetof(vid_ctrl_pkt_t, rx_fec_recovered)) return;
     const vid_ctrl_pkt_t *cp = (const vid_ctrl_pkt_t *)data;
@@ -451,12 +929,93 @@ static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
 static void camera_tx_task(void *arg) {
     (void)arg;
     s_tx_task = xTaskGetCurrentTaskHandle();
-    if (!parse_mac_str(CONFIG_PEER_MAC, C6_RX_MAC)) {
+
+    bool ch_from_nvs = false;
+    uint8_t fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_from_nvs);
+    char ch_s[8];
+    ESP_LOGI(TAG, "Camera TX runtime channel config: %s (src=%s, kconfig=%d; console: 'chan <1..13|auto|reset>', 'reboot')",
+             rt_cfg_format_ch(fixed_ch, ch_s, sizeof(ch_s)),
+             ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
+
+    bool peer_ok = parse_mac_str(CONFIG_PEER_MAC, C6_RX_MAC);
+    if (!peer_ok) {
         ESP_LOGE(TAG, "Invalid CONFIG_PEER_MAC '%s' (expected AA:BB:CC:DD:EE:FF)", CONFIG_PEER_MAC);
-        vTaskDelete(NULL);
-        return;
     }
-    ESP_ERROR_CHECK(init_xiao_s3_camera());
+
+    /* Start console and OTA service BEFORE camera init so serial/RF recovery stays reachable */
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_channel(VID_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
+    if (peer_ok) {
+        add_or_update_peer(C6_RX_MAC, VID_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+    }
+    bool res_nvs = false, q_nvs = false, fb_nvs = false, fps_nvs = false;
+    uint8_t req_res = rt_cfg_load_vid_res(VID_TX_DEFAULT_RES, &res_nvs);
+    uint8_t req_q   = rt_cfg_load_vid_q(VID_TX_DEFAULT_Q, &q_nvs);
+    uint8_t req_fb  = rt_cfg_load_vid_fb(VID_TX_DEFAULT_FB, &fb_nvs);
+    uint8_t req_fps = rt_cfg_load_vid_fps(VID_TX_DEFAULT_FPS, &fps_nvs);
+    s_vid_active_res = req_res;
+    s_vid_active_q   = req_q;
+    s_vid_active_fb  = req_fb;
+    s_vid_active_fps = req_fps;
+    char rfps_s[8];
+    ESP_LOGI(TAG, "Video TX runtime cfg: res=%s(%s) q=%u(%s) fb=%u(%s) fps=%s(%s)",
+             rt_cfg_vid_res_name(req_res), res_nvs ? "nvs" : "default",
+             (unsigned)req_q, q_nvs ? "nvs" : "default",
+             (unsigned)req_fb, fb_nvs ? "nvs" : "default",
+             rt_cfg_format_vid_fps(req_fps, rfps_s, sizeof(rfps_s)), fps_nvs ? "nvs" : "default");
+
+    rt_cfg_console_configure_video(true, VID_TX_DEFAULT_RES, VID_TX_DEFAULT_Q, VID_TX_DEFAULT_FB,
+                                   req_res, req_q, req_fb);
+    rt_cfg_console_set_vid_fps_state(VID_TX_DEFAULT_FPS, req_fps);
+    rt_cfg_console_set_vid_q_hook(vid_tx_on_q_changed);
+    rt_cfg_console_set_vid_fps_hook(vid_tx_on_fps_changed);
+    rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, fixed_ch);
+    vid_tx_init_idle_sleep();
+    async_log_start();
+    ota_service_cfg_t ota_cfg = {
+        .get_peer_mac = peer_ok ? vid_tx_ota_get_peer : NULL,
+        .get_channel  = NULL,
+        .on_activity  = NULL,
+        .enable_rx    = true,
+        .enable_tx    = peer_ok,
+    };
+    ota_service_start(&ota_cfg);
+    if (peer_ok && !s_vid_rcfg_task) {
+        xTaskCreate(vid_tx_rcfg_worker_task, "vid_rcfg", 4096, NULL, 4, &s_vid_rcfg_task);
+    }
+
+    if (!peer_ok) {
+        while (1) {
+            vTaskDelay(pdMS_TO_TICKS(5000));
+        }
+    }
+
+    vid_res_tier_t init_tier = vid_res_to_tier(req_res);
+    int init_q = (int)req_q;
+    uint8_t init_fb = req_fb;
+    esp_err_t cam_err = init_xiao_s3_camera(req_res, req_q, req_fb, req_fps, &init_tier, &init_q, &init_fb);
+    if (cam_err != ESP_OK) {
+        ESP_LOGE(TAG, "Camera init unrecoverable (0x%x): attempting OTA rollback if pending verify", (unsigned)cam_err);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        if (!ota_service_is_busy()) {
+            (void)ota_mgr_rollback_now();
+        }
+        /* Rollback unavailable (already valid / no fallback slot) or OTA busy -> stay in safe recovery mode */
+        ESP_LOGW(TAG, "Staying in safe recovery mode (console + OTA active on Ch %d; type 'ota status' or 'reboot')",
+                 VID_RENDEZVOUS_CH);
+        while (1) {
+            vTaskDelay(pdMS_TO_TICKS(5000));
+        }
+    }
+
+    s_vid_active_res = tier_to_vid_res(init_tier);
+    s_vid_active_q   = (uint8_t)init_q;
+    s_vid_active_fb  = init_fb;
+    rt_cfg_console_configure_video(true, VID_TX_DEFAULT_RES, VID_TX_DEFAULT_Q, VID_TX_DEFAULT_FB,
+                                   s_vid_active_res, s_vid_active_q, s_vid_active_fb);
+
+    /* Confirm OTA boot health ONLY after camera hardware initialization succeeds */
+    ota_mgr_confirm_boot_health();
 
     uint8_t max_fec_m = (uint8_t)CONFIG_VIDEO_FEC_M;
     uint8_t max_fec_d = (uint8_t)CONFIG_VIDEO_FEC_INTERLEAVE;
@@ -505,24 +1064,7 @@ static void camera_tx_task(void *arg) {
     uint32_t frame_id = 0;
 
     vid_adapt_state_t vid_st;
-    vid_adapt_init(&vid_st, VID_TIER_FHD, 20);
-
-    bool ch_from_nvs = false;
-    uint8_t fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_from_nvs);
-    char ch_s[8];
-    ESP_LOGI(TAG, "Camera TX runtime channel config: %s (src=%s, kconfig=%d; console: 'chan <1..13|auto|reset>', 'reboot')",
-             rt_cfg_format_ch(fixed_ch, ch_s, sizeof(ch_s)),
-             ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
-    rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, fixed_ch);
-    async_log_start();
-    ota_service_cfg_t ota_cfg = {
-        .get_peer_mac = vid_tx_ota_get_peer,
-        .get_channel  = NULL,
-        .on_activity  = NULL,
-        .enable_rx    = true,
-        .enable_tx    = true,
-    };
-    ota_service_start(&ota_cfg);
+    vid_adapt_init(&vid_st, init_tier, init_q);
 
     while (1) {
         /* 1. NAN-style channel scan (skipped when runtime fixed_ch > 0) */
@@ -548,12 +1090,19 @@ static void camera_tx_task(void *arg) {
         };
         memcpy(hello.ch_scores, tx_scores, sizeof(tx_scores));
 
+        /* Start listen window AFTER channel scan so full listen_s is spent sending HELLO */
+        vid_tx_reset_idle_window(esp_timer_get_time());
         s_tx_got_ack = false;
         ESP_LOGI(TAG, "Camera TX: Sending HELLO to C6 RX on Ch %d...", VID_RENDEZVOUS_CH);
+        unsigned hello_ticks = 0U;
         while (!s_tx_got_ack) {
             esp_now_send(C6_RX_MAC, (const uint8_t *)&hello, sizeof(hello));
             vTaskDelay(pdMS_TO_TICKS(150));
+            if ((++hello_ticks % 7U) == 0U) {
+                vid_tx_check_idle_sleep(true);
+            }
         }
+        vid_tx_note_idle_activity(esp_timer_get_time());
 
         /* 3. Apply negotiated link config */
         vid_ctrl_pkt_t ack = s_tx_ack;
@@ -634,13 +1183,31 @@ static void camera_tx_task(void *arg) {
         int64_t next_pace_us = last_log;
 
         while (1) {
-            if (ota_service_is_busy()) {
+            if (ota_service_is_busy() || atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire)) {
                 atomic_store_explicit(&s_inflight, 0, memory_order_release);
                 vTaskDelay(pdMS_TO_TICKS(20));
                 int64_t ota_now = esp_timer_get_time();
                 last_fb_rx_us = ota_now;
                 last_log = ota_now;
                 continue;
+            }
+            int pending_q = atomic_exchange_explicit(&s_vid_pending_q, -1, memory_order_acq_rel);
+            if (pending_q >= (int)RT_CFG_VID_Q_MIN && pending_q <= (int)RT_CFG_VID_Q_MAX) {
+                sensor_t *s = esp_camera_sensor_get();
+                if (s) {
+                    s->set_quality(s, pending_q);
+                }
+                vid_st.jpeg_quality = pending_q;
+                s_vid_active_q = (uint8_t)pending_q;
+            }
+            int pending_fps = atomic_exchange_explicit(&s_vid_pending_fps, -1, memory_order_acq_rel);
+            if (pending_fps >= 0 && rt_cfg_vid_fps_valid((uint32_t)pending_fps)) {
+                sensor_t *s = esp_camera_sensor_get();
+                if (s) {
+                    tune_ov3660_framerate(s, vid_st.tier, (uint8_t)pending_fps);
+                }
+                s_vid_active_fps = (uint8_t)pending_fps;
+                rt_cfg_console_set_vid_fps_state(VID_TX_DEFAULT_FPS, s_vid_active_fps);
             }
             camera_fb_t *fb = esp_camera_fb_get();
             if (!fb) {
@@ -807,6 +1374,7 @@ static void camera_tx_task(void *arg) {
                 (void)consec_fail_sec;
                 if (now - last_fb_rx_us > 4000000LL) {
                     ESP_LOGW(TAG, "Lost C6 RX feedback (>4s in bcast mode) -> re-negotiating on Ch %d", VID_RENDEZVOUS_CH);
+                    vid_tx_note_idle_activity(now);
                     break;
                 }
                 uint32_t rx_c_tot = epoch_rx_c_ok + epoch_rx_c_lost;
@@ -816,6 +1384,7 @@ static void camera_tx_task(void *arg) {
                     consec_fail_sec++;
                     if (consec_fail_sec >= 8) { /* 8 * 500ms = 4.0s */
                         ESP_LOGW(TAG, "Lost C6 RX (>4s) -> re-negotiating on Ch %d", VID_RENDEZVOUS_CH);
+                        vid_tx_note_idle_activity(now);
                         break;
                     }
                 } else {
@@ -938,6 +1507,7 @@ static void camera_tx_task(void *arg) {
                     if (s) {
                         if (vact.changed_tier) {
                             s->set_framesize(s, tier_to_framesize(vact.new_tier));
+                            tune_ov3660_framerate(s, vact.new_tier, s_vid_active_fps);
                         }
                         if (vact.changed_quality) {
                             s->set_quality(s, vact.new_quality);
@@ -1214,11 +1784,129 @@ static void vid_rx_ota_on_activity(void) {
     s_last_rx_us = esp_timer_get_time();
 }
 
+static portMUX_TYPE      s_rx_rcfg_mux      = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool     s_rx_rcfg_got_ack  = false;
+static remote_cfg_ack_t  s_rx_rcfg_last_ack = {0};
+static uint32_t          s_rx_rcfg_seq      = 1U;
+static atomic_bool       s_rx_rcfg_busy     = false;
+
+static esp_err_t vid_rx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
+    uint8_t dst_mac[6];
+    if (!vid_rx_ota_get_peer(dst_mac)) {
+        rt_cfg_console_reply_ext('W', "Remote cfg: no peer MAC yet (link with S3 TX or set CONFIG_PEER_MAC)");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint32_t seq = s_rx_rcfg_seq++;
+    if (s_rx_rcfg_seq == 0U) s_rx_rcfg_seq = 1U;
+    uint8_t wire[sizeof(remote_cfg_req_t)];
+    size_t wire_len = remote_cfg_encode_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq);
+    if (wire_len == 0U) {
+        rt_cfg_console_reply_ext('E', "Remote cfg: invalid op=%u arg=%u", (unsigned)op, (unsigned)arg0);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    atomic_store_explicit(&s_rx_rcfg_busy, true, memory_order_release);
+    vTaskDelay(pdMS_TO_TICKS(25));
+
+    uint8_t cur_ch = vid_rx_ota_get_channel();
+    add_or_update_peer(dst_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+
+    remote_cfg_ack_t ack;
+    memset(&ack, 0, sizeof(ack));
+    bool got = false;
+    for (int attempt = 0; attempt < 5 && !got; attempt++) {
+        portENTER_CRITICAL(&s_rx_rcfg_mux);
+        s_rx_rcfg_got_ack = false;
+        portEXIT_CRITICAL(&s_rx_rcfg_mux);
+
+        (void)esp_now_send(dst_mac, wire, wire_len);
+        for (int w = 0; w < 20; w++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            portENTER_CRITICAL(&s_rx_rcfg_mux);
+            if (s_rx_rcfg_got_ack && s_rx_rcfg_last_ack.seq == seq) {
+                ack = s_rx_rcfg_last_ack;
+                got = true;
+            }
+            portEXIT_CRITICAL(&s_rx_rcfg_mux);
+            if (got) break;
+        }
+    }
+
+    if (!got) {
+        rt_cfg_console_reply_ext('W', "Remote cfg '%s' TIMEOUT (no ACK on Ch %u)",
+                                 remote_cfg_op_name((remote_cfg_op_t)op), (unsigned)cur_ch);
+        atomic_store_explicit(&s_rx_rcfg_busy, false, memory_order_release);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    char next_ch_s[8];
+    uint8_t vres = 0U, vq = 0U, vfb = 0U;
+    if (remote_cfg_unpack_vid(ack.vid_cfg_packed, &vres, &vq, &vfb)) {
+        if (ack.op == (uint8_t)REMOTE_CFG_OP_SET_SLEEP) {
+            char slp_s[12];
+            if (ack.sleep_timeout_s == 0U) {
+                snprintf(slp_s, sizeof(slp_s), "off");
+            } else {
+                snprintf(slp_s, sizeof(slp_s), "%us", (unsigned)ack.sleep_timeout_s);
+            }
+            rt_cfg_console_reply_ext('I', "Remote TX ACK [sleep]: status=%s | sleep=%s | res=%s q=%u fb=%u | ch=%u next_ch=%s | reboot=%s | up=%lums",
+                                     remote_cfg_status_name((remote_cfg_status_t)ack.status),
+                                     slp_s, rt_cfg_vid_res_name(vres), (unsigned)vq, (unsigned)vfb,
+                                     (unsigned)ack.active_ch,
+                                     rt_cfg_format_ch(ack.next_fixed_ch, next_ch_s, sizeof(next_ch_s)),
+                                     ack.will_reboot ? "yes" : "no",
+                                     (unsigned long)ack.uptime_ms);
+        } else {
+            uint8_t vfps = 0U;
+            char vfps_s[8] = "auto";
+            if (remote_cfg_ack_get_vid_fps(&ack, &vfps)) {
+                rt_cfg_format_vid_fps(vfps, vfps_s, sizeof(vfps_s));
+            }
+            const char *slp_en = (ack.vid_cfg_packed & 0x2000U) ? "on" : "off";
+            rt_cfg_console_reply_ext('I', "Remote TX ACK [%s]: status=%s | res=%s q=%u fb=%u fps=%s sleep=%s | ch=%u next_ch=%s | reboot=%s | up=%lums",
+                                     remote_cfg_op_name((remote_cfg_op_t)ack.op),
+                                     remote_cfg_status_name((remote_cfg_status_t)ack.status),
+                                     rt_cfg_vid_res_name(vres), (unsigned)vq, (unsigned)vfb, vfps_s, slp_en,
+                                     (unsigned)ack.active_ch,
+                                     rt_cfg_format_ch(ack.next_fixed_ch, next_ch_s, sizeof(next_ch_s)),
+                                     ack.will_reboot ? "yes" : "no",
+                                     (unsigned long)ack.uptime_ms);
+        }
+    } else {
+        rt_cfg_console_reply_ext('I', "Remote TX ACK [%s]: status=%s | ch=%u next_ch=%s | reboot=%s | up=%lums",
+                                 remote_cfg_op_name((remote_cfg_op_t)ack.op),
+                                 remote_cfg_status_name((remote_cfg_status_t)ack.status),
+                                 (unsigned)ack.active_ch,
+                                 rt_cfg_format_ch(ack.next_fixed_ch, next_ch_s, sizeof(next_ch_s)),
+                                 ack.will_reboot ? "yes" : "no",
+                                 (unsigned long)ack.uptime_ms);
+    }
+
+    atomic_store_explicit(&s_rx_rcfg_busy, false, memory_order_release);
+    return (ack.status == REMOTE_CFG_STATUS_OK) ? ESP_OK : ESP_FAIL;
+}
+
 static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     int64_t now = esp_timer_get_time();
     if (ota_service_on_rx_frame((info && info->src_addr) ? info->src_addr : s_peer_mac, data, len)) {
         s_last_rx_us = now;
         return;
+    }
+    if (len >= (int)sizeof(remote_cfg_ack_t)) {
+        uint32_t rmagic = 0U;
+        memcpy(&rmagic, data, sizeof(rmagic));
+        if (rmagic == REMOTE_CFG_MAGIC && data[5] == (uint8_t)REMOTE_CFG_MSG_ACK) {
+            remote_cfg_ack_t ack;
+            if (remote_cfg_decode_ack(data, (size_t)len, &ack)) {
+                portENTER_CRITICAL(&s_rx_rcfg_mux);
+                s_rx_rcfg_last_ack = ack;
+                s_rx_rcfg_got_ack = true;
+                portEXIT_CRITICAL(&s_rx_rcfg_mux);
+                s_last_rx_us = now;
+            }
+            return;
+        }
     }
 
     if (len >= (int)sizeof(vid_chunk_hdr_t)) {
@@ -1395,6 +2083,8 @@ static void usb_video_tx_task(void *arg) {
     };
     usb_serial_jtag_driver_install(&ucfg);
     /* Start CLI/OTA console after USB-Serial-JTAG driver install (driver-mode RX, silent until host sends) */
+    rt_cfg_console_configure_video(false, 0U, 0U, 0U, 0U, 0U, 0U);
+    rt_cfg_console_set_remote_hook(vid_rx_remote_cfg_cmd);
     rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, s_rx_fixed_ch);
     ota_service_cfg_t ota_cfg = {
         .get_peer_mac = vid_rx_ota_get_peer,
@@ -1409,8 +2099,8 @@ static void usb_video_tx_task(void *arg) {
     int64_t last_wait_hb_us = 0;
     while (1) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(vid_flash_rec_is_recording() ? 10 : 100));
-        if (ota_service_tx_active()) {
-            /* Pause binary JPEG USB output so OTA_HOST_* replies never collide with JPEG framing */
+        if (ota_service_tx_active() || atomic_load_explicit(&s_rx_rcfg_busy, memory_order_acquire)) {
+            /* Pause binary JPEG USB output so OTA/remote replies never collide with JPEG framing */
             s_usb_ready_idx = -1;
             continue;
         }
@@ -1618,9 +2308,9 @@ void app_main(void) {
     ota_mgr_init_boot_health();
     wifi_init_common();
     ESP_ERROR_CHECK(esp_now_init());
-    ota_mgr_confirm_boot_health();
 
 #if CONFIG_VIDEO_ROLE_TX
+    /* Boot health confirmation is deferred until init_xiao_s3_camera() succeeds in camera_tx_task() */
     ESP_ERROR_CHECK(esp_now_register_recv_cb(tx_recv_cb));
     ESP_ERROR_CHECK(esp_now_register_send_cb(tx_send_cb));
     xTaskCreatePinnedToCore(camera_tx_task, "cam_tx", 8192, NULL, 18, NULL, 1);
@@ -1665,6 +2355,7 @@ void app_main(void) {
     s_rx_fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, NULL);
     /* rt_cfg_console_start() and ota_service_start() start inside usb_video_tx_task() after usb_serial_jtag_driver_install() */
     ESP_ERROR_CHECK(esp_now_register_recv_cb(rx_espnow_cb));
+    ota_mgr_confirm_boot_health();
     xTaskCreate(usb_video_tx_task, "usb_vid", 4096, NULL, 10, NULL);
     xTaskCreate(rx_ctrl_task, "rx_ctrl", 4096, NULL, 6, NULL);
 #endif
