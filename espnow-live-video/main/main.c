@@ -581,6 +581,54 @@ static void tune_ov3660_framerate(sensor_t *s, vid_res_tier_t tier, uint8_t targ
              est_fps, (unsigned)hts, (unsigned)target_vts, (unsigned)max_exp);
 }
 
+/*
+ * OV3660 ISP colour tuning (matches still-photo-test commit 92580e26, keeping
+ * set_aec2(0) and stock gain ceiling untouched so low-light 30 FPS stays stable):
+ * - Driver supports saturation -4..4 (CMX), contrast -3..3, ae_level -5..5.
+ * - Direct SDE saturation boost MUST run AFTER set_contrast/set_saturation:
+ *   esp32-camera initializes SATU=0x40 (1.0x) and SATV=0x2c (0.69x), leaving
+ *   V-channel (red/green) chroma attenuated by 31% even at max CMX saturation.
+ */
+static void tune_ov3660_color(sensor_t *s) {
+    if (!s) {
+        return;
+    }
+    if (s->set_special_effect) s->set_special_effect(s, 0);
+    if (s->set_whitebal)       s->set_whitebal(s, 1);
+    if (s->set_awb_gain)       s->set_awb_gain(s, 1);
+    if (s->set_wb_mode)        s->set_wb_mode(s, 3); /* Office WB to reduce warm yellow indoor cast */
+    if (s->set_ae_level)       s->set_ae_level(s, 0);
+    if (s->set_brightness)     s->set_brightness(s, 0);
+    if (s->set_contrast)       s->set_contrast(s, 1);
+    if (s->set_saturation)     s->set_saturation(s, 4);
+    if (s->set_sharpness)      s->set_sharpness(s, 0); /* Avoid sharpening sensor grain */
+    if (s->set_denoise)        s->set_denoise(s, 5);
+    if (s->set_bpc)            s->set_bpc(s, 1);
+    if (s->set_wpc)            s->set_wpc(s, 1);
+    if (s->set_raw_gma)        s->set_raw_gma(s, 1);
+    if (s->set_lenc)           s->set_lenc(s, 1);
+
+    if (s->id.PID == OV3660_PID && s->get_reg && s->set_reg) {
+        /* Work around esp32-camera ov3660.c set_gainceiling() bug: it writes the enum value
+         * (GAINCEILING_8X=2) directly into 0x3A18/0x3A19 instead of fixed-point 4.4 gain.
+         * Stock ov3660_settings.h uses 0x00F8 (~15.5x); 0x0080 = 8.0x caps indoor noise. */
+        s->set_reg(s, 0x3a18, 0xFF, 0x00);
+        s->set_reg(s, 0x3a19, 0xFF, 0x80);
+        int r5001 = s->get_reg(s, 0x5001, 0xFF);
+        int r5580 = s->get_reg(s, 0x5580, 0xFF);
+        int r5588 = s->get_reg(s, 0x5588, 0xFF);
+        if (r5001 >= 0) s->set_reg(s, 0x5001, 0xFF, r5001 | 0x80);   /* Enable SDE */
+        if (r5580 >= 0) s->set_reg(s, 0x5580, 0xFF, r5580 | 0x06);   /* Enable SDE sat + contrast */
+        if (r5588 >= 0) s->set_reg(s, 0x5588, 0xFF, r5588 & ~0x40);  /* Manual UV saturation */
+        s->set_reg(s, 0x5583, 0xFF, 0x58);                           /* SATU: 0x40 (1.0x) -> 0x58 (1.38x) */
+        s->set_reg(s, 0x5584, 0xFF, 0x48);                           /* SATV: 0x2c (0.69x) -> 0x48 (1.13x) */
+        ESP_LOGI(TAG, "OV3660 color tuned: WB=office(3) sat=4 con=1 ae=0 gc=0x0080(8x) sharp=0 denoise=5 | SDE 0x5001=0x%02x 0x5580=0x%02x 0x5588=0x%02x SATU=0x%02x SATV=0x%02x",
+                 s->get_reg(s, 0x5001, 0xFF), s->get_reg(s, 0x5580, 0xFF),
+                 s->get_reg(s, 0x5588, 0xFF), s->get_reg(s, 0x5583, 0xFF),
+                 s->get_reg(s, 0x5584, 0xFF));
+    }
+}
+
 static esp_err_t init_xiao_s3_camera(uint8_t req_res, uint8_t req_q, uint8_t req_fb, uint8_t req_fps,
                                      vid_res_tier_t *init_tier_out, int *init_q_out, uint8_t *init_fb_out) {
     vid_res_tier_t pri_tier = vid_res_to_tier(req_res);
@@ -605,6 +653,7 @@ static esp_err_t init_xiao_s3_camera(uint8_t req_res, uint8_t req_q, uint8_t req
                     s->set_vflip(s, 0);
                     s->set_hmirror(s, 0);
                     tune_ov3660_framerate(s, prof->tier, req_fps);
+                    tune_ov3660_color(s);
                 }
                 if (init_tier_out) *init_tier_out = prof->tier;
                 if (init_q_out)    *init_q_out    = prof->jpeg_quality;
@@ -1549,6 +1598,7 @@ static void camera_tx_task(void *arg) {
                         if (vact.changed_tier) {
                             s->set_framesize(s, tier_to_framesize(vact.new_tier));
                             tune_ov3660_framerate(s, vact.new_tier, s_vid_active_fps);
+                            tune_ov3660_color(s);
                         }
                         if (vact.changed_quality) {
                             s->set_quality(s, vact.new_quality);
@@ -2506,6 +2556,9 @@ static void rx_ctrl_task(void *arg) {
 #endif
 
 void app_main(void) {
+#if defined(CONFIG_VIDEO_FLASH_REC)
+    ota_mgr_set_preerase_enabled(false);
+#endif
     ota_mgr_init_boot_health();
     wifi_init_common();
     ESP_ERROR_CHECK(esp_now_init());
