@@ -114,6 +114,25 @@ menu "ESP-NOW Live Video Config"
             to bypass the ~5.7 Mbps USB-Serial-JTAG limit, then dumps them over USB via
             tools/video_flash_dump.py. Disabled by default (zero flash/RAM overhead when off).
 
+    config VIDEO_TX_TIMING_DIAG
+        bool "Enable TX per-frame cap/tx timing diagnostics (test only, default off)"
+        depends on VIDEO_ROLE_TX
+        default n
+        help
+            Measures per-frame camera capture (esp_camera_fb_get) and wireless TX
+            (chunking + FEC + send_paced_packet) times and appends cap/tx ms stats
+            to the 500 ms CAM TX log. Disabled by default (zero overhead when off).
+            Removal: delete VIDEO_TX_TIMING_DIAG / VIDEO_RX_NULL_SINK blocks.
+
+    config VIDEO_RX_NULL_SINK
+        bool "Enable RX Null-Sink mode (skip USB JPEG output, 1s ASCII stats, test only)"
+        depends on VIDEO_ROLE_RX
+        default n
+        help
+            Bypasses USB-Serial/JTAG JPEG payload writes to remove the ~5.7 Mbps
+            USB CDC bottleneck during RF/camera bottleneck isolation, emitting a
+            1-second ASCII throughput/FPS summary instead. Disabled by default.
+
     config VIDEO_HW_STATS_DEBUG
         bool "Enable ESP32-C6 Wi-Fi HW TX/RX debug statistics (debug only)"
         depends on IDF_TARGET_ESP32C6

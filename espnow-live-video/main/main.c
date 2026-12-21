@@ -1179,6 +1179,11 @@ static void camera_tx_task(void *arg) {
         uint32_t epoch_rx_fec_rec = 0;
         uint32_t epoch_rx_c_ok = 0;
         uint32_t epoch_rx_c_lost = 0;
+#if CONFIG_VIDEO_TX_TIMING_DIAG
+        /* Test-only cap/tx bottleneck diagnostics (removal: grep VIDEO_TX_TIMING_DIAG) */
+        int64_t cap_us_sum = 0, cap_us_max = 0, tx_us_sum = 0, tx_us_max = 0;
+        uint32_t cap_cnt = 0, tx_cnt = 0;
+#endif
         int64_t last_log = esp_timer_get_time();
         int64_t next_pace_us = last_log;
 
@@ -1209,11 +1214,20 @@ static void camera_tx_task(void *arg) {
                 s_vid_active_fps = (uint8_t)pending_fps;
                 rt_cfg_console_set_vid_fps_state(VID_TX_DEFAULT_FPS, s_vid_active_fps);
             }
+#if CONFIG_VIDEO_TX_TIMING_DIAG
+            int64_t t_cap_start_us = esp_timer_get_time();
+#endif
             camera_fb_t *fb = esp_camera_fb_get();
             if (!fb) {
                 vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
             }
+#if CONFIG_VIDEO_TX_TIMING_DIAG
+            int64_t t_cap_us = esp_timer_get_time() - t_cap_start_us;
+            cap_us_sum += t_cap_us;
+            if (t_cap_us > cap_us_max) cap_us_max = t_cap_us;
+            cap_cnt++;
+#endif
             if (fb->len > max_frame_bytes) {
                 max_frame_bytes = (uint32_t)fb->len;
             }
@@ -1339,6 +1353,12 @@ static void camera_tx_task(void *arg) {
                     frames_sent++;
                     bytes_sent += fb->len;
                 }
+#if CONFIG_VIDEO_TX_TIMING_DIAG
+                int64_t t_tx_us = esp_timer_get_time() - frame_start_us;
+                tx_us_sum += t_tx_us;
+                if (t_tx_us > tx_us_max) tx_us_max = t_tx_us;
+                tx_cnt++;
+#endif
             }
             esp_camera_fb_return(fb);
 
@@ -1521,6 +1541,37 @@ static void camera_tx_task(void *arg) {
                 fec_adapt_update(&fec_st, per_pct, rem_rx_drops,
                                  epoch_rx_fec_rec, adaptive_fec);
 
+#if CONFIG_VIDEO_TX_TIMING_DIAG
+                float cap_avg_ms = cap_cnt ? ((float)cap_us_sum / ((float)cap_cnt * 1000.0f)) : 0.0f;
+                float tx_avg_ms  = tx_cnt  ? ((float)tx_us_sum  / ((float)tx_cnt  * 1000.0f)) : 0.0f;
+                async_log_info(TAG, "CAM TX [%s Ch%u %s Q%d RS(%u,%u)D%u]: %lu FPS (stale=%lu, f=%.1f/%.1fKB) | %.2f Mbps | PER=%.1f%% | pwr=%.1fdBm | rx_fps=%.1f fec=%lu reasm_p95=%ums | cap=%.1f/%.1fms tx=%.1f/%.1fms",
+                               g_rate_ladder_meta[prev_rung].name, cur_ch,
+                         vid_adapt_tier_name(vid_st.tier), vid_st.jpeg_quality,
+                         (unsigned)fec_st.fec_k, (unsigned)fec_st.fec_m, (unsigned)fec_st.interleave,
+                         (unsigned long)frames_sent, (unsigned long)stale_drops,
+                         avg_frame_bytes / 1024.0f, max_frame_bytes / 1024.0f,
+                         mbps, per_pct, tx_pwr / 4.0f,
+                         s_tx_fb.rx_fps_x10 / 10.0f, (unsigned long)epoch_rx_fec_rec,
+                         (unsigned)rx_p95_ms,
+                         cap_avg_ms, (float)cap_us_max / 1000.0f,
+                         tx_avg_ms, (float)tx_us_max / 1000.0f);
+                {
+                    vid_diag_pkt_t diag = {
+                        .magic = VID_CTRL_MAGIC, .msg_type = VID_MSG_DIAG,
+                        .cap_avg_x10 = (uint16_t)(cap_avg_ms * 10.0f),
+                        .cap_max_x10 = (uint16_t)((float)cap_us_max / 100.0f),
+                        .tx_avg_x10  = (uint16_t)(tx_avg_ms * 10.0f),
+                        .tx_max_x10  = (uint16_t)((float)tx_us_max / 100.0f),
+                        .frames_epoch = (uint16_t)frames_sent,
+                        .stale_epoch  = (uint16_t)stale_drops,
+                        .avg_frame_bytes = avg_frame_bytes,
+                        .rung = (uint8_t)prev_rung, .fec_m = fec_st.fec_m,
+                    };
+                    esp_now_send(C6_RX_MAC, (const uint8_t *)&diag, sizeof(diag));
+                }
+                cap_us_sum = 0; cap_us_max = 0; cap_cnt = 0;
+                tx_us_sum = 0;  tx_us_max = 0;  tx_cnt = 0;
+#else
                 async_log_info(TAG, "CAM TX [%s Ch%u %s Q%d RS(%u,%u)D%u]: %lu FPS (stale=%lu, f=%.1f/%.1fKB) | %.2f Mbps | PER=%.1f%% | pwr=%.1fdBm | rx_fps=%.1f fec=%lu reasm_p95=%ums",
                                g_rate_ladder_meta[prev_rung].name, cur_ch,
                          vid_adapt_tier_name(vid_st.tier), vid_st.jpeg_quality,
@@ -1530,6 +1581,7 @@ static void camera_tx_task(void *arg) {
                          mbps, per_pct, tx_pwr / 4.0f,
                          s_tx_fb.rx_fps_x10 / 10.0f, (unsigned long)epoch_rx_fec_rec,
                          (unsigned)rx_p95_ms);
+#endif
                 frames_sent = 0;
                 stale_drops = 0;
                 bytes_sent = 0;
@@ -1614,6 +1666,15 @@ static volatile int      s_last_rssi        = -40;
 static volatile int      s_last_nf          = -95;
 static volatile int64_t  s_last_rx_us       = 0;
 static volatile uint32_t s_rx_frames_ok     = 0;
+#if CONFIG_VIDEO_RX_NULL_SINK
+/* Test-only Null-Sink byte counter (removal: grep VIDEO_RX_NULL_SINK) */
+static volatile uint64_t s_rx_bytes_ok      = 0;
+static volatile uint16_t s_diag_cap_avg_x10 = 0, s_diag_cap_max_x10 = 0;
+static volatile uint16_t s_diag_tx_avg_x10  = 0, s_diag_tx_max_x10  = 0;
+static volatile uint16_t s_diag_frames      = 0, s_diag_stale      = 0;
+static volatile uint32_t s_diag_avg_bytes   = 0, s_diag_seq        = 0;
+static volatile uint8_t  s_diag_rung        = 0, s_diag_fec_m      = 0;
+#endif
 static volatile uint32_t s_rx_frames_drop   = 0;
 static volatile uint32_t s_rx_fec_total     = 0;
 static volatile uint32_t s_rx_chunks_ok     = 0;
@@ -1997,6 +2058,26 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
                 }
             }
 
+#if CONFIG_VIDEO_RX_NULL_SINK
+            if (s_cur_got == s_cur_total) {
+                uint16_t reasm_ms = (uint16_t)((now - s_cur_first_us) / 1000LL);
+                portENTER_CRITICAL(&s_reasm_mux);
+                s_reasm_ring[s_reasm_widx].ms = reasm_ms;
+                s_reasm_ring[s_reasm_widx].ts_us = now;
+                s_reasm_widx = (uint8_t)((s_reasm_widx + 1) % RX_LAT_RING_CAP);
+                if (s_reasm_cnt < RX_LAT_RING_CAP) s_reasm_cnt++;
+                portEXIT_CRITICAL(&s_reasm_mux);
+
+                s_wr_idx ^= 1;
+                s_cur_delivered = true;
+                s_rx_frames_ok++;
+                s_rx_bytes_ok += s_cur_frame_len;
+                s_rx_chunks_ok += s_cur_raw_got;
+                if (s_cur_total > s_cur_raw_got) {
+                    s_rx_chunks_lost += (uint32_t)(s_cur_total - s_cur_raw_got);
+                }
+            }
+#else
             if (s_cur_got == s_cur_total && s_usb_ready_idx < 0) {
                 uint16_t reasm_ms = (uint16_t)((now - s_cur_first_us) / 1000LL);
                 portENTER_CRITICAL(&s_reasm_mux);
@@ -2023,10 +2104,25 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
                     xTaskNotifyGive(s_usb_task);
                 }
             }
+#endif
             return;
         }
     }
 
+#if CONFIG_VIDEO_RX_NULL_SINK
+    if (len >= (int)sizeof(vid_diag_pkt_t)) {
+        const vid_diag_pkt_t *dp = (const vid_diag_pkt_t *)data;
+        if (dp->magic == VID_CTRL_MAGIC && dp->msg_type == VID_MSG_DIAG) {
+            s_diag_cap_avg_x10 = dp->cap_avg_x10; s_diag_cap_max_x10 = dp->cap_max_x10;
+            s_diag_tx_avg_x10  = dp->tx_avg_x10;  s_diag_tx_max_x10  = dp->tx_max_x10;
+            s_diag_frames = dp->frames_epoch; s_diag_stale = dp->stale_epoch;
+            s_diag_avg_bytes = dp->avg_frame_bytes; s_diag_rung = dp->rung;
+            s_diag_fec_m = dp->fec_m; s_diag_seq++;
+            s_last_rx_us = now;
+            return;
+        }
+    }
+#endif
     if (len >= (int)offsetof(vid_ctrl_pkt_t, rx_fec_recovered)) {
         const vid_ctrl_pkt_t *cp = (const vid_ctrl_pkt_t *)data;
         if (cp->magic == VID_CTRL_MAGIC && cp->msg_type == VID_MSG_HELLO) {
@@ -2097,6 +2193,13 @@ static void usb_video_tx_task(void *arg) {
     vid_flash_rec_init(s_usb_task, s_rx_ctrl_task);
 
     int64_t last_wait_hb_us = 0;
+#if CONFIG_VIDEO_RX_NULL_SINK
+    int64_t  ns_last_us    = esp_timer_get_time();
+    uint32_t ns_last_ok    = 0;
+    uint32_t ns_last_drop  = 0;
+    uint32_t ns_last_fec   = 0;
+    uint64_t ns_last_bytes = 0;
+#endif
     while (1) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(vid_flash_rec_is_recording() ? 10 : 100));
         if (ota_service_tx_active() || atomic_load_explicit(&s_rx_rcfg_busy, memory_order_acquire)) {
@@ -2135,6 +2238,48 @@ static void usb_video_tx_task(void *arg) {
                 }
             }
             s_usb_ready_idx = -1;
+#if CONFIG_VIDEO_RX_NULL_SINK
+        } else if (s_rx_linked && !vid_flash_rec_owns_usb() && usb_serial_jtag_is_connected()) {
+            int64_t now_us = esp_timer_get_time();
+            if ((now_us - ns_last_us) >= 1000000LL) {
+                uint32_t ok_now   = s_rx_frames_ok;
+                uint32_t dr_now   = s_rx_frames_drop;
+                uint32_t fec_now  = s_rx_fec_total;
+                uint64_t byt_now  = s_rx_bytes_ok;
+                int64_t  dt_us    = (now_us > ns_last_us) ? (now_us - ns_last_us) : 1LL;
+                uint32_t d_ok     = ok_now - ns_last_ok;
+                uint32_t d_dr     = dr_now - ns_last_drop;
+                uint32_t d_fec    = fec_now - ns_last_fec;
+                uint64_t d_byt    = byt_now - ns_last_bytes;
+                double   fps      = ((double)d_ok * 1e6) / (double)dt_us;
+                double   mbps     = ((double)d_byt * 8.0) / (double)dt_us;
+                double   avg_kb   = d_ok ? (((double)d_byt / (double)d_ok) / 1024.0) : 0.0;
+                uint16_t p95_ms   = compute_reasm_p95(now_us);
+                char line[256];
+                int n = snprintf(line, sizeof(line),
+                                 "VID_RX [NULLSINK Ch%u %s]: %.1f fps | %.2f Mbps | avg=%.1fKB | ok=%lu drop=%lu | fec=%lu | reasm_p95=%ums | rssi=%d | cap=%.1f/%.1fms tx=%.1f/%.1fms txframes=%u stale=%u rung=%u fec_m=%u diag_seq=%lu\n",
+                                 (unsigned)s_agreed_ch,
+                                 s_agreed_bw == WIFI_BW_HT40 ? "HT40" : "HT20",
+                                 fps, mbps, avg_kb,
+                                 (unsigned long)d_ok, (unsigned long)d_dr,
+                                 (unsigned long)d_fec, (unsigned)p95_ms,
+                                 (int)s_last_rssi,
+                                 s_diag_cap_avg_x10 / 10.0, s_diag_cap_max_x10 / 10.0,
+                                 s_diag_tx_avg_x10 / 10.0, s_diag_tx_max_x10 / 10.0,
+                                 (unsigned)s_diag_frames, (unsigned)s_diag_stale,
+                                 (unsigned)s_diag_rung, (unsigned)s_diag_fec_m,
+                                 (unsigned long)s_diag_seq);
+                if (n > 0) {
+                    size_t wlen = ((size_t)n < sizeof(line)) ? (size_t)n : (sizeof(line) - 1U);
+                    usb_serial_jtag_write_bytes(line, wlen, pdMS_TO_TICKS(50));
+                }
+                ns_last_us    = now_us;
+                ns_last_ok    = ok_now;
+                ns_last_drop  = dr_now;
+                ns_last_fec   = fec_now;
+                ns_last_bytes = byt_now;
+            }
+#endif
         } else if (!s_rx_linked && !vid_flash_rec_owns_usb() && usb_serial_jtag_is_connected()) {
             /* While unlinked, emit a 2s ASCII heartbeat (viewer.py ignores non-sync bytes)
              * so USB host can distinguish alive-waiting RX from a hung or ROM-mode board.
