@@ -322,6 +322,12 @@ static void fast_espnow_note_idle_activity(int64_t now_us) {
     portEXIT_CRITICAL(&s_idle_sleep_mux);
 }
 
+static void fast_espnow_reset_idle_window(int64_t now_us) {
+    portENTER_CRITICAL(&s_idle_sleep_mux);
+    idle_sleep_reset_window(&s_idle_sleep, now_us);
+    portEXIT_CRITICAL(&s_idle_sleep_mux);
+}
+
 static void fast_espnow_on_sleep_cfg_changed(uint16_t timeout_s) {
     int64_t now_us = esp_timer_get_time();
     portENTER_CRITICAL(&s_idle_sleep_mux);
@@ -362,8 +368,10 @@ static void fast_espnow_init_idle_sleep(void) {
     }
 }
 
+typedef bool (*fast_espnow_link_busy_fn_t)(void);
+
 /* Called ONLY when unlinked (1 Hz in RX wait log or TX HELLO loop). Zero hot-path cost. */
-static void fast_espnow_check_idle_sleep(void) {
+static void fast_espnow_check_idle_sleep(fast_espnow_link_busy_fn_t is_link_busy) {
     int64_t now_us = esp_timer_get_time();
     int64_t last_con_us = rt_cfg_last_activity_us();
     /* Never sleep with unread console bytes sitting in the USB-Serial-JTAG RX FIFO */
@@ -372,7 +380,7 @@ static void fast_espnow_check_idle_sleep(void) {
     }
     idle_sleep_inputs_t in = {
         .now_us          = now_us,
-        .link_active     = false,
+        .link_active     = is_link_busy ? is_link_busy() : false,
         .ota_active      = ota_service_is_busy(),
         .remote_active   = atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire),
         .usb_connected   = idle_sleep_is_usb_host_connected(),
@@ -386,18 +394,23 @@ static void fast_espnow_check_idle_sleep(void) {
     if (ev.decision == IDLE_SLEEP_ENTER_DEEP_SLEEP) {
         /*
          * Final grace flush (100 ms) so rt_cfg_console_task (50 ms poll) can drain
-         * any late console input (e.g. 'sleep off') before shutting down USB/Wi-Fi.
+         * any late console input (e.g. 'sleep off') and late HELLO/OTA/RCFG packets
+         * can cancel deep sleep before shutting down USB/Wi-Fi.
          */
         fflush(stdout);
         vTaskDelay(pdMS_TO_TICKS(100));
         int64_t check_us = esp_timer_get_time();
         int64_t late_con_us = rt_cfg_last_activity_us();
         bool pending_rx = rt_cfg_console_has_pending_rx();
+        bool late_link = is_link_busy ? is_link_busy() : false;
+        bool late_ota = ota_service_is_busy();
+        bool late_rcfg = atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire);
         bool disabled_now = false;
         portENTER_CRITICAL(&s_idle_sleep_mux);
         disabled_now = (s_idle_sleep.cfg.timeout_s == 0U);
         portEXIT_CRITICAL(&s_idle_sleep_mux);
-        if (disabled_now || pending_rx || (late_con_us >= 0 && late_con_us >= now_us)) {
+        if (disabled_now || pending_rx || late_link || late_ota || late_rcfg ||
+            (late_con_us >= 0 && late_con_us >= now_us)) {
             fast_espnow_note_idle_activity(check_us);
             return;
         }
@@ -887,6 +900,9 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             s_rx.last_nf       = nf;
             s_rx.last_rx_us    = now;
             s_rx.pending_hop   = true;
+            if (s_rx.ctrl_task) {
+                xTaskNotifyGive(s_rx.ctrl_task);
+            }
         } else if (cp->magic == FAST_ESPNOW_CTRL_MAGIC && cp->msg_type == FAST_MSG_CH_SWITCH &&
                    s_rx.linked && info && memcmp(info->src_addr, s_rx.peer_mac, 6) == 0 &&
                    chan_select_is_valid_jp(cp->primary_ch)) {
@@ -903,6 +919,10 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
     }
 }
 
+static bool rx_is_link_busy(void) {
+    return s_rx.linked || s_rx.pending_hop;
+}
+
 static void rx_ctrl_task(void *arg) {
     (void)arg;
     s_rx.ctrl_task = xTaskGetCurrentTaskHandle();
@@ -915,6 +935,8 @@ static void rx_ctrl_task(void *arg) {
     }
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
     esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
+    /* Start listen window AFTER scan completes so full listen_s is spent on Rendezvous Ch */
+    fast_espnow_reset_idle_window(esp_timer_get_time());
     ESP_LOGI(TAG, "RX started: %s | ESP-NOW v%u (%uB) | caps=0x%lx | Listening on Rendezvous Ch %d",
              chip_model_name(local.chip_model), local.espnow_ver, local.max_mtu,
              (unsigned long)local.cap_flags, FAST_ESPNOW_RENDEZVOUS_CH);
@@ -1096,7 +1118,7 @@ static void rx_ctrl_task(void *arg) {
                          s_rx.last_rssi, s_rx.last_nf, (unsigned long)s_rx.last_cwb);
             } else {
                 ESP_LOGI(TAG, "RX [WAIT]: Listening for HELLO on Rendezvous Ch %d...", FAST_ESPNOW_RENDEZVOUS_CH);
-                fast_espnow_check_idle_sleep();
+                fast_espnow_check_idle_sleep(rx_is_link_busy);
             }
             last_bytes = b;
             last_pkts = p;
@@ -1188,6 +1210,10 @@ typedef struct {
 #define CTRL_RTT_WINDOW_US    3000000LL
 
 static tx_state_t s_tx = {0};
+
+static bool tx_is_link_busy(void) {
+    return s_tx.got_ack;
+}
 static portMUX_TYPE s_rtt_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_acct_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_fb_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -1312,6 +1338,8 @@ static void tx_main_task(void *arg) {
         /* STEP 2: Rendezvous Handshake (HELLO -> HELLO_ACK) on Ch 11 at 6 Mbps */
         esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
         esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
+        /* Start listen window AFTER scan completes so full listen_s is spent sending HELLO */
+        fast_espnow_reset_idle_window(esp_timer_get_time());
         int8_t hello_pwr = 72; /* 18 dBm (within TELEC cap) */
         esp_wifi_set_max_tx_power(hello_pwr);
         add_or_update_peer(s_tx.peer_mac, FAST_ESPNOW_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
@@ -1335,7 +1363,7 @@ static void tx_main_task(void *arg) {
             if ((++hello_ticks % 7U) == 0U) {
                 ESP_LOGI(TAG, "TX [WAIT]: Sending HELLO on Ch %d (waiting for peer)...", FAST_ESPNOW_RENDEZVOUS_CH);
                 fflush(stdout);
-                fast_espnow_check_idle_sleep();
+                fast_espnow_check_idle_sleep(tx_is_link_busy);
             }
         }
         fast_espnow_note_idle_activity(esp_timer_get_time());
