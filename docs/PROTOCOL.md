@@ -210,11 +210,15 @@ Evaluated every **500 ms** epoch using a rolling time window for latency percent
   - `1080p` (`VID_TIER_FHD`): full `1920×1080` (`HTS=2172`, `min VTS=1322`, up to ~`20.9 FPS`).
   - `VGA` (`VID_TIER_VGA`): `2×2` binned `640×480` (`HTS=2300`, `min VTS=783`, up to ~`33.3 FPS`).
   - `target_fps` (`5..60`, or `0`=`auto` tier max) adjusts `VTS = clamp(round(sysclk / (HTS * fps)), min_vts, 16380)` and clamps 50/60 Hz max exposure (`0x3A02`/`0x3A14`) to `VTS - 4` with night-mode disabled (`set_aec2(0)`).
+- **OV3660 colour & noise tuning (`tune_ov3660_color`):** Enables AWB (`wb_mode=3` Office), `saturation=4`, `contrast=1`, `sharpness=0`, `denoise=5`, `bpc`/`wpc`/`raw_gma`/`lenc`, applies direct SDE chroma boost (`0x5001 |= 0x80`, `0x5580 |= 0x06`, `0x5588 &= ~0x40`, `SATU=0x58`, `SATV=0x48`), and writes `0x3A18/0x3A19 = 0x0080` (`8.0×`) directly to work around `esp32-camera`'s `ov3660.c` `set_gainceiling()` enum-value bug (`GAINCEILING_8X=2` → `0.125×`).
 - **Optional test-only diagnostics (default `n`):** `CONFIG_VIDEO_TX_TIMING_DIAG` emits `vid_diag_pkt_t` (`VID_MSG_DIAG = 5`, `24 B`, `cap_avg/max_x10`, `tx_avg/max_x10`, `frames_epoch`, `stale_epoch`, `avg_frame_bytes`, `rung`, `fec_m`) every 500 ms; `CONFIG_VIDEO_RX_NULL_SINK` bypasses USB JPEG output on C6 RX and prints 1 s ASCII stats.
 
-## 8. Remote Configuration Protocol (`RCFG` v1)
+## 8. Remote Configuration Protocol (`RCFG` v1 / v2)
 
-Used by both `esp32-p2p-bench` (symmetric TX ↔ RX) and `espnow-live-video` (C6 RX → S3 TX) over 6 Mbps 11g unicast ESP-NOW. Magic: `0x52434647` (`"RCFG"`), version `1`, IEEE 802.3 CRC-32 verified. Access control is a source-MAC match against the configured peer MAC only (unauthenticated; trusted lab/bench RF only).
+Used by both `esp32-p2p-bench` (symmetric TX ↔ RX) and `espnow-live-video` (C6 RX → S3 TX) over 6 Mbps 11g unicast ESP-NOW. Magic: `0x52434647` (`"RCFG"`), IEEE 802.3 CRC-32 verified.
+
+- **v1 (`version = 1`):** unauthenticated source-MAC match against the configured peer MAC (dev/bench mode when no PSK is set, or when `CONFIG_ESPNOW_MEGA_AUTH_REQUIRED=n`).
+- **v2 (`version = 2`, `mega_auth`):** appends a **24-byte auth trailer** (8-byte monotonic 64-bit nonce + 16-byte truncated RFC 2104 HMAC-SHA256 tag over domain-separated `"RCFG-REQ"` / `"RCFG-ACK"`), verified in constant time against a 64-entry sliding anti-replay window. `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` configures the 256-bit PSK; when set with `CONFIG_ESPNOW_MEGA_AUTH_REQUIRED=y` (default), unauthenticated v1 frames are rejected. The same `mega_auth` trailer protects `ota_proto` control frames (`"OTA1-BEGIN"`, `"OTA1-COMMIT"`, `"OTA1-ABORT"`, `"OTA1-ACK"`).
 
 ### 8.1 Request Packet (`remote_cfg_req_t`, 20 bytes)
 
@@ -264,7 +268,7 @@ Captured and aggregated by `tools/distance_sweep.py` (which accepts both 16-colu
 
 ## 10. ESP32-C6 Hardware Debug Statistics (Debug Only)
 
-Both `esp32-p2p-bench` (`CONFIG_BENCH_HW_STATS_DEBUG`) and `espnow-live-video` (`CONFIG_VIDEO_HW_STATS_DEBUG`) provide an optional debug logger (**disabled by default**) using ESP-IDF v5.4's `esp_wifi_he_private.h`:
+Both `esp32-p2p-bench` (`CONFIG_BENCH_HW_STATS_DEBUG`) and `espnow-live-video` (`CONFIG_VIDEO_HW_STATS_DEBUG`) select `CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG` in `espnow_mega_core` (**disabled by default**) using ESP-IDF v5.4's `esp_wifi_he_private.h`:
 
 - `esp_wifi_get_tx_statistics()` (BE + VO): `tx_succ`, `retry_edca`, `collision`, `timeout`, `tx_no_mem`, `fail`
 - `esp_wifi_get_rx_statistics(0)`: `ht`, `ht_retry`, `ht_noeb`, `legacy`
