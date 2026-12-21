@@ -25,6 +25,7 @@
 
 static const char *TAG = "ota_mgr";
 static bool s_boot_confirmed = false;
+static bool s_preerase_enabled = true;
 static mega_auth_state_t s_ota_auth = {0};
 static espnow_ota_data_pkt_t s_tx_pkt;
 static uint8_t __attribute__((aligned(4))) s_rx_wbuf[ESPNOW_OTA_WRITE_BUF_SZ];
@@ -162,6 +163,10 @@ esp_err_t ota_mgr_preerase_inactive(uint32_t max_bytes, uint32_t *erased_blocks_
     return err;
 }
 
+void ota_mgr_set_preerase_enabled(bool enabled) {
+    s_preerase_enabled = enabled;
+}
+
 esp_err_t ota_mgr_confirm_boot_health(void) {
     if (s_boot_confirmed) return ESP_OK;
     const esp_partition_t *running = esp_ota_get_running_partition();
@@ -172,12 +177,10 @@ esp_err_t ota_mgr_confirm_boot_health(void) {
         if (err == ESP_OK) {
             s_boot_confirmed = true;
             ESP_LOGI(TAG, "OTA boot health verified -> marked '%s' VALID (rollback cancelled)", running->label);
-#if !defined(CONFIG_VIDEO_FLASH_REC)
-            if (!esp_flash_encryption_enabled()) {
+            if (s_preerase_enabled && !esp_flash_encryption_enabled()) {
                 /* One-time post-OTA pre-erase of superseded inactive slot so next OTA skips ~2.4s erase */
                 (void)ota_mgr_preerase_inactive(OTA_POST_OTA_PREERASE, NULL, NULL);
             }
-#endif
         } else {
             ESP_LOGE(TAG, "Failed to mark OTA valid: %s", esp_err_to_name(err));
         }

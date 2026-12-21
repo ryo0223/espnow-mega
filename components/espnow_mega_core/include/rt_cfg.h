@@ -22,7 +22,7 @@ extern "C" {
  * Design:
  * - Pure-C parser and resolver compile and test on host without ESP-IDF.
  * - NVS namespace "mega_cfg", key "fixed_ch" (uint8_t: 0 = auto scan, 1..13 = JP fixed).
- * - Kconfig CONFIG_FIXED_CHANNEL is used whenever NVS has no valid override.
+ * - Caller-supplied default channel (e.g. from app Kconfig) is used whenever NVS has no valid override.
  * - Changes are persisted to NVS and applied on reboot ("reboot" or reset) so
  *   channel scan, chan_retreat, and rendezvous handshake start cleanly.
  * - Console task runs at priority 1 (50 ms poll) with zero hot-path TX/RX cost;

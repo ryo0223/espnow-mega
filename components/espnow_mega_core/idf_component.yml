@@ -1,0 +1,19 @@
+version: "0.1.0"
+description: "ESP-NOW v2.0 link-control primitives: rate adaptation, airtime channel selection, Cauchy RS FEC, TPC, HMAC-SHA256 control auth, and pipelined dual-partition wireless OTA."
+license: "Apache-2.0"
+url: "https://github.com/ryo0223/espnow-mega"
+repository: "https://github.com/ryo0223/espnow-mega.git"
+repository_info:
+  path: "components/espnow_mega_core"
+issues: "https://github.com/ryo0223/espnow-mega/issues"
+targets:
+  - esp32s3
+  - esp32c6
+tags:
+  - esp-now
+  - wifi
+  - fec
+  - ota
+  - link-adaptation
+dependencies:
+  idf: ">=5.4"

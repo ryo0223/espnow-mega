@@ -93,6 +93,7 @@ menu "P2P Benchmark Configuration"
     config BENCH_HW_STATS_DEBUG
         bool "Enable ESP32-C6 Wi-Fi HW TX/RX debug statistics (debug only)"
         depends on IDF_TARGET_ESP32C6
+        select ESPNOW_MEGA_HW_STATS_DEBUG
         default n
         help
             Logs per-interval hardware TX/RX/error counters (collisions, retries,

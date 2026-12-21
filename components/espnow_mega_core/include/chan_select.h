@@ -62,8 +62,8 @@ extern const chan_cand_t g_chan_cands[CHAN_SELECT_NUM_CANDS];
 
 typedef enum {
     CHAN_SRC_AUTO_SCAN = 0, /* Joint TX+RX airtime/channel-load scores */
-    CHAN_SRC_RX_FIXED  = 1, /* Enforced by RX CONFIG_FIXED_CHANNEL */
-    CHAN_SRC_TX_FIXED  = 2, /* Requested by TX CONFIG_FIXED_CHANNEL (RX auto) */
+    CHAN_SRC_RX_FIXED  = 1, /* Enforced by RX fixed channel */
+    CHAN_SRC_TX_FIXED  = 2, /* Requested by TX fixed channel (RX auto) */
 } chan_select_src_t;
 
 typedef struct {

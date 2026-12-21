@@ -17,8 +17,7 @@ extern "C" {
 #endif
 
 /*
- * Dual-partition ESP-NOW OTA receiver & pipelined TX manager (bench first;
- * reusable by video/still).
+ * Dual-partition ESP-NOW OTA receiver & pipelined TX manager.
  *
  * Fail-safe contract:
  * - Writes strictly to esp_ota_get_next_update_partition(NULL).
@@ -50,6 +49,8 @@ typedef struct {
 
 /* Smart 64 KB block pre-erase of inactive OTA slot (skips already-0xFF blocks). Pass max_bytes=0 for full slot. */
 esp_err_t ota_mgr_preerase_inactive(uint32_t max_bytes, uint32_t *erased_blocks_out, uint32_t *skipped_blocks_out);
+/* Enable/disable one-time post-OTA pre-erase of the inactive slot (default: true). */
+void      ota_mgr_set_preerase_enabled(bool enabled);
 
 /* Configure optional HMAC-SHA256 authentication for OTA control packets (NULL disables). */
 void      ota_mgr_set_auth(const mega_auth_state_t *auth);

@@ -28,4 +28,13 @@ menu "ESP-NOW Mega Core"
             legacy unauthenticated remote_cfg v1 and unsigned OTA control packets
             are strictly rejected.
 
+    config ESPNOW_MEGA_HW_STATS_DEBUG
+        bool "Enable Wi-Fi HE hardware TX/RX debug statistics (debug only)"
+        depends on SOC_WIFI_HE_SUPPORT
+        default n
+        help
+            Enables esp_wifi_he_private.h MAC/PHY TX, RX, and error counter dumps
+            on chips with Wi-Fi HE support (for example ESP32-C6). Disable during
+            throughput benchmarks: per-frame statistics hooks add ISR overhead.
+
 endmenu

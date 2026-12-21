@@ -2,7 +2,7 @@
 #include "hw_debug_stats.h"
 #include "sdkconfig.h"
 
-#if defined(CONFIG_SOC_WIFI_HE_SUPPORT) && (defined(CONFIG_BENCH_HW_STATS_DEBUG) || defined(CONFIG_VIDEO_HW_STATS_DEBUG))
+#if defined(CONFIG_SOC_WIFI_HE_SUPPORT) && defined(CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG)
 
 #include <inttypes.h>
 #include <string.h>
