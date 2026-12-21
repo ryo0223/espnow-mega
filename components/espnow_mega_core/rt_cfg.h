@@ -34,6 +34,25 @@ extern "C" {
 #define RT_CFG_NVS_KEY_PEER    "peer_mac"
 #define RT_CFG_NVS_KEY_SLEEP     "idle_slp"
 #define RT_CFG_NVS_KEY_SLEEP_USB "slp_usb"
+#define RT_CFG_NVS_KEY_VID_RES   "vid_res"
+#define RT_CFG_NVS_KEY_VID_Q     "vid_q"
+#define RT_CFG_NVS_KEY_VID_FB    "vid_fb"
+#define RT_CFG_NVS_KEY_VID_FPS   "vid_fps"
+
+typedef enum {
+    RT_CFG_VID_RES_VGA   = 0, /* 640x480 */
+    RT_CFG_VID_RES_720P  = 1, /* 1280x720 */
+    RT_CFG_VID_RES_1080P = 2, /* 1920x1080 */
+} rt_cfg_vid_res_t;
+
+#define RT_CFG_VID_RES_RESET 0xFFU
+#define RT_CFG_VID_Q_MIN     4U
+#define RT_CFG_VID_Q_MAX     63U
+#define RT_CFG_VID_FB_MIN    1U
+#define RT_CFG_VID_FB_MAX    6U
+#define RT_CFG_VID_FPS_MIN   5U
+#define RT_CFG_VID_FPS_MAX   60U
+#define RT_CFG_VID_FPS_RESET 0xFFU
 
 typedef enum {
     RT_CFG_ROLE_RX = 0,
@@ -70,7 +89,21 @@ typedef enum {
     RT_CFG_CMD_SLEEP_SET     = 26, /* "sleep off", "sleep 0", "sleep <10..3600>" */
     RT_CFG_CMD_SLEEP_CLR     = 27, /* "sleep reset", "sleep default" */
     RT_CFG_CMD_SLEEP_USB     = 28, /* "sleep usb on", "sleep usb off" */
-    RT_CFG_CMD_REMOTE_SLEEP  = 29, /* "remote sleep <10..3600|off>" */
+    RT_CFG_CMD_REMOTE_SLEEP   = 29, /* "remote sleep <10..3600|off>" */
+    RT_CFG_CMD_VID_SHOW       = 30, /* "vid", "res", "q", "fb" (show) */
+    RT_CFG_CMD_VID_RES_SET    = 31, /* "res <1080p|720p|vga>" */
+    RT_CFG_CMD_VID_RES_CLR    = 32, /* "res reset", "res default" */
+    RT_CFG_CMD_VID_Q_SET      = 33, /* "q <4..63>", "quality <4..63>" */
+    RT_CFG_CMD_VID_Q_CLR      = 34, /* "q reset", "q default" */
+    RT_CFG_CMD_VID_FB_SET     = 35, /* "fb <1..6>", "fb_count <1..6>" */
+    RT_CFG_CMD_VID_FB_CLR     = 36, /* "fb reset", "fb default" */
+    RT_CFG_CMD_VID_CLR_ALL    = 37, /* "vid reset", "vid default" */
+    RT_CFG_CMD_REMOTE_VID_RES = 38, /* "remote res <1080p|720p|vga|reset|default>" */
+    RT_CFG_CMD_REMOTE_VID_Q   = 39, /* "remote q <4..63|reset|default>" */
+    RT_CFG_CMD_REMOTE_VID_FB  = 40, /* "remote fb <1..6|reset|default>" */
+    RT_CFG_CMD_VID_FPS_SET    = 41, /* "fps <5..60|auto|0>" */
+    RT_CFG_CMD_VID_FPS_CLR    = 42, /* "fps reset", "fps default" */
+    RT_CFG_CMD_REMOTE_VID_FPS = 43, /* "remote fps <5..60|auto|0|reset|default>" */
 } rt_cfg_cmd_type_t;
 
 typedef struct {
@@ -87,6 +120,10 @@ typedef struct {
     const char       *ota_b64;     /* Pointer into input line for RT_CFG_CMD_OTA_CHUNK */
     uint16_t          sleep_sec;         /* Valid when type == RT_CFG_CMD_SLEEP_SET (0=off, 10..3600) */
     bool              sleep_usb_inhibit; /* Valid when type == RT_CFG_CMD_SLEEP_USB */
+    uint8_t           vid_res;           /* Valid for VID_RES_SET / REMOTE_VID_RES (0..2, 0xFF=reset) */
+    uint8_t           vid_q;             /* Valid for VID_Q_SET / REMOTE_VID_Q (4..63, 0=reset) */
+    uint8_t           vid_fb;            /* Valid for VID_FB_SET / REMOTE_VID_FB (1..6, 0=reset) */
+    uint8_t           vid_fps;           /* Valid for VID_FPS_SET / REMOTE_VID_FPS (0=auto, 5..60, 0xFF=reset) */
 } rt_cfg_cmd_t;
 
 /* Pure-C resolver: prefers valid NVS value (0 or JP 1..13), else valid Kconfig default, else 0 (auto). */
@@ -101,6 +138,18 @@ const char *rt_cfg_role_name(rt_cfg_role_t role);
 bool rt_cfg_parse_mac(const char *str, uint8_t out_mac[6], char out_str[18]);
 void rt_cfg_format_mac(const uint8_t mac[6], char out_str[18]);
 rt_cfg_role_t rt_cfg_resolve_role(bool kconfig_is_tx, bool has_nvs_val, uint8_t nvs_val);
+
+/* Pure-C video TX config helpers (host-testable). */
+const char *rt_cfg_vid_res_name(uint8_t res);
+bool rt_cfg_parse_vid_res(const char *str, uint8_t *out_res);
+bool rt_cfg_vid_q_valid(uint32_t q);
+bool rt_cfg_vid_fb_valid(uint32_t fb);
+uint8_t rt_cfg_resolve_vid_res(uint8_t default_res, bool has_nvs, uint8_t nvs_val);
+uint8_t rt_cfg_resolve_vid_q(uint8_t default_q, bool has_nvs, uint8_t nvs_val);
+uint8_t rt_cfg_resolve_vid_fb(uint8_t default_fb, bool has_nvs, uint8_t nvs_val);
+bool rt_cfg_vid_fps_valid(uint32_t fps);
+uint8_t rt_cfg_resolve_vid_fps(uint8_t default_fps, bool has_nvs, uint8_t nvs_val);
+const char *rt_cfg_format_vid_fps(uint8_t fps, char *buf, size_t buf_len);
 
 #ifdef ESP_PLATFORM
 /* Load active fixed channel from NVS ("mega_cfg"/"fixed_ch"), falling back to kconfig_default. */
@@ -164,6 +213,30 @@ typedef void (*rt_cfg_sleep_cb_t)(uint16_t timeout_s);
 void rt_cfg_console_set_sleep_hook(rt_cfg_sleep_cb_t cb);
 typedef void (*rt_cfg_sleep_usb_cb_t)(bool inhibit);
 void rt_cfg_console_set_sleep_usb_hook(rt_cfg_sleep_usb_cb_t cb);
+/* Video TX NVS persistence (resolution, JPEG quality, fb_count). */
+uint8_t   rt_cfg_load_vid_res(uint8_t default_res, bool *from_nvs_out);
+esp_err_t rt_cfg_save_vid_res(uint8_t res);
+esp_err_t rt_cfg_clear_vid_res(void);
+uint8_t   rt_cfg_load_vid_q(uint8_t default_q, bool *from_nvs_out);
+esp_err_t rt_cfg_save_vid_q(uint8_t q);
+esp_err_t rt_cfg_clear_vid_q(void);
+uint8_t   rt_cfg_load_vid_fb(uint8_t default_fb, bool *from_nvs_out);
+esp_err_t rt_cfg_save_vid_fb(uint8_t fb);
+esp_err_t rt_cfg_clear_vid_fb(void);
+uint8_t   rt_cfg_load_vid_fps(uint8_t default_fps, bool *from_nvs_out);
+esp_err_t rt_cfg_save_vid_fps(uint8_t fps);
+esp_err_t rt_cfg_clear_vid_fps(void);
+esp_err_t rt_cfg_clear_vid_all(void);
+
+void rt_cfg_console_configure_video(bool is_tx, uint8_t default_res, uint8_t default_q, uint8_t default_fb,
+                                    uint8_t active_res, uint8_t active_q, uint8_t active_fb);
+void rt_cfg_console_set_vid_fps_state(uint8_t default_fps, uint8_t active_fps);
+typedef void (*rt_cfg_vid_q_cb_t)(uint8_t new_q);
+void rt_cfg_console_set_vid_q_hook(rt_cfg_vid_q_cb_t cb);
+typedef void (*rt_cfg_vid_fps_cb_t)(uint8_t new_fps);
+void rt_cfg_console_set_vid_fps_hook(rt_cfg_vid_fps_cb_t cb);
+void rt_cfg_console_reply_ext(char level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
 typedef bool (*rt_cfg_custom_cmd_cb_t)(const char *line);
 void rt_cfg_console_set_custom_cmd_hook(rt_cfg_custom_cmd_cb_t cb);
 void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch);

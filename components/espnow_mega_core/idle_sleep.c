@@ -64,6 +64,11 @@ void idle_sleep_note_activity(idle_sleep_state_t *st, int64_t now_us) {
     st->idle_since_us    = now_us;
 }
 
+void idle_sleep_reset_window(idle_sleep_state_t *st, int64_t now_us) {
+    if (!st) return;
+    st->idle_since_us = now_us;
+}
+
 void idle_sleep_step(idle_sleep_state_t *st, const idle_sleep_inputs_t *in,
                      idle_sleep_eval_t *out) {
     if (!st || !in || !out) return;

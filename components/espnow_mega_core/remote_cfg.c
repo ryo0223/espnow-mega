@@ -28,6 +28,14 @@ bool remote_cfg_op_valid(uint8_t op, uint16_t arg0) {
             return (arg0 <= 1U);  /* 0 = rx, 1 = tx */
         case REMOTE_CFG_OP_SET_SLEEP:
             return idle_sleep_timeout_valid(arg0); /* 0 = off, 10..3600 = sec */
+        case REMOTE_CFG_OP_SET_VID_RES:
+            return (arg0 <= 2U) || (arg0 == REMOTE_CFG_VID_RESET_ARG);
+        case REMOTE_CFG_OP_SET_VID_Q:
+            return (arg0 >= 4U && arg0 <= 63U) || (arg0 == 0U) || (arg0 == REMOTE_CFG_VID_RESET_ARG);
+        case REMOTE_CFG_OP_SET_VID_FB:
+            return (arg0 >= 1U && arg0 <= 6U) || (arg0 == 0U) || (arg0 == REMOTE_CFG_VID_RESET_ARG);
+        case REMOTE_CFG_OP_SET_VID_FPS:
+            return (arg0 == 0U) || (arg0 >= 5U && arg0 <= 60U) || (arg0 == REMOTE_CFG_VID_RESET_ARG);
         default:
             return false;
     }
@@ -119,14 +127,45 @@ bool remote_cfg_peer_mac_allowed(const uint8_t src_mac[6],
     return (memcmp(src_mac, configured_peer_mac, 6) == 0);
 }
 
+uint16_t remote_cfg_pack_vid(uint8_t res, uint8_t q, uint8_t fb) {
+    return (uint16_t)(0x8000U |
+                      ((uint16_t)(res & 0x03U)) |
+                      ((uint16_t)(q & 0x3FU) << 2) |
+                      ((uint16_t)(fb & 0x0FU) << 8));
+}
+
+bool remote_cfg_unpack_vid(uint16_t packed, uint8_t *res_out, uint8_t *q_out, uint8_t *fb_out) {
+    if ((packed & 0x8000U) == 0U) return false;
+    if (res_out) *res_out = (uint8_t)(packed & 0x03U);
+    if (q_out)   *q_out   = (uint8_t)((packed >> 2) & 0x3FU);
+    if (fb_out)  *fb_out  = (uint8_t)((packed >> 8) & 0x0FU);
+    return true;
+}
+
+void remote_cfg_ack_set_vid_fps(remote_cfg_ack_t *ack, uint8_t fps) {
+    if (!ack) return;
+    ack->vid_cfg_packed |= 0x4000U;
+    ack->sleep_timeout_s = (uint16_t)fps;
+}
+
+bool remote_cfg_ack_get_vid_fps(const remote_cfg_ack_t *ack, uint8_t *fps_out) {
+    if (!ack || (ack->vid_cfg_packed & 0xC000U) != 0xC000U) return false;
+    if (fps_out) *fps_out = (uint8_t)(ack->sleep_timeout_s & 0xFFU);
+    return true;
+}
+
 const char *remote_cfg_op_name(remote_cfg_op_t op) {
     switch (op) {
-        case REMOTE_CFG_OP_SHOW:     return "show";
-        case REMOTE_CFG_OP_SET_CHAN: return "chan";
-        case REMOTE_CFG_OP_SET_ROLE: return "role";
-        case REMOTE_CFG_OP_REBOOT:    return "reboot";
-        case REMOTE_CFG_OP_SET_SLEEP: return "sleep";
-        default:                      return "unknown";
+        case REMOTE_CFG_OP_SHOW:        return "show";
+        case REMOTE_CFG_OP_SET_CHAN:    return "chan";
+        case REMOTE_CFG_OP_SET_ROLE:    return "role";
+        case REMOTE_CFG_OP_REBOOT:      return "reboot";
+        case REMOTE_CFG_OP_SET_SLEEP:   return "sleep";
+        case REMOTE_CFG_OP_SET_VID_RES: return "res";
+        case REMOTE_CFG_OP_SET_VID_Q:   return "q";
+        case REMOTE_CFG_OP_SET_VID_FB:  return "fb";
+        case REMOTE_CFG_OP_SET_VID_FPS: return "fps";
+        default:                        return "unknown";
     }
 }
 

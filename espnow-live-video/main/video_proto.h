@@ -27,6 +27,7 @@ typedef enum {
     VID_MSG_HELLO_ACK = 2,
     VID_MSG_FEEDBACK  = 3,
     VID_MSG_CH_SWITCH = 4, /* TX -> RX: synchronized runtime channel retreat */
+    VID_MSG_DIAG      = 5, /* TX -> RX: test-only cap/tx timing diag (VIDEO_TX_TIMING_DIAG) */
 } vid_msg_type_t;
 
 typedef struct __attribute__((packed)) {
@@ -48,6 +49,21 @@ typedef struct __attribute__((packed)) {
     uint16_t rx_chunks_lost;   /* Missing data chunks detected by RX in last 500ms */
     uint8_t  fb_flags;         /* VID_FB_FLAG_* (e.g. flash recording active on RX) */
 } vid_ctrl_pkt_t;
+
+/* Test-only cap/tx diag (removal: grep VID_MSG_DIAG / VIDEO_TX_TIMING_DIAG) */
+typedef struct __attribute__((packed)) {
+    uint32_t magic;            /* VID_CTRL_MAGIC */
+    uint8_t  msg_type;         /* VID_MSG_DIAG */
+    uint16_t cap_avg_x10;      /* esp_camera_fb_get avg ms * 10 (500 ms epoch) */
+    uint16_t cap_max_x10;
+    uint16_t tx_avg_x10;       /* chunk+FEC+send avg ms * 10 */
+    uint16_t tx_max_x10;
+    uint16_t frames_epoch;     /* frames sent in epoch */
+    uint16_t stale_epoch;
+    uint32_t avg_frame_bytes;
+    uint8_t  rung;
+    uint8_t  fec_m;
+} vid_diag_pkt_t;
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;            /* VID_CHUNK_MAGIC ("FVI2") */

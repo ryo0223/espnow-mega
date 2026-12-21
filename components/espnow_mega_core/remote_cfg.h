@@ -40,8 +40,14 @@ typedef enum {
     REMOTE_CFG_OP_SET_CHAN = 2, /* arg0: 0 = auto, 1..13 = JP fixed */
     REMOTE_CFG_OP_SET_ROLE  = 3, /* arg0: 0 = rx, 1 = tx */
     REMOTE_CFG_OP_REBOOT    = 4, /* Reboot peer after ACK */
-    REMOTE_CFG_OP_SET_SLEEP = 5, /* arg0: 0 = off, 10..3600 = idle sleep timeout (s) */
+    REMOTE_CFG_OP_SET_SLEEP   = 5, /* arg0: 0 = off, 10..3600 = idle sleep timeout (s) */
+    REMOTE_CFG_OP_SET_VID_RES = 6, /* arg0: 0=vga, 1=720p, 2=1080p, 0xFFFF=reset */
+    REMOTE_CFG_OP_SET_VID_Q   = 7, /* arg0: 4..63, or 0/0xFFFF=reset */
+    REMOTE_CFG_OP_SET_VID_FB  = 8, /* arg0: 1..6, or 0/0xFFFF=reset */
+    REMOTE_CFG_OP_SET_VID_FPS = 9, /* arg0: 0=auto, 5..60=target fps, 0xFFFF=reset */
 } remote_cfg_op_t;
+
+#define REMOTE_CFG_VID_RESET_ARG 0xFFFFU
 
 typedef enum {
     REMOTE_CFG_STATUS_OK          = 0,
@@ -84,7 +90,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  flags;         /* REMOTE_CFG_FLAG_* bitmask */
     uint32_t uptime_ms;       /* Responder uptime in milliseconds */
     uint16_t sleep_timeout_s; /* Peer idle deep-sleep timeout (0=off, 10..3600=sec) */
-    uint16_t reserved;        /* 0 */
+    uint16_t vid_cfg_packed;  /* bit15=valid, [1:0]=res(0..2), [7:2]=q(4..63), [11:8]=fb(1..6); 0 on bench */
     uint32_t crc32;           /* IEEE 802.3 CRC-32 over preceding 32 bytes */
 } remote_cfg_ack_t;
 
@@ -114,6 +120,13 @@ bool remote_cfg_decode_ack(const uint8_t *buf, size_t len, remote_cfg_ack_t *out
 bool remote_cfg_peer_mac_allowed(const uint8_t src_mac[6],
                                  const uint8_t configured_peer_mac[6],
                                  bool has_configured_peer);
+
+/* Pack/unpack optional video TX config inside remote_cfg_ack_t.vid_cfg_packed (zero wire size change). */
+uint16_t remote_cfg_pack_vid(uint8_t res, uint8_t q, uint8_t fb);
+bool     remote_cfg_unpack_vid(uint16_t packed, uint8_t *res_out, uint8_t *q_out, uint8_t *fb_out);
+/* Store/read optional video target FPS in video ACK (bit14 of vid_cfg_packed + sleep_timeout_s). */
+void     remote_cfg_ack_set_vid_fps(remote_cfg_ack_t *ack, uint8_t fps);
+bool     remote_cfg_ack_get_vid_fps(const remote_cfg_ack_t *ack, uint8_t *fps_out);
 
 const char *remote_cfg_op_name(remote_cfg_op_t op);
 const char *remote_cfg_status_name(remote_cfg_status_t st);

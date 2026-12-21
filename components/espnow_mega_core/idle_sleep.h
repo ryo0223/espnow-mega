@@ -19,7 +19,7 @@ extern "C" {
  *   (once per ~1 s in RX wait log or TX HELLO loop). Never called during active
  *   bench streaming.
  * - Normal boot / GPIO wake waits the full `timeout_s` before deep sleep.
- * - Periodic timer wake uses a short `listen_s` window (default 4 s) to catch
+ * - Periodic timer wake uses a `listen_s` window (default 12 s RF / 20 s USB) to catch
  *   HELLO / remote cfg / OTA / console input. Any activity promotes out of the
  *   listen window to full `timeout_s`; otherwise returns to deep sleep for
  *   `sleep_s` (default 15 s).
@@ -33,8 +33,8 @@ extern "C" {
 #define IDLE_SLEEP_TIMEOUT_DEFAULT_S  0U    /* 0 = OFF by default */
 #define IDLE_SLEEP_TIMEOUT_MIN_S      10U   /* Minimum enabled idle timeout */
 #define IDLE_SLEEP_TIMEOUT_MAX_S      3600U /* Maximum enabled idle timeout (1 h) */
-#define IDLE_SLEEP_LISTEN_WINDOW_S    6U    /* Wake-window listen time on timer wake (RF-only) */
-#define IDLE_SLEEP_USB_LISTEN_WINDOW_S 15U  /* Extended wake window when USB host is enumerated */
+#define IDLE_SLEEP_LISTEN_WINDOW_S    12U   /* Wake-window listen time on timer wake (RF-only) */
+#define IDLE_SLEEP_USB_LISTEN_WINDOW_S 20U  /* Extended wake window when USB host is enumerated */
 #define IDLE_SLEEP_WAKE_PERIOD_S      15U   /* Deep-sleep duration between timer wakes */
 #define IDLE_SLEEP_CONSOLE_GRACE_S    60U   /* Inhibit sleep for 60 s after console input */
 #define IDLE_SLEEP_USB_INHIBIT_DEFAULT false /* USB enumeration alone does not inhibit sleep */
@@ -58,8 +58,8 @@ typedef enum {
 
 typedef struct {
     uint16_t timeout_s;       /* 0 = disabled, or IDLE_SLEEP_TIMEOUT_MIN_S..MAX_S */
-    uint16_t listen_s;        /* Listen window after timer wake (0 -> default 6 s) */
-    uint16_t usb_listen_s;    /* Extended listen window when USB host connected (0 -> default 15 s) */
+    uint16_t listen_s;        /* Listen window after timer wake (0 -> default 12 s) */
+    uint16_t usb_listen_s;    /* Extended listen window when USB host connected (0 -> default 20 s) */
     uint16_t sleep_s;         /* Deep-sleep timer duration (0 -> default 15 s) */
     uint16_t console_grace_s; /* Console activity grace window (0 -> default 60 s) */
     bool     inhibit_on_usb;  /* If true, do not sleep while USB host is enumerated */
@@ -97,6 +97,8 @@ void     idle_sleep_init(idle_sleep_state_t *st, const idle_sleep_cfg_t *cfg,
 void     idle_sleep_set_timeout(idle_sleep_state_t *st, uint16_t timeout_s, int64_t now_us);
 void     idle_sleep_set_usb_inhibit(idle_sleep_state_t *st, bool inhibit_on_usb);
 void     idle_sleep_note_activity(idle_sleep_state_t *st, int64_t now_us);
+/* Restart the current wait/listen timer (e.g. after channel scan finishes) without leaving listen_window. */
+void     idle_sleep_reset_window(idle_sleep_state_t *st, int64_t now_us);
 void     idle_sleep_step(idle_sleep_state_t *st, const idle_sleep_inputs_t *in,
                          idle_sleep_eval_t *out);
 const char *idle_sleep_reason_name(idle_sleep_reason_t reason);
