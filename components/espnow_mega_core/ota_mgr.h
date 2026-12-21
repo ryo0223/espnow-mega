@@ -33,18 +33,23 @@ extern "C" {
 typedef struct {
     bool                     active;
     bool                     first_chunk_checked;
+    bool                     direct_write;    /* true when flash encryption is off & 64KB smart-erase is used */
     esp_ota_handle_t         handle;
     const esp_partition_t   *target_part;
     uint16_t                 local_chip_id;
     uint8_t                  peer_win_size;
     uint32_t                 expected_size;
     uint32_t                 written_bytes;
+    uint32_t                 part_write_off;
     uint32_t                 expected_seq;
     uint32_t                 total_chunks;
     uint16_t                 wbuf_len;
     uint64_t                 auth_nonce; /* Session nonce bound to authenticated BEGIN/COMMIT/ABORT/ACK */
     uint8_t                  expected_sha256[ESPNOW_OTA_SHA256_LEN];
 } ota_mgr_rx_state_t;
+
+/* Smart 64 KB block pre-erase of inactive OTA slot (skips already-0xFF blocks). Pass max_bytes=0 for full slot. */
+esp_err_t ota_mgr_preerase_inactive(uint32_t max_bytes, uint32_t *erased_blocks_out, uint32_t *skipped_blocks_out);
 
 /* Configure optional HMAC-SHA256 authentication for OTA control packets (NULL disables). */
 void      ota_mgr_set_auth(const mega_auth_state_t *auth);

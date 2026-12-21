@@ -68,6 +68,8 @@ Cross-channel handshake TPC seed (`tx_tpc_seed_from_handshake` / `tx_tpc_apply_h
 | **1 m Unicast (`5 min`)** | `Ch 13` fixed, `303` full windows (`1.4–305.7 s`) | **`24.05 Mbps`** (`32.00–36.36 Mbps` clean!) | `24.87 Mbps` | **`40.07 Mbps`** | `0–90 s`: ambient interferer (`nf=-94..-96 dBm`, `7.35–8.42 Mbps`); `150–305 s` clean (`nf=-98 dBm`): **`32.00–36.36 Mbps`** at **`13.00 dBm`** TX power |
 | **ESP-NOW OTA (`win=12`, both sides new)** | C6 USB → S3 RX, `831,984 B` (`812.5 KB`) | **`156.9 KB/s`** end-to-end (`5.18 s`) | — | **`338.5 KB/s`** pure data | `cwnd=8 → 12`, **`rtx=0`**; pure transfer **`2.40 s`**, SHA-256 + commit **`0.32 s`** (`298.7 KB/s`), `OTA_BEGIN` pre-erase **`~2.46 s`** (47% of wall time) |
 | **ESP-NOW OTA (`win=16`, both sides new)** | C6 USB → S3 RX, `831,984 B` (`812.5 KB`) | **`158.2 KB/s`** end-to-end (`5.14 s`) | — | **`331.6 KB/s`** pure data | `cwnd=8 → 16`, **`rtx=0`**; pure transfer **`2.45 s`**, commit **`0.33 s`** (`win=12` already saturates the link) |
+| **ESP-NOW OTA (smart 64 KB pre-erase, cold Push #1)** | C6 USB → S3 RX, `831,872 B` (`812.4 KB`) | **`161.4 KB/s`** end-to-end (`5.03 s`) | — | **`362.7 KB/s`** pure data | Installs post-OTA pre-erase firmware; `cwnd=8 → 12`, **`rtx=0`**, pure transfer **`2.24 s`** |
+| **ESP-NOW OTA (smart 64 KB pre-erase, warm Push #2)** | C6 USB → S3 RX, `831,872 B` (`812.4 KB`) | **`306.2 KB/s`** end-to-end (**`2.65 s`**) | — | **`364.9 KB/s`** pure data | `OTA_BEGIN` **`~0.16 s`** (down from `~2.46 s`!), pure transfer **`2.23 s`**, flash read-back SHA-256 + commit **`0.24 s`**, **`rtx=0`** |
 
 ---
 

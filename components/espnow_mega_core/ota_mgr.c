@@ -9,6 +9,7 @@
 #include <string.h>
 #include "sdkconfig.h"
 #include "esp_log.h"
+#include "esp_flash_encrypt.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_app_format.h"
@@ -19,6 +20,8 @@
 #define OTA_TX_RTO_US         250000LL /* 250 ms per-chunk RTO (covers 4 KB flash erase + RF RTT) */
 #define OTA_TX_NACK_GAP_US    15000LL  /* 15 ms min gap between NACK-triggered retransmits */
 #define OTA_TX_MAX_RETRIES    12U      /* Max retries per chunk before aborting */
+#define OTA_ERASE_BLOCK_SZ    65536U   /* 64 KB SPI NOR block erase (0xD8) */
+#define OTA_POST_OTA_PREERASE (1024U * 1024U) /* Pre-erase first 1 MB of inactive slot once after OTA confirm */
 
 static const char *TAG = "ota_mgr";
 static bool s_boot_confirmed = false;
@@ -83,6 +86,82 @@ void ota_mgr_init_boot_health(void) {
     }
 }
 
+static bool ota_part_range_is_erased(const esp_partition_t *part, uint32_t off, uint32_t len) {
+    uint32_t rem = len;
+    uint32_t cur = off;
+    while (rem > 0U) {
+        size_t n = (rem > sizeof(s_sha_buf)) ? sizeof(s_sha_buf) : (size_t)rem;
+        if (esp_partition_read(part, cur, s_sha_buf, n) != ESP_OK) {
+            return false;
+        }
+        const uint32_t *w = (const uint32_t *)s_sha_buf;
+        size_t nw = n / sizeof(uint32_t);
+        for (size_t i = 0U; i < nw; i++) {
+            if (w[i] != 0xFFFFFFFFU) {
+                return false;
+            }
+        }
+        for (size_t i = nw * sizeof(uint32_t); i < n; i++) {
+            if (s_sha_buf[i] != 0xFFU) {
+                return false;
+            }
+        }
+        cur += (uint32_t)n;
+        rem -= (uint32_t)n;
+    }
+    return true;
+}
+
+static esp_err_t ota_smart_erase_range(const esp_partition_t *part, uint32_t size,
+                                       uint32_t *erased_blocks_out, uint32_t *skipped_blocks_out) {
+    if (erased_blocks_out) *erased_blocks_out = 0U;
+    if (skipped_blocks_out) *skipped_blocks_out = 0U;
+    if (!part || size == 0U || size > part->size) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint32_t total = (size + OTA_ERASE_BLOCK_SZ - 1U) & ~(OTA_ERASE_BLOCK_SZ - 1U);
+    if (total > part->size) {
+        total = (size + part->erase_size - 1U) & ~(part->erase_size - 1U);
+    }
+    if (total > part->size) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    uint32_t erased = 0U, skipped = 0U;
+    for (uint32_t off = 0U; off < total; off += OTA_ERASE_BLOCK_SZ) {
+        uint32_t blk = ((off + OTA_ERASE_BLOCK_SZ) <= total) ? OTA_ERASE_BLOCK_SZ : (total - off);
+        if (ota_part_range_is_erased(part, off, blk)) {
+            skipped++;
+            continue;
+        }
+        esp_err_t err = esp_partition_erase_range(part, off, blk);
+        if (err != ESP_OK) {
+            return err;
+        }
+        erased++;
+    }
+    if (erased_blocks_out) *erased_blocks_out = erased;
+    if (skipped_blocks_out) *skipped_blocks_out = skipped;
+    return ESP_OK;
+}
+
+esp_err_t ota_mgr_preerase_inactive(uint32_t max_bytes, uint32_t *erased_blocks_out, uint32_t *skipped_blocks_out) {
+    const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+    if (!next) return ESP_ERR_NOT_FOUND;
+    uint32_t sz = (max_bytes == 0U || max_bytes > next->size) ? next->size : max_bytes;
+    int64_t t0 = esp_timer_get_time();
+    uint32_t erased = 0U, skipped = 0U;
+    esp_err_t err = ota_smart_erase_range(next, sz, &erased, &skipped);
+    int64_t ms = (esp_timer_get_time() - t0) / 1000LL;
+    if (erased_blocks_out) *erased_blocks_out = erased;
+    if (skipped_blocks_out) *skipped_blocks_out = skipped;
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Inactive slot '%s' pre-erased (%lu KB): erased=%lu skipped=%lu blocks (%lldms)",
+                 next->label, (unsigned long)(sz / 1024U),
+                 (unsigned long)erased, (unsigned long)skipped, (long long)ms);
+    }
+    return err;
+}
+
 esp_err_t ota_mgr_confirm_boot_health(void) {
     if (s_boot_confirmed) return ESP_OK;
     const esp_partition_t *running = esp_ota_get_running_partition();
@@ -93,6 +172,12 @@ esp_err_t ota_mgr_confirm_boot_health(void) {
         if (err == ESP_OK) {
             s_boot_confirmed = true;
             ESP_LOGI(TAG, "OTA boot health verified -> marked '%s' VALID (rollback cancelled)", running->label);
+#if !defined(CONFIG_VIDEO_FLASH_REC)
+            if (!esp_flash_encryption_enabled()) {
+                /* One-time post-OTA pre-erase of superseded inactive slot so next OTA skips ~2.4s erase */
+                (void)ota_mgr_preerase_inactive(OTA_POST_OTA_PREERASE, NULL, NULL);
+            }
+#endif
         } else {
             ESP_LOGE(TAG, "Failed to mark OTA valid: %s", esp_err_to_name(err));
         }
@@ -131,14 +216,14 @@ void ota_mgr_log_partition_status(const char *tag) {
 
 void ota_mgr_rx_abort(ota_mgr_rx_state_t *st) {
     if (!st) return;
-    if (st->active) {
+    if (st->active && !st->direct_write) {
         esp_ota_abort(st->handle);
     }
     memset(st, 0, sizeof(*st));
 }
 
 static void abort_rx(ota_mgr_rx_state_t *st, espnow_ota_ack_pkt_t *ack, espnow_ota_err_t err, uint32_t seq) {
-    if (st->active) {
+    if (st->active && !st->direct_write) {
         esp_ota_abort(st->handle);
     }
     memset(st, 0, sizeof(*st));
@@ -147,6 +232,17 @@ static void abort_rx(ota_mgr_rx_state_t *st, espnow_ota_ack_pkt_t *ack, espnow_o
     ack->status = (uint8_t)ESPNOW_OTA_STATUS_REJECT;
     ack->err_code = (uint8_t)err;
     ack->seq = seq;
+}
+
+static esp_err_t ota_rx_write_buf(ota_mgr_rx_state_t *st, const void *buf, size_t len) {
+    if (st->direct_write) {
+        esp_err_t err = esp_partition_write(st->target_part, st->part_write_off, buf, len);
+        if (err == ESP_OK) {
+            st->part_write_off += (uint32_t)len;
+        }
+        return err;
+    }
+    return esp_ota_write(st->handle, buf, len);
 }
 
 static esp_err_t verify_partition_sha256(const esp_partition_t *part, uint32_t size,
@@ -243,7 +339,7 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
             return;
         }
         if (st->active) {
-            esp_ota_abort(st->handle);
+            if (!st->direct_write) esp_ota_abort(st->handle);
             memset(st, 0, sizeof(*st));
         }
         uint16_t local_chip = detect_local_chip_id();
@@ -263,36 +359,46 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
             return;
         }
         /*
-         * Pre-erase exact image_size (rounded up to 4 KB by esp_ota_begin) in the RX worker
-         * task so esp_flash_erase_region() uses 64 KB block erase (0xD8) on 64 KB-aligned
-         * ota_0/ota_1 slots and subsequent esp_ota_write() calls perform zero erases.
+         * Smart 64 KB block pre-erase: skips blocks already erased (0xFF) so post-OTA
+         * updates start in ~40 ms instead of blocking ~2.4 s on full SPI flash erase.
+         * Falls back to standard esp_ota_begin/write/end when flash encryption is enabled.
          */
         int64_t t_erase0 = esp_timer_get_time();
-        esp_err_t ferr = esp_ota_begin(target, b->image_size, &st->handle);
+        uint32_t erased_blks = 0U, skipped_blks = 0U;
+        bool use_direct = !esp_flash_encryption_enabled();
+        esp_err_t ferr;
+        if (use_direct) {
+            ferr = ota_smart_erase_range(target, b->image_size, &erased_blks, &skipped_blks);
+        } else {
+            ferr = esp_ota_begin(target, b->image_size, &st->handle);
+        }
         int64_t erase_ms = (esp_timer_get_time() - t_erase0) / 1000LL;
         if (ferr != ESP_OK) {
-            ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(ferr));
+            ESP_LOGE(TAG, "OTA erase/begin failed: %s", esp_err_to_name(ferr));
             abort_rx(st, ack_out, ESPNOW_OTA_ERR_FLASH, 0U);
             if (send_ack_out) *send_ack_out = true;
             return;
         }
         st->active = true;
         st->first_chunk_checked = false;
+        st->direct_write = use_direct;
         st->target_part = target;
         st->local_chip_id = local_chip;
         st->peer_win_size = (b->window_size == 0U) ? 1U : espnow_ota_clamp_window(b->window_size);
         st->expected_size = b->image_size;
         st->written_bytes = 0U;
+        st->part_write_off = 0U;
         st->expected_seq = 0U;
         st->total_chunks = b->total_chunks;
         st->wbuf_len = 0U;
         st->auth_nonce = begin_nonce;
         memcpy(st->expected_sha256, b->sha256, ESPNOW_OTA_SHA256_LEN);
 
-        ESP_LOGI(TAG, "OTA BEGIN accepted: ver='%s' size=%lu chunks=%lu chunk=%u win=%u -> slot '%s' (pre-erase=%lldms)",
+        ESP_LOGI(TAG, "OTA BEGIN accepted: ver='%s' size=%lu chunks=%lu chunk=%u win=%u -> slot '%s' (pre-erase=%lldms, erased=%lu skipped=%lu)",
                  b->version, (unsigned long)b->image_size,
                  (unsigned long)b->total_chunks, (unsigned)b->chunk_size,
-                 (unsigned)st->peer_win_size, target->label, (long long)erase_ms);
+                 (unsigned)st->peer_win_size, target->label, (long long)erase_ms,
+                 (unsigned long)erased_blks, (unsigned long)skipped_blks);
         ack_out->status = (uint8_t)ESPNOW_OTA_STATUS_OK;
         ack_out->seq = 0U;
         ack_out->next_offset = 0U;
@@ -361,9 +467,9 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
             src_p += take;
             rem_p = (uint16_t)(rem_p - take);
             if (st->wbuf_len == sizeof(s_rx_wbuf)) {
-                esp_err_t werr = esp_ota_write(st->handle, s_rx_wbuf, st->wbuf_len);
+                esp_err_t werr = ota_rx_write_buf(st, s_rx_wbuf, st->wbuf_len);
                 if (werr != ESP_OK) {
-                    ESP_LOGE(TAG, "esp_ota_write failed at %lu: %s", (unsigned long)d->offset, esp_err_to_name(werr));
+                    ESP_LOGE(TAG, "OTA flash write failed at %lu: %s", (unsigned long)d->offset, esp_err_to_name(werr));
                     abort_rx(st, ack_out, ESPNOW_OTA_ERR_FLASH, d->seq);
                     if (send_ack_out) *send_ack_out = true;
                     return;
@@ -374,9 +480,9 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
         st->written_bytes += d->payload_len;
         st->expected_seq++;
         if (st->written_bytes == st->expected_size && st->wbuf_len > 0U) {
-            esp_err_t werr = esp_ota_write(st->handle, s_rx_wbuf, st->wbuf_len);
+            esp_err_t werr = ota_rx_write_buf(st, s_rx_wbuf, st->wbuf_len);
             if (werr != ESP_OK) {
-                ESP_LOGE(TAG, "esp_ota_write final flush failed: %s", esp_err_to_name(werr));
+                ESP_LOGE(TAG, "OTA flash final flush failed: %s", esp_err_to_name(werr));
                 abort_rx(st, ack_out, ESPNOW_OTA_ERR_FLASH, d->seq);
                 if (send_ack_out) *send_ack_out = true;
                 return;
@@ -427,7 +533,7 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
             if (send_ack_out) *send_ack_out = true;
             return;
         }
-        esp_err_t eerr = esp_ota_end(st->handle);
+        esp_err_t eerr = st->direct_write ? ESP_OK : esp_ota_end(st->handle);
         st->active = false;
         if (eerr != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_end failed: %s", esp_err_to_name(eerr));
