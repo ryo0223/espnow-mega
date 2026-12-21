@@ -118,6 +118,10 @@ def main() -> None:
     # 3. Relative transport latency fixture (P2-5)
     test_relative_latency_no_double_count()
 
+    # 4. HTTP bind host: loopback by default, explicit LAN bind opt-in
+    assert viewer.parse_args([]).http_host == "127.0.0.1"
+    assert viewer.parse_args(["--http-host", "0.0.0.0"]).http_host == "0.0.0.0"
+
     print("ALL VIEWER V1/V2 STREAM PARSER & RELATIVE LATENCY TESTS PASSED")
 
 

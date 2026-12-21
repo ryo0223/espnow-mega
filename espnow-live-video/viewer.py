@@ -394,15 +394,24 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
-if __name__ == "__main__":
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     ap.add_argument("-p", "--port", default="/dev/ttyACM0")
+    ap.add_argument(
+        "--http-host",
+        default="127.0.0.1",
+        help="HTTP bind address (default: 127.0.0.1; use 0.0.0.0 to allow LAN access)",
+    )
     ap.add_argument("--http-port", type=int, default=8080)
     ap.add_argument("--snapshot", default=None)
     ap.add_argument("--record-seconds", type=float, default=0.0)
     ap.add_argument("--output", default="espnow-live-video/live_test.mp4")
     ap.add_argument("--csv", default=None, help="Optional CSV path for per-frame latency and FEC log")
-    args = ap.parse_args()
+    return ap.parse_args(argv)
+
+
+if __name__ == "__main__":
+    args = parse_args()
 
     if args.record_seconds > 0:
         serial_reader(args.port, args.snapshot, args.record_seconds, args.output, args.csv)
@@ -413,5 +422,5 @@ if __name__ == "__main__":
             daemon=True,
         )
         t.start()
-        print(f"[viewer] Open http://127.0.0.1:{args.http_port} to watch live video!")
-        ThreadedHTTPServer(("127.0.0.1", args.http_port), Handler).serve_forever()
+        print(f"[viewer] Open http://{args.http_host}:{args.http_port} to watch live video!")
+        ThreadedHTTPServer((args.http_host, args.http_port), Handler).serve_forever()
