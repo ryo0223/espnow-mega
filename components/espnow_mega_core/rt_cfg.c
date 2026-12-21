@@ -92,6 +92,89 @@ const char *rt_cfg_format_ch(uint8_t ch, char *buf, size_t buf_len) {
     return buf;
 }
 
+const char *rt_cfg_vid_res_name(uint8_t res) {
+    switch (res) {
+        case RT_CFG_VID_RES_1080P: return "1080p";
+        case RT_CFG_VID_RES_720P:  return "720p";
+        case RT_CFG_VID_RES_VGA:   return "vga";
+        default:                   return "unknown";
+    }
+}
+
+bool rt_cfg_parse_vid_res(const char *str, uint8_t *out_res) {
+    if (!str) return false;
+    uint8_t v = 0U;
+    if (ascii_strieq(str, "1080p") || ascii_strieq(str, "fhd")) {
+        v = (uint8_t)RT_CFG_VID_RES_1080P;
+    } else if (ascii_strieq(str, "720p") || ascii_strieq(str, "hd")) {
+        v = (uint8_t)RT_CFG_VID_RES_720P;
+    } else if (ascii_strieq(str, "vga") || ascii_strieq(str, "480p")) {
+        v = (uint8_t)RT_CFG_VID_RES_VGA;
+    } else {
+        return false;
+    }
+    if (out_res) *out_res = v;
+    return true;
+}
+
+bool rt_cfg_vid_q_valid(uint32_t q) {
+    return q >= RT_CFG_VID_Q_MIN && q <= RT_CFG_VID_Q_MAX;
+}
+
+bool rt_cfg_vid_fb_valid(uint32_t fb) {
+    return fb >= RT_CFG_VID_FB_MIN && fb <= RT_CFG_VID_FB_MAX;
+}
+
+uint8_t rt_cfg_resolve_vid_res(uint8_t default_res, bool has_nvs, uint8_t nvs_val) {
+    if (has_nvs && nvs_val <= (uint8_t)RT_CFG_VID_RES_1080P) return nvs_val;
+    if (default_res <= (uint8_t)RT_CFG_VID_RES_1080P) return default_res;
+    return (uint8_t)RT_CFG_VID_RES_720P;
+}
+
+uint8_t rt_cfg_resolve_vid_q(uint8_t default_q, bool has_nvs, uint8_t nvs_val) {
+    if (has_nvs && rt_cfg_vid_q_valid(nvs_val)) return nvs_val;
+    if (rt_cfg_vid_q_valid(default_q)) return default_q;
+    return 20U;
+}
+
+uint8_t rt_cfg_resolve_vid_fb(uint8_t default_fb, bool has_nvs, uint8_t nvs_val) {
+    if (has_nvs && rt_cfg_vid_fb_valid(nvs_val)) return nvs_val;
+    if (rt_cfg_vid_fb_valid(default_fb)) return default_fb;
+    return 2U;
+}
+
+bool rt_cfg_vid_fps_valid(uint32_t fps) {
+    return (fps == 0U) || (fps >= RT_CFG_VID_FPS_MIN && fps <= RT_CFG_VID_FPS_MAX);
+}
+
+uint8_t rt_cfg_resolve_vid_fps(uint8_t default_fps, bool has_nvs, uint8_t nvs_val) {
+    if (has_nvs && rt_cfg_vid_fps_valid(nvs_val)) return nvs_val;
+    if (rt_cfg_vid_fps_valid(default_fps)) return default_fps;
+    return 0U;
+}
+
+const char *rt_cfg_format_vid_fps(uint8_t fps, char *buf, size_t buf_len) {
+    if (!buf || buf_len == 0U) return "";
+    if (fps == 0U) {
+        snprintf(buf, buf_len, "auto");
+    } else {
+        snprintf(buf, buf_len, "%u", (unsigned)fps);
+    }
+    return buf;
+}
+
+static bool parse_u32_decimal(const char *s, uint32_t max_val, uint32_t *out_val) {
+    if (!s || *s == '\0') return false;
+    uint32_t v = 0U;
+    for (; *s != '\0'; s++) {
+        if (!isdigit((unsigned char)*s)) return false;
+        v = v * 10U + (uint32_t)(*s - '0');
+        if (v > max_val) return false;
+    }
+    if (out_val) *out_val = v;
+    return true;
+}
+
 rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
     rt_cfg_cmd_t out = { .type = RT_CFG_CMD_NONE, .channel = 0U };
     if (!line) return out;
@@ -434,6 +517,165 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
             out.sleep_sec = (uint16_t)val;
             return out;
         }
+        if (ntok == 3 && ascii_strieq(tok[1], "res")) {
+            if (ascii_strieq(tok[2], "reset") || ascii_strieq(tok[2], "default")) {
+                out.type = RT_CFG_CMD_REMOTE_VID_RES;
+                out.vid_res = RT_CFG_VID_RES_RESET;
+                return out;
+            }
+            uint8_t r = 0U;
+            if (rt_cfg_parse_vid_res(tok[2], &r)) {
+                out.type = RT_CFG_CMD_REMOTE_VID_RES;
+                out.vid_res = r;
+                return out;
+            }
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
+        if (ntok == 3 && (ascii_strieq(tok[1], "q") || ascii_strieq(tok[1], "quality"))) {
+            if (ascii_strieq(tok[2], "reset") || ascii_strieq(tok[2], "default")) {
+                out.type = RT_CFG_CMD_REMOTE_VID_Q;
+                out.vid_q = 0U;
+                return out;
+            }
+            uint32_t v = 0U;
+            if (parse_u32_decimal(tok[2], RT_CFG_VID_Q_MAX, &v) && rt_cfg_vid_q_valid(v)) {
+                out.type = RT_CFG_CMD_REMOTE_VID_Q;
+                out.vid_q = (uint8_t)v;
+                return out;
+            }
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
+        if (ntok == 3 && (ascii_strieq(tok[1], "fb") || ascii_strieq(tok[1], "fb_count"))) {
+            if (ascii_strieq(tok[2], "reset") || ascii_strieq(tok[2], "default")) {
+                out.type = RT_CFG_CMD_REMOTE_VID_FB;
+                out.vid_fb = 0U;
+                return out;
+            }
+            uint32_t v = 0U;
+            if (parse_u32_decimal(tok[2], RT_CFG_VID_FB_MAX, &v) && rt_cfg_vid_fb_valid(v)) {
+                out.type = RT_CFG_CMD_REMOTE_VID_FB;
+                out.vid_fb = (uint8_t)v;
+                return out;
+            }
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
+        if (ntok == 3 && ascii_strieq(tok[1], "fps")) {
+            if (ascii_strieq(tok[2], "reset") || ascii_strieq(tok[2], "default")) {
+                out.type = RT_CFG_CMD_REMOTE_VID_FPS;
+                out.vid_fps = RT_CFG_VID_FPS_RESET;
+                return out;
+            }
+            if (ascii_strieq(tok[2], "auto")) {
+                out.type = RT_CFG_CMD_REMOTE_VID_FPS;
+                out.vid_fps = 0U;
+                return out;
+            }
+            uint32_t v = 0U;
+            if (parse_u32_decimal(tok[2], RT_CFG_VID_FPS_MAX, &v) && rt_cfg_vid_fps_valid(v)) {
+                out.type = RT_CFG_CMD_REMOTE_VID_FPS;
+                out.vid_fps = (uint8_t)v;
+                return out;
+            }
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
+        out.type = RT_CFG_CMD_INVALID;
+        return out;
+    }
+
+    if (ascii_strieq(tok[0], "vid")) {
+        if (ntok == 1 || (ntok == 2 && (ascii_strieq(tok[1], "show") || strcmp(tok[1], "?") == 0))) {
+            out.type = RT_CFG_CMD_VID_SHOW;
+            return out;
+        }
+        if (ntok == 2 && (ascii_strieq(tok[1], "reset") || ascii_strieq(tok[1], "default"))) {
+            out.type = RT_CFG_CMD_VID_CLR_ALL;
+            return out;
+        }
+        out.type = RT_CFG_CMD_INVALID;
+        return out;
+    }
+
+    if (ascii_strieq(tok[0], "res")) {
+        if (ntok == 1 || (ntok == 2 && (ascii_strieq(tok[1], "show") || strcmp(tok[1], "?") == 0))) {
+            out.type = RT_CFG_CMD_VID_SHOW;
+            return out;
+        }
+        if (ntok == 2 && (ascii_strieq(tok[1], "reset") || ascii_strieq(tok[1], "default"))) {
+            out.type = RT_CFG_CMD_VID_RES_CLR;
+            return out;
+        }
+        uint8_t r = 0U;
+        if (ntok == 2 && rt_cfg_parse_vid_res(tok[1], &r)) {
+            out.type = RT_CFG_CMD_VID_RES_SET;
+            out.vid_res = r;
+            return out;
+        }
+        out.type = RT_CFG_CMD_INVALID;
+        return out;
+    }
+
+    if (ascii_strieq(tok[0], "q") || ascii_strieq(tok[0], "quality")) {
+        if (ntok == 1 || (ntok == 2 && (ascii_strieq(tok[1], "show") || strcmp(tok[1], "?") == 0))) {
+            out.type = RT_CFG_CMD_VID_SHOW;
+            return out;
+        }
+        if (ntok == 2 && (ascii_strieq(tok[1], "reset") || ascii_strieq(tok[1], "default"))) {
+            out.type = RT_CFG_CMD_VID_Q_CLR;
+            return out;
+        }
+        uint32_t v = 0U;
+        if (ntok == 2 && parse_u32_decimal(tok[1], RT_CFG_VID_Q_MAX, &v) && rt_cfg_vid_q_valid(v)) {
+            out.type = RT_CFG_CMD_VID_Q_SET;
+            out.vid_q = (uint8_t)v;
+            return out;
+        }
+        out.type = RT_CFG_CMD_INVALID;
+        return out;
+    }
+
+    if (ascii_strieq(tok[0], "fb") || ascii_strieq(tok[0], "fb_count")) {
+        if (ntok == 1 || (ntok == 2 && (ascii_strieq(tok[1], "show") || strcmp(tok[1], "?") == 0))) {
+            out.type = RT_CFG_CMD_VID_SHOW;
+            return out;
+        }
+        if (ntok == 2 && (ascii_strieq(tok[1], "reset") || ascii_strieq(tok[1], "default"))) {
+            out.type = RT_CFG_CMD_VID_FB_CLR;
+            return out;
+        }
+        uint32_t v = 0U;
+        if (ntok == 2 && parse_u32_decimal(tok[1], RT_CFG_VID_FB_MAX, &v) && rt_cfg_vid_fb_valid(v)) {
+            out.type = RT_CFG_CMD_VID_FB_SET;
+            out.vid_fb = (uint8_t)v;
+            return out;
+        }
+        out.type = RT_CFG_CMD_INVALID;
+        return out;
+    }
+
+    if (ascii_strieq(tok[0], "fps")) {
+        if (ntok == 1 || (ntok == 2 && (ascii_strieq(tok[1], "show") || strcmp(tok[1], "?") == 0))) {
+            out.type = RT_CFG_CMD_VID_SHOW;
+            return out;
+        }
+        if (ntok == 2 && (ascii_strieq(tok[1], "reset") || ascii_strieq(tok[1], "default"))) {
+            out.type = RT_CFG_CMD_VID_FPS_CLR;
+            return out;
+        }
+        if (ntok == 2 && ascii_strieq(tok[1], "auto")) {
+            out.type = RT_CFG_CMD_VID_FPS_SET;
+            out.vid_fps = 0U;
+            return out;
+        }
+        uint32_t v = 0U;
+        if (ntok == 2 && parse_u32_decimal(tok[1], RT_CFG_VID_FPS_MAX, &v) && rt_cfg_vid_fps_valid(v)) {
+            out.type = RT_CFG_CMD_VID_FPS_SET;
+            out.vid_fps = (uint8_t)v;
+            return out;
+        }
         out.type = RT_CFG_CMD_INVALID;
         return out;
     }
@@ -573,6 +815,18 @@ static rt_cfg_remote_cb_t           s_remote_cb = NULL;
 static rt_cfg_sleep_cb_t            s_sleep_cb = NULL;
 static rt_cfg_sleep_usb_cb_t        s_sleep_usb_cb = NULL;
 static rt_cfg_custom_cmd_cb_t       s_custom_cmd_cb = NULL;
+static bool                         s_vid_cfg_enabled = false;
+static bool                         s_vid_cfg_is_tx = false;
+static uint8_t                      s_vid_default_res = RT_CFG_VID_RES_720P;
+static uint8_t                      s_vid_default_q   = 20U;
+static uint8_t                      s_vid_default_fb  = 2U;
+static uint8_t                      s_vid_active_res  = RT_CFG_VID_RES_720P;
+static uint8_t                      s_vid_active_q    = 20U;
+static uint8_t                      s_vid_active_fb   = 2U;
+static rt_cfg_vid_q_cb_t            s_vid_q_cb        = NULL;
+static uint8_t                      s_vid_default_fps = 0U;
+static uint8_t                      s_vid_active_fps  = 0U;
+static rt_cfg_vid_fps_cb_t          s_vid_fps_cb      = NULL;
 static volatile int64_t             s_last_console_us = -1;
 static bool                         s_ota_push_active = false;
 static bool                         s_ota_bin_mode = false;
@@ -786,6 +1040,161 @@ esp_err_t rt_cfg_clear_sleep_usb_inhibit(void) {
     return err;
 }
 
+uint8_t rt_cfg_load_vid_res(uint8_t default_res, bool *from_nvs_out) {
+    bool has_nvs = false;
+    uint8_t raw = 0U;
+    nvs_handle_t h;
+    if (nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, RT_CFG_NVS_KEY_VID_RES, &raw) == ESP_OK && raw <= (uint8_t)RT_CFG_VID_RES_1080P) {
+            has_nvs = true;
+        }
+        nvs_close(h);
+    }
+    if (from_nvs_out) *from_nvs_out = has_nvs;
+    return rt_cfg_resolve_vid_res(default_res, has_nvs, raw);
+}
+
+esp_err_t rt_cfg_save_vid_res(uint8_t res) {
+    if (res > (uint8_t)RT_CFG_VID_RES_1080P) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(h, RT_CFG_NVS_KEY_VID_RES, res);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t rt_cfg_clear_vid_res(void) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_erase_key(h, RT_CFG_NVS_KEY_VID_RES);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+uint8_t rt_cfg_load_vid_q(uint8_t default_q, bool *from_nvs_out) {
+    bool has_nvs = false;
+    uint8_t raw = 0U;
+    nvs_handle_t h;
+    if (nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, RT_CFG_NVS_KEY_VID_Q, &raw) == ESP_OK && rt_cfg_vid_q_valid(raw)) {
+            has_nvs = true;
+        }
+        nvs_close(h);
+    }
+    if (from_nvs_out) *from_nvs_out = has_nvs;
+    return rt_cfg_resolve_vid_q(default_q, has_nvs, raw);
+}
+
+esp_err_t rt_cfg_save_vid_q(uint8_t q) {
+    if (!rt_cfg_vid_q_valid(q)) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(h, RT_CFG_NVS_KEY_VID_Q, q);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t rt_cfg_clear_vid_q(void) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_erase_key(h, RT_CFG_NVS_KEY_VID_Q);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+uint8_t rt_cfg_load_vid_fb(uint8_t default_fb, bool *from_nvs_out) {
+    bool has_nvs = false;
+    uint8_t raw = 0U;
+    nvs_handle_t h;
+    if (nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, RT_CFG_NVS_KEY_VID_FB, &raw) == ESP_OK && rt_cfg_vid_fb_valid(raw)) {
+            has_nvs = true;
+        }
+        nvs_close(h);
+    }
+    if (from_nvs_out) *from_nvs_out = has_nvs;
+    return rt_cfg_resolve_vid_fb(default_fb, has_nvs, raw);
+}
+
+esp_err_t rt_cfg_save_vid_fb(uint8_t fb) {
+    if (!rt_cfg_vid_fb_valid(fb)) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(h, RT_CFG_NVS_KEY_VID_FB, fb);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t rt_cfg_clear_vid_fb(void) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_erase_key(h, RT_CFG_NVS_KEY_VID_FB);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+uint8_t rt_cfg_load_vid_fps(uint8_t default_fps, bool *from_nvs_out) {
+    bool has_nvs = false;
+    uint8_t raw = 0U;
+    nvs_handle_t h;
+    if (nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, RT_CFG_NVS_KEY_VID_FPS, &raw) == ESP_OK && rt_cfg_vid_fps_valid(raw)) {
+            has_nvs = true;
+        }
+        nvs_close(h);
+    }
+    if (from_nvs_out) *from_nvs_out = has_nvs;
+    return rt_cfg_resolve_vid_fps(default_fps, has_nvs, raw);
+}
+
+esp_err_t rt_cfg_save_vid_fps(uint8_t fps) {
+    if (!rt_cfg_vid_fps_valid(fps)) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(h, RT_CFG_NVS_KEY_VID_FPS, fps);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t rt_cfg_clear_vid_fps(void) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_erase_key(h, RT_CFG_NVS_KEY_VID_FPS);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t rt_cfg_clear_vid_all(void) {
+    esp_err_t e1 = rt_cfg_clear_vid_res();
+    esp_err_t e2 = rt_cfg_clear_vid_q();
+    esp_err_t e3 = rt_cfg_clear_vid_fb();
+    esp_err_t e4 = rt_cfg_clear_vid_fps();
+    if (e1 != ESP_OK) return e1;
+    if (e2 != ESP_OK) return e2;
+    if (e3 != ESP_OK) return e3;
+    return e4;
+}
+
 int64_t rt_cfg_last_activity_us(void) {
     return s_last_console_us;
 }
@@ -890,6 +1299,48 @@ void rt_cfg_console_set_sleep_hook(rt_cfg_sleep_cb_t cb) {
 
 void rt_cfg_console_set_sleep_usb_hook(rt_cfg_sleep_usb_cb_t cb) {
     s_sleep_usb_cb = cb;
+}
+
+void rt_cfg_console_reply_ext(char level, const char *fmt, ...) {
+    char buf[384];
+    int hdr = snprintf(buf, sizeof(buf), "%c (%lu) %s: ",
+                       level, (unsigned long)esp_log_timestamp(), RT_CFG_TAG);
+    if (hdr < 0 || (size_t)hdr >= sizeof(buf) - 2U) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int body = vsnprintf(buf + hdr, sizeof(buf) - (size_t)hdr - 1U, fmt, ap);
+    va_end(ap);
+    if (body < 0) return;
+    size_t pos = (size_t)hdr + (size_t)body;
+    if (pos >= sizeof(buf) - 1U) pos = sizeof(buf) - 2U;
+    if (pos == 0U || buf[pos - 1U] != '\n') buf[pos++] = '\n';
+    buf[pos] = '\0';
+    rt_cfg_write_host(buf, pos);
+}
+
+void rt_cfg_console_configure_video(bool is_tx, uint8_t default_res, uint8_t default_q, uint8_t default_fb,
+                                    uint8_t active_res, uint8_t active_q, uint8_t active_fb) {
+    s_vid_cfg_enabled = true;
+    s_vid_cfg_is_tx   = is_tx;
+    s_vid_default_res = default_res;
+    s_vid_default_q   = default_q;
+    s_vid_default_fb  = default_fb;
+    s_vid_active_res  = active_res;
+    s_vid_active_q    = active_q;
+    s_vid_active_fb   = active_fb;
+}
+
+void rt_cfg_console_set_vid_fps_state(uint8_t default_fps, uint8_t active_fps) {
+    s_vid_default_fps = default_fps;
+    s_vid_active_fps  = active_fps;
+}
+
+void rt_cfg_console_set_vid_q_hook(rt_cfg_vid_q_cb_t cb) {
+    s_vid_q_cb = cb;
+}
+
+void rt_cfg_console_set_vid_fps_hook(rt_cfg_vid_fps_cb_t cb) {
+    s_vid_fps_cb = cb;
 }
 
 void rt_cfg_console_set_custom_cmd_hook(rt_cfg_custom_cmd_cb_t cb) {
@@ -1264,9 +1715,213 @@ static void rt_cfg_handle_line(const char *line) {
             return;
         }
 
+        case RT_CFG_CMD_VID_SHOW: {
+            if (!s_vid_cfg_enabled || !s_vid_cfg_is_tx) {
+                rt_cfg_console_reply('W', "Local video config is TX-only (on RX, use 'remote show|res|q|fb|fps')");
+                return;
+            }
+            bool rn = false, qn = false, fn = false, pn = false;
+            uint8_t nr = rt_cfg_load_vid_res(s_vid_default_res, &rn);
+            uint8_t nq = rt_cfg_load_vid_q(s_vid_default_q, &qn);
+            uint8_t nf = rt_cfg_load_vid_fb(s_vid_default_fb, &fn);
+            uint8_t np = rt_cfg_load_vid_fps(s_vid_default_fps, &pn);
+            char afps_s[8], nfps_s[8];
+            rt_cfg_console_reply('I', "Video TX cfg: active=(res=%s q=%u fb=%u fps=%s) | next=(res=%s[%s] q=%u[%s] fb=%u[%s] fps=%s[%s])",
+                                 rt_cfg_vid_res_name(s_vid_active_res), (unsigned)s_vid_active_q, (unsigned)s_vid_active_fb,
+                                 rt_cfg_format_vid_fps(s_vid_active_fps, afps_s, sizeof(afps_s)),
+                                 rt_cfg_vid_res_name(nr), rn ? "nvs" : "default",
+                                 (unsigned)nq, qn ? "nvs" : "default",
+                                 (unsigned)nf, fn ? "nvs" : "default",
+                                 rt_cfg_format_vid_fps(np, nfps_s, sizeof(nfps_s)), pn ? "nvs" : "default");
+            return;
+        }
+
+        case RT_CFG_CMD_VID_RES_SET: {
+            if (!s_vid_cfg_enabled || !s_vid_cfg_is_tx) {
+                rt_cfg_console_reply('W', "Command 'res' is TX-only (on RX, use 'remote res <1080p|720p|vga|reset>')");
+                return;
+            }
+            esp_err_t err = rt_cfg_save_vid_res(cmd.vid_res);
+            if (err == ESP_OK) {
+                rt_cfg_console_reply('I', "Saved video res=%s to NVS (type 'reboot' to apply)", rt_cfg_vid_res_name(cmd.vid_res));
+            } else {
+                rt_cfg_console_reply('E', "Failed to save video res to NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_VID_RES_CLR: {
+            if (!s_vid_cfg_enabled || !s_vid_cfg_is_tx) {
+                rt_cfg_console_reply('W', "Command 'res' is TX-only (on RX, use 'remote res reset')");
+                return;
+            }
+            esp_err_t err = rt_cfg_clear_vid_res();
+            if (err == ESP_OK) {
+                rt_cfg_console_reply('I', "Cleared NVS video res -> default=%s (type 'reboot' to apply)", rt_cfg_vid_res_name(s_vid_default_res));
+            } else {
+                rt_cfg_console_reply('E', "Failed to clear video res in NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_VID_Q_SET: {
+            if (!s_vid_cfg_enabled || !s_vid_cfg_is_tx) {
+                rt_cfg_console_reply('W', "Command 'q' is TX-only (on RX, use 'remote q <4..63|reset>')");
+                return;
+            }
+            esp_err_t err = rt_cfg_save_vid_q(cmd.vid_q);
+            if (err == ESP_OK) {
+                s_vid_active_q = cmd.vid_q;
+                if (s_vid_q_cb) s_vid_q_cb(cmd.vid_q);
+                rt_cfg_console_reply('I', "Saved video jpeg_quality=%u to NVS (%s)",
+                                     (unsigned)cmd.vid_q, s_vid_q_cb ? "applied now" : "type 'reboot' to apply");
+            } else {
+                rt_cfg_console_reply('E', "Failed to save video q to NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_VID_Q_CLR: {
+            if (!s_vid_cfg_enabled || !s_vid_cfg_is_tx) {
+                rt_cfg_console_reply('W', "Command 'q' is TX-only (on RX, use 'remote q reset')");
+                return;
+            }
+            esp_err_t err = rt_cfg_clear_vid_q();
+            if (err == ESP_OK) {
+                s_vid_active_q = s_vid_default_q;
+                if (s_vid_q_cb) s_vid_q_cb(s_vid_default_q);
+                rt_cfg_console_reply('I', "Cleared NVS video q -> default=%u (%s)",
+                                     (unsigned)s_vid_default_q, s_vid_q_cb ? "applied now" : "type 'reboot' to apply");
+            } else {
+                rt_cfg_console_reply('E', "Failed to clear video q in NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_VID_FB_SET: {
+            if (!s_vid_cfg_enabled || !s_vid_cfg_is_tx) {
+                rt_cfg_console_reply('W', "Command 'fb' is TX-only (on RX, use 'remote fb <1..6|reset>')");
+                return;
+            }
+            esp_err_t err = rt_cfg_save_vid_fb(cmd.vid_fb);
+            if (err == ESP_OK) {
+                rt_cfg_console_reply('I', "Saved video fb_count=%u to NVS (type 'reboot' to apply)", (unsigned)cmd.vid_fb);
+            } else {
+                rt_cfg_console_reply('E', "Failed to save video fb_count to NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_VID_FB_CLR: {
+            if (!s_vid_cfg_enabled || !s_vid_cfg_is_tx) {
+                rt_cfg_console_reply('W', "Command 'fb' is TX-only (on RX, use 'remote fb reset')");
+                return;
+            }
+            esp_err_t err = rt_cfg_clear_vid_fb();
+            if (err == ESP_OK) {
+                rt_cfg_console_reply('I', "Cleared NVS video fb_count -> default=%u (type 'reboot' to apply)", (unsigned)s_vid_default_fb);
+            } else {
+                rt_cfg_console_reply('E', "Failed to clear video fb_count in NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_VID_CLR_ALL: {
+            if (!s_vid_cfg_enabled || !s_vid_cfg_is_tx) {
+                rt_cfg_console_reply('W', "Command 'vid reset' is TX-only");
+                return;
+            }
+            esp_err_t err = rt_cfg_clear_vid_all();
+            if (err == ESP_OK) {
+                rt_cfg_console_reply('I', "Cleared NVS video overrides -> default=(res=%s q=%u fb=%u) (type 'reboot' to apply)",
+                                     rt_cfg_vid_res_name(s_vid_default_res), (unsigned)s_vid_default_q, (unsigned)s_vid_default_fb);
+            } else {
+                rt_cfg_console_reply('E', "Failed to clear video overrides in NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_REMOTE_VID_RES:
+            if (s_remote_cb) {
+                uint16_t arg = (cmd.vid_res == RT_CFG_VID_RES_RESET) ? REMOTE_CFG_VID_RESET_ARG : (uint16_t)cmd.vid_res;
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_VID_RES, arg);
+            } else {
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
+            }
+            return;
+
+        case RT_CFG_CMD_REMOTE_VID_Q:
+            if (s_remote_cb) {
+                uint16_t arg = (cmd.vid_q == 0U) ? REMOTE_CFG_VID_RESET_ARG : (uint16_t)cmd.vid_q;
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_VID_Q, arg);
+            } else {
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
+            }
+            return;
+
+        case RT_CFG_CMD_VID_FPS_SET: {
+            if (!s_vid_cfg_enabled || !s_vid_cfg_is_tx) {
+                rt_cfg_console_reply('W', "Command 'fps' is TX-only (on RX, use 'remote fps <5..60|auto|reset>')");
+                return;
+            }
+            esp_err_t err = rt_cfg_save_vid_fps(cmd.vid_fps);
+            if (err == ESP_OK) {
+                s_vid_active_fps = cmd.vid_fps;
+                if (s_vid_fps_cb) s_vid_fps_cb(cmd.vid_fps);
+                char fps_s[8];
+                rt_cfg_console_reply('I', "Saved video fps=%s to NVS (%s)",
+                                     rt_cfg_format_vid_fps(cmd.vid_fps, fps_s, sizeof(fps_s)),
+                                     s_vid_fps_cb ? "applied now" : "type 'reboot' to apply");
+            } else {
+                rt_cfg_console_reply('E', "Failed to save video fps to NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_VID_FPS_CLR: {
+            if (!s_vid_cfg_enabled || !s_vid_cfg_is_tx) {
+                rt_cfg_console_reply('W', "Command 'fps' is TX-only (on RX, use 'remote fps reset')");
+                return;
+            }
+            esp_err_t err = rt_cfg_clear_vid_fps();
+            if (err == ESP_OK) {
+                s_vid_active_fps = s_vid_default_fps;
+                if (s_vid_fps_cb) s_vid_fps_cb(s_vid_default_fps);
+                char fps_s[8];
+                rt_cfg_console_reply('I', "Cleared NVS video fps -> default=%s (%s)",
+                                     rt_cfg_format_vid_fps(s_vid_default_fps, fps_s, sizeof(fps_s)),
+                                     s_vid_fps_cb ? "applied now" : "type 'reboot' to apply");
+            } else {
+                rt_cfg_console_reply('E', "Failed to clear video fps in NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_REMOTE_VID_FB:
+            if (s_remote_cb) {
+                uint16_t arg = (cmd.vid_fb == 0U) ? REMOTE_CFG_VID_RESET_ARG : (uint16_t)cmd.vid_fb;
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_VID_FB, arg);
+            } else {
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
+            }
+            return;
+
+        case RT_CFG_CMD_REMOTE_VID_FPS:
+            if (s_remote_cb) {
+                uint16_t arg = (cmd.vid_fps == RT_CFG_VID_FPS_RESET) ? REMOTE_CFG_VID_RESET_ARG : (uint16_t)cmd.vid_fps;
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_VID_FPS, arg);
+            } else {
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
+            }
+            return;
+
         case RT_CFG_CMD_HELP:
             if (s_bench_cfg_enabled) {
                 rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'remote <show|chan|role|sleep|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'");
+            } else if (s_vid_cfg_enabled && s_vid_cfg_is_tx) {
+                rt_cfg_console_reply('I', "Commands: 'vid [show|reset]' | 'res <1080p|720p|vga|reset>' | 'q <4..63|reset>' | 'fb <1..6|reset>' | 'fps <5..60|auto|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'");
+            } else if (s_vid_cfg_enabled) {
+                rt_cfg_console_reply('I', "Commands: 'remote <show|res <1080p|720p|vga|reset>|q <4..63|reset>|fb <1..6|reset>|fps <5..60|auto|reset>|sleep <10..3600|off>|chan <1..13|auto>|reboot>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'");
             } else {
                 rt_cfg_console_reply('I', "Commands: 'chan' (show) | 'chan <1..13>' (fixed JP) | 'chan auto' (scan) | 'chan reset' (kconfig default) | 'ota [status|send|rollback|abort]' | 'reboot'");
             }

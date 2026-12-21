@@ -3022,6 +3022,100 @@ static void test_remote_cfg(void) {
     assert(rt_cfg_parse_line("remote chan").type == RT_CFG_CMD_INVALID);
     assert(rt_cfg_parse_line("remote role ap").type == RT_CFG_CMD_INVALID);
     assert(rt_cfg_parse_line("remote foo").type == RT_CFG_CMD_INVALID);
+
+    /* 7. Video TX local & remote config commands (res / q / fb) + ACK packing */
+    assert(rt_cfg_parse_line("vid").type == RT_CFG_CMD_VID_SHOW);
+    assert(rt_cfg_parse_line("vid show").type == RT_CFG_CMD_VID_SHOW);
+    assert(rt_cfg_parse_line("vid reset").type == RT_CFG_CMD_VID_CLR_ALL);
+    rc = rt_cfg_parse_line("res 1080p");
+    assert(rc.type == RT_CFG_CMD_VID_RES_SET && rc.vid_res == RT_CFG_VID_RES_1080P);
+    rc = rt_cfg_parse_line("res 720p");
+    assert(rc.type == RT_CFG_CMD_VID_RES_SET && rc.vid_res == RT_CFG_VID_RES_720P);
+    rc = rt_cfg_parse_line("res vga");
+    assert(rc.type == RT_CFG_CMD_VID_RES_SET && rc.vid_res == RT_CFG_VID_RES_VGA);
+    assert(rt_cfg_parse_line("res reset").type == RT_CFG_CMD_VID_RES_CLR);
+    assert(rt_cfg_parse_line("res 4k").type == RT_CFG_CMD_INVALID);
+    rc = rt_cfg_parse_line("q 20");
+    assert(rc.type == RT_CFG_CMD_VID_Q_SET && rc.vid_q == 20U);
+    rc = rt_cfg_parse_line("quality 63");
+    assert(rc.type == RT_CFG_CMD_VID_Q_SET && rc.vid_q == 63U);
+    assert(rt_cfg_parse_line("q 3").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("q 64").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("q reset").type == RT_CFG_CMD_VID_Q_CLR);
+    rc = rt_cfg_parse_line("fb 6");
+    assert(rc.type == RT_CFG_CMD_VID_FB_SET && rc.vid_fb == 6U);
+    rc = rt_cfg_parse_line("fb_count 1");
+    assert(rc.type == RT_CFG_CMD_VID_FB_SET && rc.vid_fb == 1U);
+    assert(rt_cfg_parse_line("fb 0").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("fb 7").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("fb reset").type == RT_CFG_CMD_VID_FB_CLR);
+
+    rc = rt_cfg_parse_line("remote res 1080p");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_RES && rc.vid_res == RT_CFG_VID_RES_1080P);
+    rc = rt_cfg_parse_line("remote res reset");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_RES && rc.vid_res == RT_CFG_VID_RES_RESET);
+    rc = rt_cfg_parse_line("remote q 32");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_Q && rc.vid_q == 32U);
+    rc = rt_cfg_parse_line("remote q default");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_Q && rc.vid_q == 0U);
+    rc = rt_cfg_parse_line("remote fb 4");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_FB && rc.vid_fb == 4U);
+    rc = rt_cfg_parse_line("remote fb reset");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_FB && rc.vid_fb == 0U);
+
+    assert(rt_cfg_resolve_vid_res(RT_CFG_VID_RES_720P, true, RT_CFG_VID_RES_1080P) == RT_CFG_VID_RES_1080P);
+    assert(rt_cfg_resolve_vid_res(RT_CFG_VID_RES_720P, true, 99U) == RT_CFG_VID_RES_720P);
+    assert(rt_cfg_resolve_vid_q(45U, true, 18U) == 18U);
+    assert(rt_cfg_resolve_vid_q(45U, true, 2U) == 45U);
+    assert(rt_cfg_resolve_vid_fb(6U, true, 3U) == 3U);
+    assert(rt_cfg_resolve_vid_fb(6U, true, 9U) == 6U);
+
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_RES, 2, 10) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) && req.op == REMOTE_CFG_OP_SET_VID_RES && req.arg0 == 2);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_RES, REMOTE_CFG_VID_RESET_ARG, 11) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_RES, 3, 12) == 0U);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_Q, 25, 13) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_Q, 3, 14) == 0U);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_FB, 6, 15) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_FB, 7, 16) == 0U);
+    uint16_t packed = remote_cfg_pack_vid(RT_CFG_VID_RES_1080P, 28U, 4U);
+    uint8_t ur = 0U, uq = 0U, ufb = 0U;
+    assert(remote_cfg_unpack_vid(packed, &ur, &uq, &ufb) && ur == RT_CFG_VID_RES_1080P && uq == 28U && ufb == 4U);
+    assert(!remote_cfg_unpack_vid(0U, &ur, &uq, &ufb));
+
+    /* 8. Video TX local & remote FPS command + ACK FPS packing */
+    assert(rt_cfg_parse_line("fps").type == RT_CFG_CMD_VID_SHOW);
+    rc = rt_cfg_parse_line("fps 30");
+    assert(rc.type == RT_CFG_CMD_VID_FPS_SET && rc.vid_fps == 30U);
+    rc = rt_cfg_parse_line("fps auto");
+    assert(rc.type == RT_CFG_CMD_VID_FPS_SET && rc.vid_fps == 0U);
+    rc = rt_cfg_parse_line("fps 0");
+    assert(rc.type == RT_CFG_CMD_VID_FPS_SET && rc.vid_fps == 0U);
+    assert(rt_cfg_parse_line("fps reset").type == RT_CFG_CMD_VID_FPS_CLR);
+    assert(rt_cfg_parse_line("fps 4").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("fps 61").type == RT_CFG_CMD_INVALID);
+    rc = rt_cfg_parse_line("remote fps 20");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_FPS && rc.vid_fps == 20U);
+    rc = rt_cfg_parse_line("remote fps auto");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_FPS && rc.vid_fps == 0U);
+    rc = rt_cfg_parse_line("remote fps reset");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_FPS && rc.vid_fps == RT_CFG_VID_FPS_RESET);
+    assert(rt_cfg_parse_line("remote fps 3").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_resolve_vid_fps(0U, true, 25U) == 25U);
+    assert(rt_cfg_resolve_vid_fps(0U, true, 2U) == 0U);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_FPS, 30, 17) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) && req.op == REMOTE_CFG_OP_SET_VID_FPS && req.arg0 == 30);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_FPS, 0, 18) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_FPS, REMOTE_CFG_VID_RESET_ARG, 19) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_FPS, 4, 20) == 0U);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_FPS, 61, 21) == 0U);
+    remote_cfg_ack_t fack;
+    memset(&fack, 0, sizeof(fack));
+    fack.vid_cfg_packed = remote_cfg_pack_vid(RT_CFG_VID_RES_720P, 45U, 6U);
+    remote_cfg_ack_set_vid_fps(&fack, 30U);
+    uint8_t ufps = 0U;
+    assert(remote_cfg_unpack_vid(fack.vid_cfg_packed, &ur, &uq, &ufb) && ur == RT_CFG_VID_RES_720P && uq == 45U && ufb == 6U);
+    assert(remote_cfg_ack_get_vid_fps(&fack, &ufps) && ufps == 30U);
 }
 
 static void test_idle_sleep(void) {
