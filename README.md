@@ -99,10 +99,31 @@ idf.py -p /dev/ttyACM1 flash monitor
 ```
 Run the viewer on Linux:
 ```bash
+# Default binds to loopback (http://127.0.0.1:8080):
 python3 espnow-live-video/viewer.py --port /dev/ttyACM0
+# Expose on LAN / Tailscale (bind all interfaces or a specific IP):
+python3 espnow-live-video/viewer.py --port /dev/ttyACM0 --http-host 0.0.0.0 --http-port 8080
 # Optional 10s MP4 recording (requires ffmpeg):
 python3 espnow-live-video/viewer.py --port /dev/ttyACM0 --record-seconds 10 --output out.mp4
 ```
+Key `viewer.py` flags:
+- `-p` / `--port` (default `/dev/ttyACM0`): C6 RX USB-Serial/JTAG device.
+- `--http-host` (default `127.0.0.1`): HTTP bind address (`0.0.0.0` for LAN access).
+- `--http-port` (default `8080`): HTTP server port.
+- `--snapshot <path>`: Save a single JPEG snapshot.
+- `--record-seconds <sec>` / `--output <mp4>` / `--csv <path>`: Record MP4 (requires `ffmpeg`) and optional per-frame latency/FEC CSV.
+
+#### Video TX Camera Boot Safety, OV3660 Tuning & Test Diagnostics
+- **Boot-safe camera init & OTA rollback (`espnow-live-video` TX):** `rt_cfg_console`, `idle_sleep`, and `ota_service` start on Rendezvous Ch 11 **before** `esp_camera_init()`, and `ota_mgr_confirm_boot_health()` is deferred until camera init succeeds. On failure, TX retries `primary (NVS/default @20MHz)` -> `720p@20MHz fb=2` -> `VGA@10MHz fb=1`; if all fail, it triggers `ota_mgr_rollback_now()` (when pending verify) or stays in safe recovery mode on Ch 11 with serial console + OTA active.
+- **OV3660 framerate & AE tuning (`XCLK = 20 MHz`, `60 MHz SYSCLK / 12 MHz PCLK`):**
+  - Defaults: `res=720p`, `q=45`, `fb=6`, `fps=auto` (all NVS-overridable via local or `remote` commands).
+  - `720p` (`VID_TIER_HD`): centered `1600×900` crop + ISP `1.25×` downscale -> exact `1280×720` (`HTS=1880`, `min VTS=960`, up to ~`33.2 FPS`).
+  - `1080p` (`VID_TIER_FHD`): full `1920×1080` (`HTS=2172`, `min VTS=1322`, up to ~`20.9 FPS`).
+  - `VGA` (`VID_TIER_VGA`): `2×2` binned `640×480` (`HTS=2300`, `min VTS=783`, up to ~`33.3 FPS`).
+  - AE/AGC stay enabled, night-mode frame-rate drop is disabled (`set_aec2(0)`), and 50/60 Hz max exposure lines (`0x3A02`/`0x3A14`) are clamped to `VTS - 4`.
+- **Optional test diagnostics (Kconfig, default `n`, removable):**
+  - `CONFIG_VIDEO_TX_TIMING_DIAG`: measures per-frame camera capture (`cap`) and wireless TX (`tx`) times and sends `VID_MSG_DIAG` telemetry.
+  - `CONFIG_VIDEO_RX_NULL_SINK`: skips USB JPEG writes on C6 RX (removing the ~5.7 Mbps USB CDC bottleneck) and emits 1-second ASCII throughput/FPS/timing summaries.
 
 
 ### 3. Periodic Still-Photo Transfer Test (`examples/still-photo-test`)
@@ -136,29 +157,59 @@ make clean && make
 
 To A/B test whether 16-QAM/64-QAM PA EVM compression on small ceramic antennas limits `MCS3+` at mid-range, adjust `CONFIG_BENCH_MAX_TX_POWER_QDBM` (default `78` = `19.5 dBm`, e.g. `64` = `16.0 dBm`). For A/B isolation of the 10 Hz broadcast Control RTT probe, set `CONFIG_BENCH_RTT_PROBE=n` in `esp32-p2p-bench` (default `y`). For diagnosing 5m drop causes (collisions, EDCA retries, ACK timeouts, FCS/CRC errors, PHY aborts, RX buffer overflows), enable `CONFIG_BENCH_HW_STATS_DEBUG` or `CONFIG_VIDEO_HW_STATS_DEBUG` in `idf.py menuconfig` (**disabled by default**, debug only — disable during throughput benchmarking because per-frame Wi-Fi MAC ISR statistics hooks + 2 s blocking dumps degrade 5 m throughput to `1.4 – 1.8 Mbps` on ESP32-C6). Uses `esp_wifi_he_private.h` (`esp_wifi_get_tx_statistics`, `esp_wifi_get_rx_statistics`, `esp_test_get_rx_error_occurs`, `esp_test_get_hw_rx_statistics`) and is supported on **ESP32-C6 only** (unavailable on ESP32-S3). See [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire protocol, FEC, and adaptive pacing details.
 
-### Runtime Serial Console & Remote Config over ESP-NOW (`esp32-p2p-bench`)
+### Runtime Serial Console & Remote Config over ESP-NOW (`esp32-p2p-bench` & `espnow-live-video`)
 
-Both bench TX and RX nodes expose a non-blocking USB-Serial-JTAG / UART console (`rt_cfg`) for NVS-backed runtime configuration and peer control over ESP-NOW (`RCFG` v1, ctrl-rate 6 Mbps unicast):
+Both `esp32-p2p-bench` and `espnow-live-video` expose a non-blocking USB-Serial-JTAG / UART console (`rt_cfg`) for NVS-backed runtime configuration and peer control over ESP-NOW (`RCFG` v1, ctrl-rate 6 Mbps unicast). Replies are written directly to USB-Serial/JTAG so they remain visible even under `ESP_LOG_NONE` on Video RX.
 
-- **Local commands:** `chan <1..13|auto|reset>`, `role <tx|rx|reset>`, `peer <AA:BB:CC:DD:EE:FF|reset>`, `sleep <10..3600|off|usb on|off|reset|show>`, `ota [status|send|rollback|abort]`, `reboot`, `help`
-- **Remote peer commands (TX -> RX and RX -> TX):**
-  - `remote show` — query peer active/next channel, role, idle-sleep timeout, configured peer MAC, and uptime
-  - `remote chan <1..13|auto>` — save peer channel to NVS, ACK, then reboot peer
-  - `remote role <tx|rx>` — save peer bench role to NVS, ACK, then reboot peer
-  - `remote sleep <10..3600|off>` — save peer idle-sleep timeout (`0` = off) to NVS, apply immediately, and ACK (no reboot needed)
-  - `remote reboot` — ACK, then reboot peer
+#### Local Console Commands
+| Command | Scope | Effect | Persistence / Reboot |
+| :--- | :--- | :--- | :--- |
+| `chan [show\|<1..13>\|auto\|reset]` | Bench & Video | Show or pin JP channel `1..13`, enable `auto` scan, or clear override | NVS (`reboot` to apply) |
+| `role [show\|tx\|rx\|reset]` | Bench only | Show or switch bench TX/RX role | NVS (`reboot` to apply) |
+| `peer [show\|<MAC>\|reset]` | Bench only | Show or set peer MAC (`AA:BB:CC:DD:EE:FF`) | NVS (`reboot` to apply) |
+| `vid [show\|reset]` | Video TX | Show active/next `(res, q, fb, fps)` or clear all video NVS overrides | NVS (`reboot` for res/fb) |
+| `res <1080p\|720p\|vga\|reset>` | Video TX | Set camera resolution tier (`fhd`/`hd`/`480p` aliases accepted) | NVS (`reboot` to apply) |
+| `q <4..63\|reset>` (`quality`) | Video TX | Set OV3660 JPEG quality (lower = higher quality) | NVS, **applied immediately** |
+| `fb <1..6\|reset>` (`fb_count`) | Video TX | Set PSRAM frame buffer count (`1..6`) | NVS (`reboot` to apply) |
+| `fps <5..60\|auto\|0\|reset>` | Video TX | Set OV3660 target FPS (`auto`/`0` = max for tier; clamped to tier max) | NVS, **applied immediately** |
+| `sleep [show\|<10..3600>\|off\|0\|usb on\|off\|reset]` | Bench & Video TX | Configure idle deep sleep timeout & optional USB inhibit | NVS, **applied immediately** |
+| `ota [status\|send\|rollback\|abort]` | Bench & Video | Inspect OTA slots, push firmware, roll back, or abort | Immediate |
+| `reboot` / `help` | All | Restart MCU or print available commands | Immediate |
+
+#### Remote Peer Commands (`remote ...`)
+- **Bench (symmetric TX ↔ RX) & Video (C6 RX → S3 TX):**
+  - `remote show` — query peer active/next channel, role, idle-sleep state, uptime, and (on Video TX) `res`, `q`, `fb`, `fps`, `sleep=on|off`.
+  - `remote chan <1..13|auto>` — save peer channel to NVS, ACK, then reboot peer.
+  - `remote role <tx|rx>` *(bench only)* — save peer bench role to NVS, ACK, then reboot peer.
+  - `remote sleep <10..3600|off>` — save peer idle-sleep timeout (`0` = off) to NVS, **apply immediately**, and ACK (no reboot).
+  - `remote reboot` — ACK, then reboot peer.
+- **Video TX remote camera controls (C6 RX → S3 TX):**
+  - `remote res <1080p|720p|vga|reset>` — save S3 resolution to NVS, ACK, then **auto-reboot** S3 to re-init camera.
+  - `remote q <4..63|reset>` *(or `remote quality ...`)* — save S3 JPEG quality to NVS and **apply on next frame** (no reboot).
+  - `remote fb <1..6|reset>` *(or `remote fb_count ...`)* — save S3 `fb_count` to NVS, ACK, then **auto-reboot** S3.
+  - `remote fps <5..60|auto|0|reset>` — save S3 target FPS to NVS and **apply on next frame** via OV3660 VTS + AE max-exposure update (no reboot).
+
+Example C6 RX -> S3 TX workflow (via `tools/serial_safe.py` or serial console):
+```text
+remote show
+remote res 720p      # saves to NVS & reboots S3 (~2s reconnect)
+remote q 45          # immediate, no reboot
+remote fps 30        # immediate VTS update, no reboot
+remote sleep 60      # S3 sleeps after 60s unlinked (camera deinit before sleep)
+remote sleep off     # disable S3 idle sleep during wake window or while linked
+```
 
 #### Idle Deep Sleep (`sleep <sec|off>`)
 
-To prevent idle boards from heating up between tests, `esp32-p2p-bench` supports NVS-persisted idle deep sleep (default **OFF**):
+To prevent idle boards from heating up between tests, `esp32-p2p-bench` (TX & RX) and `espnow-live-video` (**TX only**; Video RX keeps sleep disabled) support NVS-persisted idle deep sleep (default **OFF**):
 
 - `sleep <10..3600>` — enable idle deep sleep after `<sec>` seconds without a peer link (applied immediately and persisted to NVS).
 - `sleep off` (or `sleep 0`) — disable idle deep sleep immediately (escape hatch).
 - `sleep usb on` / `sleep usb off` — optional USB-host sleep inhibit (default **off**, so USB-connected boards such as C6 TX also duty-cycle and stay cool).
 - `sleep show` / `sleep reset` — inspect current state/USB status or clear NVS overrides.
-- **Wake-window duty cycle:** After initial `timeout_s` expires, the board enters deep sleep for `15 s`, wakes on timer for a `6 s` listen window (`15 s` when a USB host is enumerated so Linux `/dev/ttyACM*` re-enumeration + host open has margin; accepting `HELLO`, `remote`, `ota`, or console input), stays awake if any activity occurs, or sleeps again. Because linked boards never sleep, the typical remote workflow is `remote sleep 60` (and optionally `sleep 60` locally), then let the link drop or sender sleep; during any subsequent wake window (`6 s` RF / `15 s` USB), `remote sleep off` disables it again without USB.
+- **Wake-window duty cycle:** After initial `timeout_s` expires, the board enters deep sleep for `15 s` (on Video TX, `esp_camera_deinit()` stops the sensor and XCLK first), wakes on timer, finishes channel scan, resets the listen window (`idle_sleep_reset_window()`), and listens on Rendezvous Ch 11 for a full **`12 s` RF listen window** (**`20 s`** when a USB host is enumerated so Linux `/dev/ttyACM*` re-enumeration + host open has margin; accepting `HELLO`, `remote`, `ota`, or console input). A final `100 ms` pre-sleep check also aborts sleep if a late `HELLO`, OTA, remote-cfg, or console byte arrived. Because linked boards never sleep, the typical remote workflow is `remote sleep 60` (and optionally `sleep 60` locally), then let the link drop or sender sleep; during any subsequent wake window (`12 s` RF / `20 s` USB), `remote sleep off` disables it again without USB.
 - **Safety & zero hot-path overhead:** Idle sleep is evaluated only at ~1 Hz while unlinked (never during active streaming), and is automatically inhibited while linked, during OTA/remote config, or within `60 s` of console input (`usb_inhibit` is off by default; USB enumeration alone does not prevent sleep).
-- **`/dev/ttyACM*` disconnect/reappear & flashing recovery:** On USB-connected boards, entering deep sleep drops USB-Serial-JTAG (`/dev/ttyACM*` disconnects from the host for `15 s`) and re-enumerates on each timer wake (`15 s` USB listen window, emitting a 1 Hz `TX [WAIT]` / `RX [WAIT]` heartbeat). Open the port using **`tools/serial_safe.py` (`open_serial_safe`)** — which clears `termios.HUPCL` and atomically clears `TIOCM_DTR | TIOCM_RTS` in a single `ioctl(TIOCMSET)` (note: setting `ser.dtr = False; ser.rts = False` via pyserial still emits two separate USB transfers passing through `(DTR=0, RTS=1)` reset or `(DTR=1, RTS=0)` ROM download mode, leaving `/dev/ttyACM*` present with 0 bytes output). Wait for a `TX [WAIT]` / `RX [WAIT]` line, then send `sleep off\n` (or any console input to extend awake by `60 s`). For unattended USB bench hosts, optional Kconfig `CONFIG_BENCH_USB_IGNORE_DTR_RTS_RESET=y` sets the volatile `USB_SERIAL_JTAG.chip_rst.usb_uart_chip_rst_dis` register on boot to block DTR/RTS resets completely (use BOOT+RST when flashing over USB). To wake immediately or re-flash a sleeping board, press **RST** (or **BOOT** on ESP32-S3 where `GPIO0` is armed via `CONFIG_BENCH_SLEEP_WAKE_GPIO=0`), or hold **BOOT** + tap **RST** to enter ROM download mode for `idf.py flash`.
+- **`/dev/ttyACM*` disconnect/reappear & flashing recovery:** On USB-connected boards, entering deep sleep drops USB-Serial-JTAG (`/dev/ttyACM*` disconnects from the host for `15 s`) and re-enumerates on each timer wake (`20 s` USB listen window, emitting a 1 Hz `TX [WAIT]` / `RX [WAIT]` heartbeat). Open the port using **`tools/serial_safe.py` (`open_serial_safe`)** — which clears `termios.HUPCL` and atomically clears `TIOCM_DTR | TIOCM_RTS` in a single `ioctl(TIOCMSET)` (note: setting `ser.dtr = False; ser.rts = False` via pyserial still emits two separate USB transfers passing through `(DTR=0, RTS=1)` reset or `(DTR=1, RTS=0)` ROM download mode, leaving `/dev/ttyACM*` present with 0 bytes output). Wait for a `TX [WAIT]` / `RX [WAIT]` line, then send `sleep off\n` (or any console input to extend awake by `60 s`). For unattended USB bench hosts, optional Kconfig `CONFIG_BENCH_USB_IGNORE_DTR_RTS_RESET=y` sets the volatile `USB_SERIAL_JTAG.chip_rst.usb_uart_chip_rst_dis` register on boot to block DTR/RTS resets completely (use BOOT+RST when flashing over USB). To wake immediately or re-flash a sleeping board, press **RST** (or **BOOT** on ESP32-S3 where `GPIO0` is armed via `CONFIG_BENCH_SLEEP_WAKE_GPIO=0`), or hold **BOOT** + tap **RST** to enter ROM download mode for `idf.py flash`.
 
 > **Security Note:** Remote config over ESP-NOW is **unauthenticated** and enforces a **source-MAC check against the receiver's configured peer MAC only** (which is spoofable at L2). It assumes a trusted bench / lab RF environment and must not be deployed on untrusted networks without cryptographic authentication.
 
@@ -170,6 +221,14 @@ This project uses only unmodified stock Espressif ESP-IDF Wi-Fi / ESP-NOW APIs a
 - **Rate Control & Telemetry Concepts:** Outer Loop Link Adaptation (OLLA), contextual-bandit rate selection (ContRA), RSSI-feedback damped TPC (802.11k-inspired), and Gilbert-Elliott two-state burst-loss telemetry.
 
 ## Changelog
+
+### Unreleased / Private `main` (2026-12-21)
+- **Video TX Boot-Safe Camera Init & Rollback (`espnow-live-video`):** Starts `rt_cfg_console`, `idle_sleep`, and `ota_service` before camera init, defers `ota_mgr_confirm_boot_health()` until camera init succeeds, adds 3-tier retry/fallback (`20 MHz` -> `720p fb=2` -> `VGA@10MHz fb=1`), and falls back to `ota_mgr_rollback_now()` or safe recovery mode on Ch 11 instead of boot-looping.
+- **OV3660 Framerate & AE Tuning:** Adds `tune_ov3660_framerate()` (`XCLK=20 MHz`, `60 MHz SYSCLK`): `720p` (`1600×900` crop + ISP `1.25×` scale -> `1280×720`, ~`33.2 FPS` max), `1080p` (~`20.9 FPS` max), `VGA` (~`33.3 FPS` max), with night-mode off (`set_aec2(0)`) and 50/60 Hz max exposure clamped to `VTS - 4`.
+- **Video TX Local/Remote Config & Idle Sleep (`rt_cfg`, `remote_cfg`, `espnow-live-video`):** Adds NVS-persisted `res`, `q`, `fb`, `fps`, and `sleep` commands locally on S3 TX and remotely from C6 RX (`remote <show|res|q|fb|fps|sleep|chan|reboot>`), with immediate live apply for `q`, `fps`, and `sleep`.
+- **Idle Sleep Wake-Window & HELLO Race Fix (`idle_sleep`, `fast_espnow`):** Extends timer wake listen windows to `12 s` RF / `20 s` USB, resets listen window after channel scan, immediately notifies `rx_ctrl_task` on `HELLO`, and re-checks late `HELLO`/OTA/remote-cfg before entering deep sleep.
+- **Test-Only Video Diagnostics (`CONFIG_VIDEO_TX_TIMING_DIAG`, `CONFIG_VIDEO_RX_NULL_SINK`, default off):** Adds Kconfig-gated `cap`/`tx` timing telemetry (`VID_MSG_DIAG`) and C6 RX Null-Sink mode to isolate USB CDC (~5.7 Mbps) from camera/RF bottlenecks.
+- **Viewer `--http-host` Option (`espnow-live-video/viewer.py`):** Adds `--http-host` (default `127.0.0.1` loopback; pass `--http-host 0.0.0.0` for LAN/Tailscale access).
 
 ### v0.0.4 (2026-12-20)
 - **Shared OTA Service & WAIT Heartbeats (`ota_service`):** Unified ESP-NOW OTA send/receive across bench, video, and still (OTA partitions, 4 MB flash, rollback confirmation in all three apps); unlinked video/still RX emit periodic WAIT heartbeats that stop on link-up or during OTA, preserving binary framing.

@@ -42,7 +42,7 @@ Used for rendezvous handshake (`HELLO` / `HELLO_ACK` on Ch 11 at 6 Mbps 11g), pe
 | Offset | Size | Type | Field | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | 0 | 4 | `uint32` | `magic` | `0x464E4F57` (`"FNOW"`) |
-| 4 | 1 | `uint8` | `msg_type` | `1=HELLO`, `2=HELLO_ACK`, `3=FEEDBACK` |
+| 4 | 1 | `uint8` | `msg_type` | `1=HELLO`, `2=HELLO_ACK`, `3=FEEDBACK`, `4=CH_SWITCH`, `5=DIAG` (test-only `vid_diag_pkt_t`) |
 | 5 | 1 | `uint8` | `primary_ch` | `HELLO`: optional TX fixed channel (`0`=auto, `1..13`=JP fixed); `HELLO_ACK`: agreed primary channel (`1..13`) |
 | 6 | 1 | `uint8` | `second_ch` | Secondary channel offset |
 | 7 | 1 | `uint8` | `agreed_rung` | Initial rate ladder index (`0..8`) |
@@ -134,7 +134,7 @@ For parity packets, `chunk_idx` encodes `(block_id << 2) | parity_idx` and `flag
 
 ## 5. USB-Serial/JTAG Video Bridge Header (`vid_usb_hdr_t`) & Host Latency Metric
 
-Header size: **24 bytes** sent from the ESP32-C6 RX bridge to `viewer.py`.
+Header size: **24 bytes** sent from the ESP32-C6 RX bridge to `viewer.py` (which serves MJPEG HTTP on `--http-host` default `127.0.0.1`, `--http-port` default `8080`).
 
 | Offset | Size | Type | Field | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -202,7 +202,57 @@ Evaluated every **500 ms** epoch using a rolling time window for latency percent
   - **Clean condition**: `PER < 2.5%` AND `stale_drops == 0` AND `rx_fps_x10 >= 140` (`>= 14.0 FPS`) AND `tx_rung >= 6`.
   - **Adaptation order**: Q-factor adjusts first (`+3` per congested epoch up to `q_max`; `-2` after `3` clean epochs down to `q_min`). Resolution downgrades by 1 tier only when Q is saturated at `q_max` and `bad_epochs >= 3` (resetting Q to `18`). Resolution upgrades by 1 tier only when Q is at `q_min`, `clean_epochs >= 6`, and `tx_rung >= 7` (HT40, resetting Q to `20`).
 
-## 8. Distance-Sweep CSV Telemetry Format
+### 7.1 Video TX Camera Init, OV3660 Tuning & Test Diagnostics
+
+- **Boot-safe camera init (`espnow-live-video` TX):** `rt_cfg_console`, `idle_sleep`, and `ota_service` start on Ch 11 before `esp_camera_init()`, and `ota_mgr_confirm_boot_health()` runs only after camera initialization succeeds. Failures retry `primary` (`20 MHz`, NVS/default `res`/`q`/`fb`) -> `720p@20MHz fb=2` -> `VGA@10MHz fb=1`, then attempt `ota_mgr_rollback_now()` or stay in Ch 11 safe recovery mode.
+- **OV3660 framerate & AE (`tune_ov3660_framerate`, `XCLK=20 MHz`, `60 MHz SYSCLK`):**
+  - `720p` (`VID_TIER_HD`): centered `1600×900` crop + ISP `1.25×` scale -> `1280×720` (`HTS=1880`, `min VTS=960`, up to ~`33.2 FPS`).
+  - `1080p` (`VID_TIER_FHD`): full `1920×1080` (`HTS=2172`, `min VTS=1322`, up to ~`20.9 FPS`).
+  - `VGA` (`VID_TIER_VGA`): `2×2` binned `640×480` (`HTS=2300`, `min VTS=783`, up to ~`33.3 FPS`).
+  - `target_fps` (`5..60`, or `0`=`auto` tier max) adjusts `VTS = clamp(round(sysclk / (HTS * fps)), min_vts, 16380)` and clamps 50/60 Hz max exposure (`0x3A02`/`0x3A14`) to `VTS - 4` with night-mode disabled (`set_aec2(0)`).
+- **Optional test-only diagnostics (default `n`):** `CONFIG_VIDEO_TX_TIMING_DIAG` emits `vid_diag_pkt_t` (`VID_MSG_DIAG = 5`, `24 B`, `cap_avg/max_x10`, `tx_avg/max_x10`, `frames_epoch`, `stale_epoch`, `avg_frame_bytes`, `rung`, `fec_m`) every 500 ms; `CONFIG_VIDEO_RX_NULL_SINK` bypasses USB JPEG output on C6 RX and prints 1 s ASCII stats.
+
+## 8. Remote Configuration Protocol (`RCFG` v1)
+
+Used by both `esp32-p2p-bench` (symmetric TX ↔ RX) and `espnow-live-video` (C6 RX → S3 TX) over 6 Mbps 11g unicast ESP-NOW. Magic: `0x52434647` (`"RCFG"`), version `1`, IEEE 802.3 CRC-32 verified. Access control is a source-MAC match against the configured peer MAC only (unauthenticated; trusted lab/bench RF only).
+
+### 8.1 Request Packet (`remote_cfg_req_t`, 20 bytes)
+
+| Offset | Size | Type | Field | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| 0 | 4 | `uint32` | `magic` | `0x52434647` (`"RCFG"`) |
+| 4 | 1 | `uint8` | `version` | `1` |
+| 5 | 1 | `uint8` | `msg_type` | `1 = REMOTE_CFG_MSG_REQ` |
+| 6 | 1 | `uint8` | `op` | `1=SHOW`, `2=SET_CHAN`, `3=SET_ROLE`, `4=REBOOT`, `5=SET_SLEEP`, `6=SET_VID_RES`, `7=SET_VID_Q`, `8=SET_VID_FB`, `9=SET_VID_FPS` |
+| 7 | 1 | `uint8` | `reserved` | `0` |
+| 8 | 2 | `uint16` | `arg0` | `SET_CHAN`: `0..13`; `SET_ROLE`: `0=rx, 1=tx`; `SET_SLEEP`: `0` or `10..3600`; `SET_VID_RES`: `0=vga, 1=720p, 2=1080p, 0xFFFF=reset`; `SET_VID_Q`: `4..63` or `0/0xFFFF=reset`; `SET_VID_FB`: `1..6` or `0/0xFFFF=reset`; `SET_VID_FPS`: `0=auto, 5..60, 0xFFFF=reset` |
+| 10 | 2 | `uint16` | `reserved2` | `0` |
+| 12 | 4 | `uint32` | `seq` | Request sequence number echoed in ACK |
+| 16 | 4 | `uint32` | `crc32` | IEEE 802.3 CRC-32 over bytes `0..15` |
+
+### 8.2 ACK Packet (`remote_cfg_ack_t`, 36 bytes)
+
+| Offset | Size | Type | Field | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| 0 | 4 | `uint32` | `magic` | `0x52434647` (`"RCFG"`) |
+| 4 | 1 | `uint8` | `version` | `1` |
+| 5 | 1 | `uint8` | `msg_type` | `2 = REMOTE_CFG_MSG_ACK` |
+| 6 | 1 | `uint8` | `op` | Echoed `remote_cfg_op_t` |
+| 7 | 1 | `uint8` | `status` | `0=OK`, `1=ERR_BAD_ARG`, `2=ERR_AUTH`, `3=ERR_NVS`, `4=ERR_UNSUP` |
+| 8 | 4 | `uint32` | `seq` | Echoed request `seq` |
+| 12 | 1 | `uint8` | `active_ch` | Active Wi-Fi channel (`1..13`) |
+| 13 | 1 | `uint8` | `next_fixed_ch` | Next-boot fixed channel (`0=auto`, `1..13`) |
+| 14 | 1 | `uint8` | `active_role` | Active role (`0=rx`, `1=tx`) |
+| 15 | 1 | `uint8` | `next_role` | Next-boot role (`0=rx`, `1=tx`) |
+| 16 | 6 | `uint8[6]` | `peer_mac` | Configured peer MAC on responder |
+| 22 | 1 | `uint8` | `will_reboot` | `1` if responder will reboot after ACK (`SET_CHAN`, `SET_ROLE`, `REBOOT`, `SET_VID_RES`, `SET_VID_FB`) |
+| 23 | 1 | `uint8` | `flags` | `bit0=CH_NVS`, `bit1=ROLE_NVS`, `bit2=PEER_SET`, `bit3=SLEEP_NVS` |
+| 24 | 4 | `uint32` | `uptime_ms` | Responder uptime (ms) |
+| 28 | 2 | `uint16` | `sleep_timeout_s` | Bench: idle sleep timeout (s). Video TX: exact sleep timeout (s) on `SET_SLEEP` ACK, or target `fps` (`0=auto`, `5..60`) when `vid_cfg_packed` `bit14=1` |
+| 30 | 2 | `uint16` | `vid_cfg_packed` | `0` on bench. Video TX: `bit15=valid`, `bit14=fps_in_sleep_field`, `bit13=tx_sleep_enabled`, `[11:8]=fb(1..6)`, `[7:2]=q(4..63)`, `[1:0]=res(0..2)` |
+| 32 | 4 | `uint32` | `crc32` | IEEE 802.3 CRC-32 over bytes `0..31` |
+
+## 9. Distance-Sweep CSV Telemetry Format
 
 `esp32-p2p-bench` emits a machine-parseable line every 500 ms (where `rtt_p50_us`, `rtt_p95_us`, `rtt_p99_us` are the 2.0 s rolling Control RTT percentiles, and `probe_ok`/`probe_fail` are per-epoch probe completions):
 
@@ -212,7 +262,7 @@ CSV,<uptime_ms>,<ch>,<bw>,<mcs_name>,<goodput_mbps>,<ok>,<fail>,<per_pct>,<rtt_p
 
 Captured and aggregated by `tools/distance_sweep.py` (which accepts both 16-column legacy and 18-column v2 CSV rows).
 
-## 9. ESP32-C6 Hardware Debug Statistics (Debug Only)
+## 10. ESP32-C6 Hardware Debug Statistics (Debug Only)
 
 Both `esp32-p2p-bench` (`CONFIG_BENCH_HW_STATS_DEBUG`) and `espnow-live-video` (`CONFIG_VIDEO_HW_STATS_DEBUG`) provide an optional debug logger (**disabled by default**) using ESP-IDF v5.4's `esp_wifi_he_private.h`:
 
