@@ -56,7 +56,7 @@ All options live under **Component config → ESP-NOW Mega Core**:
 ## Integration Notes
 
 - **OTA pre-erase:** By default, `ota_mgr_confirm_boot_health()` performs a one-time 64 KB block-skip pre-erase of the inactive OTA slot after marking the running slot valid (skipped automatically when flash encryption is enabled). If your application repurposes the inactive OTA slot (for example flash recording), call `ota_mgr_set_preerase_enabled(false)` before `ota_mgr_confirm_boot_health()`.
-- **Console task:** Do not start `rt_cfg_console_start()` on roles that own USB-Serial-JTAG for binary host framing.
+- **Console task on binary USB-Serial/JTAG roles:** Roles that own USB-Serial/JTAG for binary host framing (such as `espnow-live-video` RX and `examples/still-photo-test` RX) **can** call `rt_cfg_console_start()`, provided they (1) install the driver first via `usb_serial_jtag_driver_install()` before calling `rt_cfg_console_start()`, (2) silence background `ESP_LOG` (`esp_log_level_set("*", ESP_LOG_NONE)`) so unsolicited logs do not corrupt binary framing (`rt_cfg` replies bypass `ESP_LOG` and write directly to USB-Serial/JTAG only in response to host commands), and (3) pause binary USB frame output while `ota_service_tx_active()` or a remote-config request is in flight.
 - **Public vs. private dependencies:** Only `ota_mgr.h` and `rt_cfg.h` include ESP-IDF headers (`esp_wifi`, `app_update`, `esp_partition`). All other dependencies are declared in `PRIV_REQUIRES`.
 
 ## Host Unit Tests

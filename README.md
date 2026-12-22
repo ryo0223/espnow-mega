@@ -111,24 +111,73 @@ python3 espnow-live-video/viewer.py --port /dev/ttyACM0
 python3 espnow-live-video/viewer.py --port /dev/ttyACM0 --http-host 0.0.0.0 --http-port 8080
 ```
 
-### 3. Wireless OTA Push
-```sh
-python3 tools/ota_push.py /dev/ttyACM0 espnow-live-video/build_s3_tx/espnow-live-video.bin
-```
+### 3. Wireless OTA Procedure (`tools/ota_push.py` & `ota send`)
 
-### 4. Host Unit Tests
+**Prerequisites:**
+- Both nodes must be flashed with the shared 4 MB dual-OTA table (`partitions_ota.csv`, configured by default in `sdkconfig.defaults`).
+- Both nodes must be linked on the active data channel, or both listening on Rendezvous Ch 11.
+- Close `viewer.py`, `receiver.py`, or any serial monitor holding `/dev/ttyACM*` before running `ota_push.py`.
+- If `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` is set with `CONFIG_ESPNOW_MEGA_AUTH_REQUIRED=y` (default), both nodes must share the exact same 64-hex-char PSK.
+
+**Cross-chip / cross-app push (host USB → local board → remote peer via `tools/ota_push.py`):**
+```sh
+# Example: push an ESP32-S3 video TX image via a USB-connected ESP32-C6 bridge
+python3 tools/ota_push.py /dev/ttyACM0 espnow-live-video/build/espnow-live-video.bin
+```
+`tools/ota_push.py` flags:
+- `--baud <rate>` (default `115200`): serial baud rate.
+- `--window <1..16>` (default `12`, max `16`): max pipelined chunks in flight over binary `OTB1` framing (`ota bpush`; AIMD starts at `min(8, window)` in `ota_proto` and grows/shrinks dynamically).
+- `--chip-id <int>`: override target chip ID (default: auto-read from `.bin` header bytes `12..13`, e.g. `0x0009` ESP32-S3, `0x000D` ESP32-C6).
+- `--legacy-b64`: fall back to legacy stop-and-wait base64 text-console framing (`ota push` / `chunk` / `commit`, 1,024 B chunks).
+- `-v` / `--verbose`: print device logs during transfer.
+
+**Same-chip push (`ota send`):** Typing `ota send` on the local serial console streams the local node's own running partition directly to a same-chip peer (no host `.bin` needed); use `tools/ota_push.py` whenever updating a different chip or app (e.g. C6 → S3, or bench → video).
+
+**Boot-health confirmation, rollback & cold vs. warm pre-erase:**
+- On reboot into a newly written OTA slot (`ESP_OTA_IMG_PENDING_VERIFY`), each app calls `ota_mgr_confirm_boot_health()` only after initialization passes (`esp_camera_init()` on Video TX; Wi-Fi/ESP-NOW init on Bench/Still/Video RX). If initialization fails or crashes before confirmation, the bootloader rolls back automatically (or manually via `ota rollback` / `ota_mgr_rollback_now()`).
+- Once confirmed, `ota_mgr_confirm_boot_health()` runs a one-time smart 64 KB block-skip pre-erase of the first 1 MB of the superseded inactive slot (skipped automatically if flash encryption is enabled or if `ota_mgr_set_preerase_enabled(false)` is called, as when `CONFIG_VIDEO_FLASH_REC=y` is enabled).
+- **Cold vs. warm timing:** The first push to an un-erased slot spends ~`2.4 s` erasing during `OTA_BEGIN` (`~160–170 KB/s` e2e); subsequent pushes to a pre-erased slot skip `0xFF` blocks (`OTA_BEGIN ~0.16 s`), reaching **`285–306 KB/s` e2e**.
+
+### 4. Periodic Still-Photo Transfer (`examples/still-photo-test`)
+1. Flash **RX Bridge** (`esp32c6`, `Device Role: RX` in `idf.py menuconfig`) and note its MAC address.
+2. Flash **Camera TX** (`esp32s3`, `Device Role: TX`, set `CONFIG_PEER_MAC` to the C6 RX MAC).
+3. Capture `2048×1536` (QXGA) JPEGs on Linux:
+```sh
+python3 examples/still-photo-test/receiver.py --port /dev/ttyACM0 --out-dir captured_photos --csv still_log.csv
+```
+*(Flags: `--port`, `--baud`, `--out-dir`, `--csv`, `--timeout` default `360` s, `--read-file` for offline replay.)*
+
+### 5. Host Unit Tests
 ```sh
 make test && make test-san && make clean
 ```
 
 ---
 
-## Runtime Console & Remote Control
+## Runtime Console, Remote Control, Idle Sleep & Auth
 
-Both `esp32-p2p-bench` and `espnow-live-video` provide a non-blocking serial console (`rt_cfg`) and ESP-NOW remote control (`RCFG`, optional HMAC-SHA256 auth via `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX`):
+Both `esp32-p2p-bench` and `espnow-live-video` expose a non-blocking USB-Serial/JTAG console (`rt_cfg`, direct-write replies visible even under `ESP_LOG_NONE` on Video RX) and ESP-NOW remote control (`RCFG` v1/v2 over 6 Mbps 11g unicast).
 
-- **Local:** `chan`, `role` *(bench)*, `peer` *(bench)*, `res`/`q`/`fb`/`fps`/`vid` *(video TX)*, `sleep`, `ota status|send|rollback|abort`, `reboot`, `help`
-- **Remote:** `remote show`, `remote stop` / `remote start`, `remote chan <1..13|auto>`, `remote res|q|fb|fps`, `remote sleep <sec|off>`, `remote reboot`
+| Command | Scope | Arguments | Apply Mode |
+| :--- | :--- | :--- | :--- |
+| `chan` | Local (all) | `[show\|<1..13>\|auto\|reset]` | NVS (`reboot` to apply) |
+| `role` / `peer` | Local (bench) | `tx\|rx\|reset` / `<MAC>\|reset` | NVS (`reboot` to apply) |
+| `vid` | Local (video TX) | `[show\|reset]` | NVS (`reboot` for `res`/`fb`) |
+| `res` / `fb` (`fb_count`) | Local (video TX) | `<1080p\|720p\|vga\|reset>` / `<1..6\|reset>` | NVS (`reboot` to apply) |
+| `q` (`quality`) / `fps` | Local (video TX) | `<4..63\|reset>` / `<5..60\|auto\|0\|reset>` | NVS, **live** (next frame) |
+| `sleep` | Local (bench, video TX) | `[show\|<10..3600>\|off\|0\|usb on\|off\|reset]` | NVS, **live** |
+| `ota` / `reboot` / `help` | Local (all) | `ota [status\|send\|rollback\|abort]` | Immediate |
+| `remote show` | Remote (bench, video RX→TX) | — | Read-only ACK |
+| `remote stop` / `remote start` | Remote (video RX→TX) | aliases: `pause`/`resume`, `remote tx stop\|start\|off\|on` | **Live** (no reboot) |
+| `remote q` / `remote fps` | Remote (video RX→TX) | `<4..63\|reset>` / `<5..60\|auto\|0\|reset>` | NVS, **live** (no reboot) |
+| `remote sleep` | Remote (bench, video RX→TX) | `<10..3600\|off>` | NVS, **live** (no reboot) |
+| `remote res` / `remote fb` | Remote (video RX→TX) | `<1080p\|720p\|vga\|reset>` / `<1..6\|reset>` | NVS + **auto-reboot** |
+| `remote chan` / `remote role` | Remote (all / bench only) | `<1..13\|auto>` / `<tx\|rx>` | NVS + **auto-reboot** |
+| `remote reboot` | Remote (bench, video RX→TX) | — | ACK + **reboot** |
+
+- **Idle deep sleep (`idle_sleep`, default OFF):** Supported on `esp32-p2p-bench` (TX & RX) and `espnow-live-video` (**TX only**; Video RX never sleeps). When unlinked for `timeout_s`, the board enters deep sleep for `15 s` (Video TX calls `esp_camera_deinit()` first), then wakes on timer, finishes channel scan, resets the listen window, and listens on Ch 11 for **`12 s` RF** or **`20 s` when USB is enumerated** (with `60 s` console grace and `usb_inhibit` off by default so USB boards also cool down).
+- **Linux USB-Serial/JTAG DTR/RTS warning (`tools/serial_safe.py`):** Plain `pyserial` (`ser.dtr=False; ser.rts=False`) emits two separate `ioctl`s that can toggle ESP32-C6/S3 into chip reset or ROM download mode (`/dev/ttyACM*` stays present with 0 bytes output). Open serial ports via `tools/serial_safe.py` (`open_serial_safe`, which clears `termios.HUPCL` and atomically clears `DTR|RTS` in one `TIOCMSET` call; `ota_push.py` and `viewer.py` already use it).
+- **Control-plane authentication (`mega_auth`):** Under `Component config -> ESP-NOW Mega Core`, set `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` to a 64-hex-char (256-bit) key generated with `python3 -c "import secrets; print(secrets.token_hex(32))"` and keep `CONFIG_ESPNOW_MEGA_AUTH_REQUIRED=y` (default) to reject unauthenticated `remote_cfg` v1 and unsigned OTA control frames. Leave `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` empty for open bench compatibility.
 
 ---
 

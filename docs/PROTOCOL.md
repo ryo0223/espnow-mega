@@ -15,27 +15,28 @@ All multi-byte integer fields are **little-endian** and packed without padding (
 Used for rendezvous handshake (`HELLO` / `HELLO_ACK` on Ch 11 at 6 Mbps 11g), periodic link feedback (`FEEDBACK` every 500 ms), and nonce-correlated Control RTT probing (`RTT_PING` / `RTT_PONG`).
 
 - Magic: `0x464E4F57` (`"FNOW"`)
-- Message types: `1 = HELLO`, `2 = HELLO_ACK`, `3 = FEEDBACK`, `4 = RTT_PING`, `5 = RTT_PONG`
+- Message types: `1 = HELLO`, `2 = HELLO_ACK`, `3 = FEEDBACK`, `4 = RTT_PING`, `5 = RTT_PONG`, `6 = CH_SWITCH` (bench); `4 = CH_SWITCH`, `5 = DIAG` (video)
 
 ### 2.1 Benchmark Control Packet (`fast_ctrl_pkt_t`)
 
 | Offset | Size | Type | Field | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | 0 | 4 | `uint32` | `magic` | `0x464E4F57` (`"FNOW"`) |
-| 4 | 1 | `uint8` | `msg_type` | `1=HELLO`, `2=HELLO_ACK`, `3=FEEDBACK` |
+| 4 | 1 | `uint8` | `msg_type` | `1=HELLO`, `2=HELLO_ACK`, `3=FEEDBACK`, `6=CH_SWITCH` |
 | 5 | 1 | `uint8` | `primary_ch` | `HELLO`: optional TX fixed channel (`0`=auto, `1..13`=JP fixed); `HELLO_ACK`: agreed primary channel (`1..13`) |
 | 6 | 1 | `uint8` | `second_ch` | `wifi_second_chan_t` (`0=NONE`, `1=ABOVE`, `2=BELOW`) |
-| 7 | 1 | `uint8` | `agreed_rung` | Initial rate ladder index (`0..8`) |
+| 7 | 1 | `uint8` | `agreed_rung` | Initial rate ladder index (`0..12`) |
 | 8 | 1 | `int8` | `tx_pwr_qdbm` | Current/target TX power in `0.25 dBm` units (`40..78`) |
 | 9 | 1 | `int8` | `measured_rssi` | RX measured RSSI (dBm) |
 | 10 | 1 | `int8` | `noise_floor` | RX noise floor (dBm) |
 | 11 | 1 | `uint8` | `agreed_bw` | `WIFI_BW_HT20` or `WIFI_BW_HT40` (derived from `agreed_rung`) |
 | 12 | 2 | `uint16` | `rx_mbps_x100` | RX goodput * 100 (`FEEDBACK`) |
 | 14 | 2 | `uint16` | `rx_drops` | Sequence drops in last 500 ms window |
-| 16 | 8 | `uint16[4]` | `ch_scores` | Airtime + BSS Load interference scores `[Ch1+, Ch6+, Ch6-, Ch11-]` (`0..10200`, lower=cleaner) |
-| 24 | 8 | `struct` | `caps` | `chip_model`, `espnow_ver`, `max_mtu`, `cap_flags` (`bit0=HT40`, `bit1=11AX_HE`, `bit2=5GHZ`, `bit3=LR`, `bit4=RTT_PROBE`) |
-| 32 | 1 | `uint8` | `max_burst_drop` | Max consecutive drop burst in window |
-| 33 | 1 | `uint8` | `rec_fec_k` | Recommended FEC block data count `K` (`4..12`, typically `8` or `10`) |
+| 16 | 12 | `uint16[6]` | `ch_scores` | Airtime + BSS Load interference scores `[Ch1+, Ch6+, Ch6-, Ch11-, Ch12-, Ch13-]` (`0..10200`, lower=cleaner) |
+| 28 | 8 | `struct` | `caps` | `chip_model`, `espnow_ver`, `max_mtu`, `cap_flags` (`bit0=HT40`, `bit1=11AX_HE`, `bit2=5GHZ`, `bit3=LR`, `bit4=RTT_PROBE`, `bit5=FEC`) |
+| 36 | 1 | `uint8` | `max_burst_drop` | Max consecutive drop burst in window |
+| 37 | 1 | `uint8` | `rec_fec_k` | Recommended FEC block data count `K` (`4..12`) |
+| 38 | 2 | `uint16` | `rx_fec_recov` | Data packets recovered by FEC in last 500 ms window (`FEEDBACK`) |
 
 ### 2.2 Video Control Packet (`vid_ctrl_pkt_t`)
 
@@ -45,32 +46,35 @@ Used for rendezvous handshake (`HELLO` / `HELLO_ACK` on Ch 11 at 6 Mbps 11g), pe
 | 4 | 1 | `uint8` | `msg_type` | `1=HELLO`, `2=HELLO_ACK`, `3=FEEDBACK`, `4=CH_SWITCH`, `5=DIAG` (test-only `vid_diag_pkt_t`) |
 | 5 | 1 | `uint8` | `primary_ch` | `HELLO`: optional TX fixed channel (`0`=auto, `1..13`=JP fixed); `HELLO_ACK`: agreed primary channel (`1..13`) |
 | 6 | 1 | `uint8` | `second_ch` | Secondary channel offset |
-| 7 | 1 | `uint8` | `agreed_rung` | Initial rate ladder index (`0..8`) |
+| 7 | 1 | `uint8` | `agreed_rung` | Initial rate ladder index (`0..12`) |
 | 8 | 1 | `int8` | `tx_pwr_qdbm` | TX power in `0.25 dBm` units |
 | 9 | 1 | `int8` | `measured_rssi` | RX RSSI (dBm) |
 | 10 | 1 | `int8` | `noise_floor` | RX noise floor (dBm) |
 | 11 | 1 | `uint8` | `agreed_bw` | `WIFI_BW_HT20` or `WIFI_BW_HT40` (derived from `agreed_rung`) |
-| 12 | 8 | `uint16[4]` | `ch_scores` | Dual-end channel scores |
-| 20 | 2 | `uint16` | `rx_fps_x10` | Live RX FPS * 10 |
-| 22 | 2 | `uint16` | `rx_fec_recovered` | FEC-recovered chunks in last 500 ms window |
-| 24 | 2 | `uint16` | `rx_frames_dropped` | Incomplete frames dropped in last 500 ms window |
-| 26 | 2 | `uint16` | `rx_reasm_p95_ms` | 95th percentile RX frame reassembly latency (ms) over a 2.0 s rolling window (`>= 8` frames; `0` if insufficient samples) |
+| 12 | 12 | `uint16[6]` | `ch_scores` | Dual-end scores `[Ch1+, Ch6+, Ch6-, Ch11-, Ch12-, Ch13-]` |
+| 24 | 2 | `uint16` | `rx_fps_x10` | Live RX FPS * 10 |
+| 26 | 2 | `uint16` | `rx_fec_recovered` | FEC-recovered chunks in last 500 ms window |
+| 28 | 2 | `uint16` | `rx_frames_dropped` | Incomplete frames dropped in last 500 ms window |
+| 30 | 2 | `uint16` | `rx_reasm_p95_ms` | 95th percentile RX frame reassembly latency (ms) over a 2.0 s rolling window (`>= 8` frames; `0` if insufficient samples) |
+| 32 | 2 | `uint16` | `rx_chunks_ok` | Data chunks received on-air in last 500 ms (for broadcast PER) |
+| 34 | 2 | `uint16` | `rx_chunks_lost` | Missing data chunks detected by RX in last 500 ms |
+| 36 | 1 | `uint8` | `fb_flags` | `VID_FB_FLAG_RECORDING` (`bit0`: RX flash recording active) |
 
 ### 2.2.0 Automatic Channel Selection (Promiscuous Airtime + 802.11e/k BSS Load IE)
 
-When `CONFIG_FIXED_CHANNEL == 0`, both `esp32-p2p-bench` and `espnow-live-video` measure real channel occupancy on ESP32-S3 (802.11n) and ESP32-C6 (802.11ax) before exchanging `HELLO.ch_scores[4]`:
+When `CONFIG_FIXED_CHANNEL == 0`, both `esp32-p2p-bench` and `espnow-live-video` measure real channel occupancy on ESP32-S3 (802.11n) and ESP32-C6 (802.11ax) before exchanging `HELLO.ch_scores[6]`:
 
-- **Measurement budget**: `4` HT40 candidates (`[Ch1+, Ch6+, Ch6-, Ch11-]`) × `150 ms` promiscuous dwell = **`600 ms` per node** (`> 1` beacon interval of `102.4 ms`, `~0.6–1.2 s` total wall-clock across TX+RX). Promiscuous mode is disabled cleanly before Rendezvous Ch 11.
+- **Measurement budget**: **`2` interleaved passes** × **`6` JP HT40 candidates** (`[Ch1+, Ch6+, Ch6-, Ch11-, Ch12-, Ch13-]`, zero Ch 12/13 band-edge penalty) × `120 ms` promiscuous dwell = **`1,440 ms` per node** (`240 ms/ch`, passes separated by `~720 ms` to catch bursty CCA congestion and multiple `102.4 ms` beacon intervals). Promiscuous mode is disabled cleanly before Rendezvous Ch 11.
 - **Virtual-carrier-sense airtime (`chan_airtime_on_frame`)**: For each valid MGMT/CTRL/DATA frame (`rx_state == 0`), computes PPDU air time (`sig_len` + PHY rate) plus bounded 802.11 MAC `Duration/ID` NAV (`<= 6000 µs`, bit15=0), merged via an interval-union watermark (`busy_until_us`) so overlapping TXOP/ACK frames are never double-counted.
 - **802.11e/k BSS Load IE fusion**: Parses Element ID `11` (`len=5`, `channel_utilization 0..255`) from Beacons/Probe Responses, weighted by AP RSSI (`100%` at `>= -70 dBm`, linear taper to `0%` at `<= -85 dBm`) to capture hidden-node / non-Wi-Fi CCA load.
-- **Score encoding (`HELLO.ch_scores[4]`, wire-compatible)**: `score = max(promisc_busy_pm, bss_load_pm) * 10 + min(200, rssi_tiebreak)` (`0..10200`, 100 pts per 1% busy, RSSI capped at 200 pts strictly as a clean-channel tie-breaker). Reuses the existing `uint16_t ch_scores[4]` wire field with zero protocol breakage against legacy firmware.
+- **Score encoding (`HELLO.ch_scores[6]`)**: `score = max(promisc_busy_pm, bss_load_pm) * 10 + min(200, rssi_tiebreak)` (`0..10200`, 100 pts per 1% busy, RSSI capped at 200 pts strictly as a clean-channel tie-breaker), blended across the 2 passes via `chan_airtime_combine_passes()`.
 
 ### 2.2.1 Manual Fixed Channel (`CONFIG_FIXED_CHANNEL`) & Deterministic HT40 Secondary
 
 Both `esp32-p2p-bench` and `espnow-live-video` configure Wi-Fi country code `JP` (`schan=1, nchan=13, WIFI_COUNTRY_POLICY_MANUAL`) at startup and expose `CONFIG_FIXED_CHANNEL` (`0..13`, default `0` = auto scan):
 
 - **Rendezvous preserved**: Both nodes always meet on Rendezvous Ch 11 (`HELLO` / `HELLO_ACK`) so mixed fixed/auto peers still discover each other. Nodes with `CONFIG_FIXED_CHANNEL > 0` skip the active channel scan.
-- **Precedence (`chan_select_resolve`)**: (1) RX `CONFIG_FIXED_CHANNEL` (`1..13`) takes precedence as negotiation authority (if TX also requested a different fixed channel, RX wins and both sides log a mismatch warning rather than deadlocking); (2) if RX is `0` (auto) and TX `HELLO.primary_ch` is `1..13`, RX honors TX's fixed channel; (3) if both are `0`, joint scan scores (`tx_scores + rx_scores`) select from `[Ch1+, Ch6+, Ch6-, Ch11-]`. Legacy TX firmware sends `HELLO.primary_ch = 0` (backward-compatible).
+- **Precedence (`chan_select_resolve`)**: (1) RX `CONFIG_FIXED_CHANNEL` (`1..13`) takes precedence as negotiation authority (if TX also requested a different fixed channel, RX wins and both sides log a mismatch warning rather than deadlocking); (2) if RX is `0` (auto) and TX `HELLO.primary_ch` is `1..13`, RX honors TX's fixed channel; (3) if both are `0`, joint scan scores (`tx_scores + rx_scores`) select from `[Ch1+, Ch6+, Ch6-, Ch11-, Ch12-, Ch13-]`. Legacy TX firmware sends `HELLO.primary_ch = 0` (backward-compatible).
 - **Deterministic HT40 secondary channel**: When `use_ht40 == true`, `Ch 1..7` always use `WIFI_SECOND_CHAN_ABOVE` (`+4`, secondary `5..11`) and `Ch 8..13` always use `WIFI_SECOND_CHAN_BELOW` (`-4`, secondary `4..9`), keeping all 40 MHz channels strictly inside JP `1..13`. When `use_ht40 == false` (HT20), secondary is `WIFI_SECOND_CHAN_NONE`.
 
 ### 2.3 Benchmark Non-Draining Isolated Control RTT Probe (`fast_rtt_pkt_t`)
@@ -110,13 +114,15 @@ Header size: **24 bytes** (`VID_CHUNK_PAYLOAD_MAX = 1470 - 24 = 1446` bytes).
 | 16 | 2 | `uint16` | `chunk_idx` | Data chunk `0..total_chunks-1`, or `(block_id << 2) | parity_idx` |
 | 18 | 2 | `uint16` | `total_chunks` | Total data chunks in this frame |
 | 20 | 1 | `uint8` | `fec_k` | Data packets per FEC block (`4..12`, default `8`, `0` = FEC off; RX enforces `<= 16`) |
-| 21 | 1 | `uint8` | `fec_m` | Parity packets per FEC block (`0..2`) |
-| 22 | 1 | `uint8` | `flags` | `bit0`: parity packet, `bit1`: parity index (`0=P0`, `1=P1`) |
+| 21 | 1 | `uint8` | `fec_m` | Parity packets per FEC block (`0..4`) |
+| 22 | 1 | `uint8` | `flags` | `bit0`: `VID_FLAG_PARITY`, `bit1`: `VID_FLAG_PARITY_P1` (legacy `RS(K,2)`), `bit2`: `VID_FLAG_RS4` (Cauchy `RS(K,M)`, `pidx = chunk_idx & 0x3`) |
 | 23 | 1 | `uint8` | `reserved` | Reserved for future `hop_count/ttl` or crypto flags (`0`) |
 
-### 4.1 Systematic GF(2^8) RS(K, 2) Block FEC
+### 4.1 Systematic GF(2^8) Cauchy RS(K, M) Block FEC (`M <= 4`, Interleave `D = 2`)
 
-Each video frame's `total_chunks` data chunks are partitioned into contiguous blocks of at most `K` chunks (`K` configurable `4..12`, default `8+2`; RX supports up to `FEC_RS2_MAX_K = 16`). For a block containing $k \le K$ data packets $D_0, \dots, D_{k-1}$ (zero-padded to `VID_CHUNK_PAYLOAD_MAX` for parity calculation):
+`fec_rs2.h` / `fec_rs2.c` implements both legacy `RS(K, 2)` (`FEC_RS2_MAX_M = 2`) and general systematic Cauchy `RS(K, M)` over `GF(2^8)` (`0x11D`) up to **`FEC_RS_MAX_K = 16`, `FEC_RS_MAX_M = 4`** (`VID_FLAG_RS4`, `pidx = chunk_idx & 0x3`), with inter-block interleaving depth **`D = 2`** (recovering up to `2*M` consecutive burst drops; adaptive `fec_adapt` scales between `RS(12, 1) D=1` / bypass and `RS(8, 4) D=2`).
+
+For legacy `RS(K, 2)` (`VID_FLAG_RS4 = 0`), each video frame's `total_chunks` data chunks are partitioned into contiguous blocks of at most `K` chunks (`K` configurable `4..12`; RX supports up to `FEC_RS2_MAX_K = 16`). For a block containing $k \le K$ data packets $D_0, \dots, D_{k-1}$ (zero-padded to `VID_CHUNK_PAYLOAD_MAX` for parity calculation):
 
 - **Parity 0 (`P0`, XOR)**:
   $$P_0 = \bigoplus_{i=0}^{k-1} D_i$$
@@ -152,19 +158,23 @@ Header size: **24 bytes** sent from the ESP32-C6 RX bridge to `viewer.py` (which
 
 ## 6. Adaptive MCS & HT20/HT40 Control
 
-### 6.1 Rate Ladder
+### 6.1 Rate Ladder (13-Rung LGI-First, `RATE_CTRL_LADDER_LEN = 13`)
 
 | Rung | Name | Mode | PHY Rate | Air Time (`pkt_us`) | TX Watermark (`hi/lo`) | Queue-Aware RTT Ref (`hi*pkt_us + 2000`) | Min SNR (dB) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 0 | `HT20 MCS0` | HT20 | MCS0 LGI (6.5M) | 2300 | 4 / 2 | 11200 µs | 0 |
-| 1 | `HT20 MCS1` | HT20 | MCS1 LGI (13.0M) | 1350 | 8 / 3 | 12800 µs | 8 |
-| 2 | `HT20 MCS2` | HT20 | MCS2 LGI (19.5M) | 1050 | 8 / 3 | 10400 µs | 12 |
-| 3 | `HT20 MCS3` | HT20 | MCS3 LGI (26.0M) | 850 | 16 / 6 | 15600 µs | 16 |
-| 4 | `HT20 MCS4` | HT20 | MCS4 LGI (39.0M) | 700 | 16 / 6 | 13200 µs | 21 |
-| 5 | `HT20 MCS5` | HT20 | MCS5 LGI (52.0M) | 600 | 16 / 6 | 11600 µs | 26 |
-| 6 | `HT20 MCS7S` | HT20 | MCS7 SGI (72.2M) | 520 | 16 / 6 | 10320 µs | 31 |
-| 7 | `HT40 MCS5` | HT40 | MCS5 LGI (108M) | 460 | 16 / 6 | 9360 µs | 35 |
-| 8 | `HT40 MCS7S` | HT40 | MCS7 SGI (150M) | 420 | 16 / 6 | 8720 µs | 38 |
+| 0 | `HT20 MCS0L` | HT20 | MCS0 LGI (6.5M) | 2300 | 4 / 2 | 11200 µs | 0 |
+| 1 | `HT20 MCS1L` | HT20 | MCS1 LGI (13.0M) | 1350 | 8 / 4 | 12800 µs | 8 |
+| 2 | `HT20 MCS2L` | HT20 | MCS2 LGI (19.5M) | 1050 | 8 / 4 | 10400 µs | 12 |
+| 3 | `HT20 MCS3L` | HT20 | MCS3 LGI (26.0M) | 850 | 16 / 8 | 15600 µs | 16 |
+| 4 | `HT20 MCS4L` | HT20 | MCS4 LGI (39.0M) | 700 | 16 / 8 | 13200 µs | 20 |
+| 5 | `HT20 MCS5L` | HT20 | MCS5 LGI (52.0M) | 600 | 16 / 8 | 11600 µs | 24 |
+| 6 | `HT20 MCS6L` | HT20 | MCS6 LGI (58.5M) | 550 | 16 / 8 | 10800 µs | 26 |
+| 7 | `HT20 MCS7L` | HT20 | MCS7 LGI (65.0M) | 510 | 16 / 8 | 10160 µs | 28 |
+| 8 | `HT40 MCS4L` | HT40 | MCS4 LGI (81.0M) | 460 | 20 / 12 | 11200 µs | 29 |
+| 9 | `HT40 MCS5L` | HT40 | MCS5 LGI (108.0M) | 410 | 20 / 12 | 10200 µs | 33 |
+| 10 | `HT40 MCS6L` | HT40 | MCS6 LGI (121.5M) | 380 | 20 / 12 | 9600 µs | 38 |
+| 11 | `HT40 MCS7L` | HT40 | MCS7 LGI (135.0M) | 350 | 20 / 12 | 9000 µs | 42 |
+| 12 | `HT40 MCS7S` | HT40 | MCS7 SGI (150.0M) | 320 | 20 / 12 | 8400 µs | 46 |
 
 ### 6.2 Fast-Down / Slow-Up Hysteresis Policy
 
@@ -185,7 +195,7 @@ Evaluated every **500 ms** epoch using a rolling time window for latency percent
   - Initial `agreed_bw` is always derived directly from `rate_ctrl_rung_is_ht40(agreed_rung)` so `agreed_bw` and `agreed_rung` never disagree.
   - **Probe-failure fast revert & exponential backoff**: If the single epoch immediately following `SLOW_UP` / `BW_UP` fails (`PER >= 15%`, corroborated `rtt_bloat`, or `snr_below`), TX reverts **only 1 rung** back to the known-good rung (never `-2` overshoot to `MCS0`), restores pre-probe OLLA (`olla_cdb`, clamped to `-10 dB` floor) so the failed probe does not poison the healthy rung, and applies per-rung exponential probe cooldown (`8 -> 16 -> 32` epochs = `4s -> 8s -> 16s`; cleared as soon as the target rung survives its first probe epoch). Mid-stream rung changes call `esp_now_set_peer_rate_config()` directly without `esp_now_mod_peer()`.
   - **Initial HT40 session** (`agreed_bw == WIFI_BW_HT40`, initial SNR `>= 35 dB`): because an 802.11n HT40 RX listens on both its primary 20 MHz channel and the combined 40 MHz channel, TX keeps its interface at `WIFI_BW_HT40` and switches per-peer `phymode` (`HT40 <-> HT20`) via `esp_now_set_peer_rate_config()` without mid-stream radio reconfiguration glitches, stepping down (`BW_HT20_DOWN`) on genuine loss and back up (`BW_HT40_UP`) once clean.
-  - **Initial HT20 session** (`agreed_bw == WIFI_BW_HT20`, initial SNR `< 44 dB` (starting at `HT20 MCS0..MCS2`), e.g. 5 m ceramic-antenna links at `24–30 dB` HELLO SNR): both TX and RX configure narrow 20 MHz bandwidth (+3 dB RX noise-floor margin and adjacent-channel interference rejection). TX caps `max_rung = 6` (`HT20 MCS7S`) and `BW_HT40_UP` is intentionally unreachable for the lifetime of that session (promoting to HT40 requires a re-handshake).
+  - **Initial HT20 session** (`agreed_bw == WIFI_BW_HT20`, initial SNR `< 44 dB` (starting at `HT20 MCS0..MCS2`), e.g. 5 m ceramic-antenna links at `24–30 dB` HELLO SNR): both TX and RX configure narrow 20 MHz bandwidth (+3 dB RX noise-floor margin and adjacent-channel interference rejection). TX caps `max_rung = 7` (`RATE_CTRL_MAX_HT20_RUNG`, `HT20 MCS7L`) and `BW_HT40_UP` is intentionally unreachable for the lifetime of that session (promoting to HT40 requires a re-handshake).
 
 ## 7. Video Adaptive TX Pacing, Stale-Frame Drop & Dynamic Quality
 
@@ -256,7 +266,48 @@ Used by both `esp32-p2p-bench` (symmetric TX ↔ RX) and `espnow-live-video` (C6
 | 30 | 2 | `uint16` | `vid_cfg_packed` | `0` on bench. Video TX: `bit15=valid`, `bit14=fps_in_sleep_field`, `bit13=tx_sleep_enabled`, `bit12=tx_stopped`, `[11:8]=fb(1..6)`, `[7:2]=q(4..63)`, `[1:0]=res(0..2)` |
 | 32 | 4 | `uint32` | `crc32` | IEEE 802.3 CRC-32 over bytes `0..31` |
 
-## 9. Distance-Sweep CSV Telemetry Format
+### 8.3 Authenticated v2 Envelopes (`remote_cfg_auth_req_t` 44 B / `remote_cfg_auth_ack_t` 60 B)
+
+When `mega_auth` is enabled (`CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` set), `version` is `2` (`REMOTE_CFG_VERSION_AUTH`) and a 24-byte trailer (`8 B` LE nonce + `16 B` truncated HMAC-SHA256) is appended:
+
+- **Nonce construction (`rt_cfg_init_auth_from_kconfig`):** On each boot, a 32-bit `auth_epoch` counter in NVS (`mega_cfg/auth_epoch`) is incremented and placed in the upper 32 bits of `tx_nonce = ((uint64_t)epoch) << 32`. Each transmitted request increments the lower counter via `mega_auth_next_nonce()`, guaranteeing strictly monotonic nonces across reboots for the receiver's 64-entry sliding anti-replay window.
+- **`remote_cfg_auth_req_t` (44 bytes):** `[0..19]` `remote_cfg_req_t` (`version = 2`) | `[20..27]` `uint64 nonce` (LE) | `[28..43]` `tag[16]` = `HMAC-SHA256(psk, "RCFG-REQ\0" || req[0..19] || nonce[0..7])[0..16]`.
+- **`remote_cfg_auth_ack_t` (60 bytes):** `[0..35]` `remote_cfg_ack_t` (`version = 2`) | `[36..43]` `uint64 nonce` (echoed request nonce, LE) | `[44..59]` `tag[16]` = `HMAC-SHA256(psk, "RCFG-ACK\0" || ack[0..35] || nonce[0..7])[0..16]`.
+
+## 9. Wireless OTA Wire Protocol (`OTB1` Serial Framing & `OTA1` RF Packets)
+
+Implemented in `ota_proto.h`, `ota_mgr.c`, `ota_service.c`, and `tools/ota_push.py`. All multi-byte fields are little-endian packed.
+
+### 9.1 Host Binary Serial Framing (`OTB1`, `ota bpush`)
+
+Entered via text console command `ota bpush <size> <chip_id> <sha256_hex> [win]` (reply: `OTA_HOST_BREADY <chunk_sz> <eff_win>`), then raw binary frames with a **16-byte header (`espnow_ota_bin_hdr_t`)**:
+
+| Offset | Size | Type | Field | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| 0 | 4 | `uint32` | `magic` | `0x3142544F` (`"OTB1"` LE) |
+| 4 | 1 | `uint8` | `op` | `1=DATA`, `2=COMMIT`, `3=ABORT` |
+| 5 | 1 | `uint8` | `flags` | `0` |
+| 6 | 2 | `uint16` | `payload_len` | `<= 1440` (`DATA`), `0` (`COMMIT`/`ABORT`) |
+| 8 | 4 | `uint32` | `seq` | Chunk sequence number (`DATA`) |
+| 12 | 4 | `uint32` | `crc32` | IEEE 802.3 CRC-32 of `payload[0..payload_len]` |
+
+Raw `payload[0..payload_len]` immediately follows the 16-byte header. Console always returns to text mode on `COMMIT` (`OTA_HOST_DONE`), `ABORT`, error, or inactivity timeout.
+
+### 9.2 Over-the-Air ESP-NOW OTA Packets (`OTA1`, magic `0x4F544131`)
+
+| Message | `msg_type` | Base Size | Signed Size | Key Fields |
+| :--- | :---: | :---: | :---: | :--- |
+| `OTA_BEGIN` (`espnow_ota_begin_pkt_t`) | `1` | `84 B` | `108 B` | `window_size` (`1..16`), `reserved[0]` (`bit0=AUTH`), `chip_id`, `chunk_size` (`<=1440`), `image_size`, `total_chunks`, `sha256[32]`, `version[32]` |
+| `OTA_DATA` (`espnow_ota_data_pkt_t`) | `2` | `20 + len` (`<=1460 B`) | *(no per-chunk HMAC)* | `payload_len` (`<=1440`), `seq`, `offset`, `crc32`, `payload[]` |
+| `OTA_ACK` (`espnow_ota_ack_pkt_t`) | `3` | `20 B` | `44 B` | `status` (`0=OK`, `1=RETRY`, `2=REJECT`), `err_code` (`0..8`), `reserved` (`bit0=AUTH`), `seq`, `next_offset`, `sack_mask`, `rx_free` |
+| `OTA_COMMIT` (`espnow_ota_commit_pkt_t`) | `4` | `44 B` | `68 B` | `reserved[0]` (`bit0=AUTH`), `image_size`, `sha256[32]` |
+| `OTA_ABORT` (`espnow_ota_ack_pkt_t`) | `5` | `20 B` | `44 B` | `reserved` (`bit0=AUTH`) |
+
+- **AIMD sliding window & flow control (`espnow_ota_tx_win_t`):** Window ceiling `ESPNOW_OTA_WIN_MAX = 16`, RX ring depth `16`, initial `cwnd = min(ESPNOW_OTA_WIN_DEFAULT=8, win_size)` (`tools/ota_push.py` requests `12` by default). Effective window is `min(cwnd, win_size, max(1, rx_free))`. Slow-start grows `cwnd += 1` per `cwnd` retired chunks below `ssthresh`, additive avoidance grows `+1` per `2*cwnd` at/above `ssthresh`; NACK/RTO (`250 ms` RTO, `15 ms` NACK gap, max `12` retries) halves `cwnd` at most once per loss recovery epoch.
+- **Auth trailers (`mega_auth`):** Control frames (`BEGIN`, `COMMIT`, `ABORT`, `ACK`) set `ESPNOW_OTA_FLAG_AUTH` (`0x01`) in `reserved` and append `24 B` (`8 B` LE nonce + `16 B` truncated HMAC-SHA256) with domain separation `"OTA1-BEGIN"`, `"OTA1-COMMIT"`, `"OTA1-ABORT"`, and `"OTA1-ACK"`. Because `BEGIN` and `COMMIT` bind `image_size` + `sha256` + `nonce`, the entire firmware image is cryptographically authenticated with zero per-chunk HMAC overhead on `OTA_DATA`.
+- **Flash staging & smart pre-erase (`ota_mgr.c`):** RX stages writes in `16 KB` DRAM (`ESPNOW_OTA_WRITE_BUF_SZ`) and skips already-`0xFF` `64 KB` blocks during `OTA_BEGIN` and post-confirm inactive-slot pre-erase (first `1 MB`, disabled if flash encryption is active or `ota_mgr_set_preerase_enabled(false)` is called).
+
+## 10. Distance-Sweep CSV Telemetry Format
 
 `esp32-p2p-bench` emits a machine-parseable line every 500 ms (where `rtt_p50_us`, `rtt_p95_us`, `rtt_p99_us` are the 2.0 s rolling Control RTT percentiles, and `probe_ok`/`probe_fail` are per-epoch probe completions):
 
@@ -266,7 +317,7 @@ CSV,<uptime_ms>,<ch>,<bw>,<mcs_name>,<goodput_mbps>,<ok>,<fail>,<per_pct>,<rtt_p
 
 Captured and aggregated by `tools/distance_sweep.py` (which accepts both 16-column legacy and 18-column v2 CSV rows).
 
-## 10. ESP32-C6 Hardware Debug Statistics (Debug Only)
+## 11. ESP32-C6 Hardware Debug Statistics (Debug Only)
 
 Both `esp32-p2p-bench` (`CONFIG_BENCH_HW_STATS_DEBUG`) and `espnow-live-video` (`CONFIG_VIDEO_HW_STATS_DEBUG`) select `CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG` in `espnow_mega_core` (**disabled by default**) using ESP-IDF v5.4's `esp_wifi_he_private.h`:
 
