@@ -772,7 +772,14 @@ esp_err_t ota_mgr_tx_begin_ex(ota_mgr_tx_state_t *st,
         portENTER_CRITICAL(&s_tx_ack_mux);
         st->got_ack = false;
         portEXIT_CRITICAL(&s_tx_ack_mux);
-        esp_now_send(peer_mac, begin_wire, begin_len);
+        esp_err_t serr = esp_now_send(peer_mac, begin_wire, begin_len);
+        if (serr != ESP_OK) {
+            ESP_LOGE(TAG, "OTA BEGIN esp_now_send failed (attempt %d/3): %s",
+                     attempt + 1, esp_err_to_name(serr));
+            st->active = false;
+            tx_cleanup_window(st);
+            return serr;
+        }
         if (wait_for_ota_ack(st, 0U, 5000U, &ack) == ESP_OK) {
             if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_REJECT) {
                 ESP_LOGE(TAG, "OTA BEGIN rejected by peer: err=%s",

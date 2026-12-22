@@ -28,6 +28,7 @@ bool ota_service_is_ota_frame(const uint8_t *data, int len, uint8_t *msg_type_ou
 #include "esp_log.h"
 #include "esp_now.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_wifi.h"
 #include "soc/soc_caps.h"
 #if SOC_USB_SERIAL_JTAG_SUPPORTED
@@ -221,7 +222,12 @@ static void ota_svc_trigger_send(void) {
         ESP_LOGW(OTA_SVC_TAG, "OTA TX already in progress");
         return;
     }
-    xTaskCreate(ota_svc_tx_task, "ota_tx", 8192, NULL, 5, NULL);
+    BaseType_t rc_tx = xTaskCreate(ota_svc_tx_task, "ota_tx", 8192, NULL, 5, NULL);
+    if (rc_tx != pdPASS) {
+        ESP_LOGE(OTA_SVC_TAG, "FATAL: ota_tx task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
+                 (int)rc_tx, (unsigned long)esp_get_free_heap_size(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    }
 }
 
 static void ota_svc_abort_tx(void) {
@@ -325,7 +331,13 @@ void ota_service_start(const ota_service_cfg_t *cfg) {
         s_started = true;
     }
     if (s_cfg.enable_rx && !s_ota_rx_task) {
-        xTaskCreate(ota_svc_rx_worker_task, "ota_rx", 6144, NULL, 5, &s_ota_rx_task);
+        BaseType_t rc_rx = xTaskCreate(ota_svc_rx_worker_task, "ota_rx", 6144, NULL, 5, &s_ota_rx_task);
+        if (rc_rx != pdPASS) {
+            s_ota_rx_task = NULL;
+            ESP_LOGE(OTA_SVC_TAG, "FATAL: ota_rx task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
+                     (int)rc_rx, (unsigned long)esp_get_free_heap_size(),
+                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        }
     }
     if (s_cfg.enable_tx) {
         rt_cfg_console_set_ota_hooks(ota_svc_trigger_send, ota_svc_abort_tx);

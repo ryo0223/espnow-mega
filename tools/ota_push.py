@@ -196,6 +196,13 @@ def _wait_for_host_reply(
             continue
         parsed = parse_host_response(line)
         if parsed is not None:
+            if parsed[0] == "OTA_HOST_INFO":
+                recent_logs.append(line)
+                if len(recent_logs) > 6:
+                    recent_logs.pop(0)
+                if verbose:
+                    print(f"  [dev] {line}")
+                continue
             return parsed
         if line and not line.startswith("CSV,"):
             recent_logs.append(line)
@@ -210,7 +217,7 @@ def push_firmware_binary(
     image_bytes: bytes,
     chip_id_override: Optional[int] = None,
     window: int = DEFAULT_WINDOW,
-    begin_timeout_s: float = 15.0,
+    begin_timeout_s: float = 18.0,
     chunk_timeout_s: float = 10.0,
     commit_timeout_s: float = 20.0,
     progress_cb: Optional[Callable[[int, int, int, int], None]] = None,
@@ -277,6 +284,10 @@ def push_firmware_binary(
                 break
             parsed = parse_host_response(line)
             if parsed is not None:
+                if parsed[0] == "OTA_HOST_INFO":
+                    if verbose:
+                        print(f"  [dev] {line}")
+                    continue
                 handle_reply(parsed[0], parsed[1])
             elif verbose and line and not line.startswith("CSV,"):
                 print(f"  [dev] {line}")
@@ -324,7 +335,7 @@ def push_firmware(
     transport,
     image_bytes: bytes,
     chip_id_override: Optional[int] = None,
-    begin_timeout_s: float = 15.0,
+    begin_timeout_s: float = 18.0,
     chunk_timeout_s: float = 8.0,
     commit_timeout_s: float = 20.0,
     progress_cb: Optional[Callable[[int, int, int, int], None]] = None,

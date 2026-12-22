@@ -192,6 +192,10 @@ def test_parse_host_response() -> None:
         "OTA_HOST_ERR",
         ("BEGIN_0x103",),
     )
+    assert ota_push.parse_host_response("OTA_HOST_INFO BEGIN size=903008 chip=9 win=12") == (
+        "OTA_HOST_INFO",
+        ("BEGIN", "size=903008", "chip=9", "win=12"),
+    )
 
 
 def test_push_firmware_binary_pipelined() -> None:
@@ -273,6 +277,35 @@ def test_real_bins_if_present() -> None:
         if p.is_file():
             info = ota_push.inspect_firmware_bytes(p.read_bytes())
             assert info.chip_id == expected_chip, f"{rel}: got 0x{info.chip_id:04X}"
+
+
+def test_push_firmware_info_and_fast_err() -> None:
+    img = make_fake_esp_image(600, chip_id=0x0009)
+
+    class InfoThenErrDevice:
+        def __init__(self):
+            self.lines = deque([
+                "OTA_HOST_INFO BEGIN size=600 chip=9 win=12",
+                "OTA_HOST_ERR BEGIN_0x3002",
+            ])
+            self.bin_sent = 0
+
+        def write_line(self, line: str) -> None:
+            pass
+
+        def write_bytes(self, data: bytes) -> None:
+            self.bin_sent += len(data)
+
+        def read_line(self, timeout_s: float):
+            return self.lines.popleft() if self.lines else None
+
+    dev = InfoThenErrDevice()
+    try:
+        ota_push.push_firmware_binary(dev, img, begin_timeout_s=1.0)
+        raise AssertionError("Expected fast OtaPushError after OTA_HOST_INFO")
+    except ota_push.OtaPushError as exc:
+        assert "BEGIN_0x3002" in str(exc), str(exc)
+    assert dev.bin_sent == 0
 
 
 def test_open_serial_safe_atomic_dtr_rts() -> None:
@@ -384,6 +417,7 @@ def main() -> None:
     test_push_firmware_binary_error_sends_abort()
     test_push_firmware_legacy_b64()
     test_push_firmware_timeout_tail()
+    test_push_firmware_info_and_fast_err()
     test_real_bins_if_present()
     print("ALL OTA_PUSH HOST UPLOADER UNIT TESTS PASSED")
 
