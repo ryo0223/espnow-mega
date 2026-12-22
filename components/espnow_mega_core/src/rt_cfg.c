@@ -786,6 +786,7 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "sdkconfig.h"
@@ -814,7 +815,13 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
 #endif
 
 static const char *RT_CFG_TAG = "rt_cfg";
-static bool          s_console_started = false;
+static volatile bool s_console_started = false;
+static volatile bool s_ota_bpush_pending = false;
+static portMUX_TYPE  s_ota_bpush_mux     = portMUX_INITIALIZER_UNLOCKED;
+static bool          s_ota_bpush_done    = false;
+static esp_err_t     s_ota_bpush_err     = ESP_OK;
+static uint16_t      s_ota_bpush_chunk_sz = 0U;
+static uint8_t       s_ota_bpush_eff_win  = 0U;
 static uint8_t       s_kconfig_default = 0U;
 static uint8_t       s_active_fixed_ch = 0U;
 static bool          s_bench_cfg_enabled = false;
@@ -1219,18 +1226,22 @@ int64_t rt_cfg_last_activity_us(void) {
     return s_last_console_us;
 }
 
-static void rt_cfg_write_host(const char *buf, size_t len) {
+static int rt_cfg_write_host(const char *buf, size_t len) {
     if (!buf || len == 0U) {
-        return;
+        return 0;
     }
 #if RT_CFG_POLL_USB_JTAG_LL
     if (usb_serial_jtag_is_driver_installed()) {
-        usb_serial_jtag_write_bytes(buf, len, pdMS_TO_TICKS(200));
-        return;
+        int written = usb_serial_jtag_write_bytes(buf, len, pdMS_TO_TICKS(200));
+        if (written < (int)len) {
+            ESP_LOGW(RT_CFG_TAG, "USB-Serial/JTAG short write (%d/%u)", written, (unsigned)len);
+        }
+        return written;
     }
 #endif
-    fwrite(buf, 1, len, stdout);
+    size_t written = fwrite(buf, 1, len, stdout);
     fflush(stdout);
+    return (int)written;
 }
 
 static void rt_cfg_host_reply(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -1544,15 +1555,26 @@ static void rt_cfg_handle_line(const char *line) {
                 rt_cfg_host_reply("\nOTA_HOST_ERR NO_BPUSH_HOOK\n");
                 return;
             }
+            if (s_ota_bpush_pending || s_ota_bpush_done || s_ota_push_active || s_ota_bin_mode) {
+                rt_cfg_host_reply("\nOTA_HOST_ERR BUSY\n");
+                return;
+            }
             uint16_t chunk_sz = ESPNOW_OTA_HOST_CHUNK;
             uint8_t eff_win = ESPNOW_OTA_WIN_DEFAULT;
+            portENTER_CRITICAL(&s_ota_bpush_mux);
+            s_ota_bpush_done = false;
+            s_ota_bpush_pending = true;
+            portEXIT_CRITICAL(&s_ota_bpush_mux);
+            rt_cfg_host_reply("\nOTA_HOST_INFO BEGIN size=%lu chip=%u win=%u\n",
+                              (unsigned long)cmd.ota_size, (unsigned)cmd.ota_chip_id,
+                              (unsigned)cmd.ota_window);
             esp_err_t err = s_ota_bpush_begin_cb(cmd.ota_size, cmd.ota_chip_id, cmd.ota_sha256,
                                                  cmd.ota_window, &chunk_sz, &eff_win);
-            if (err == ESP_OK) {
-                s_ota_push_active = true;
-                s_ota_bin_mode = true;
-                rt_cfg_host_reply("\nOTA_HOST_BREADY %u %u\n", (unsigned)chunk_sz, (unsigned)eff_win);
-            } else {
+            if (err != ESP_OK) {
+                portENTER_CRITICAL(&s_ota_bpush_mux);
+                s_ota_bpush_pending = false;
+                s_ota_bpush_done = false;
+                portEXIT_CRITICAL(&s_ota_bpush_mux);
                 s_ota_push_active = false;
                 s_ota_bin_mode = false;
                 rt_cfg_host_reply("\nOTA_HOST_ERR BEGIN_0x%x\n", (unsigned)err);
@@ -2150,6 +2172,35 @@ static void rt_cfg_console_task(void *arg) {
     unsigned empty_spins = 0U;
 
     while (1) {
+        bool bpush_done = false;
+        esp_err_t bpush_err = ESP_OK;
+        uint16_t bpush_chunk_sz = 0U;
+        uint8_t bpush_eff_win = 0U;
+        portENTER_CRITICAL(&s_ota_bpush_mux);
+        if (s_ota_bpush_done) {
+            bpush_done = true;
+            bpush_err = s_ota_bpush_err;
+            bpush_chunk_sz = s_ota_bpush_chunk_sz;
+            bpush_eff_win = s_ota_bpush_eff_win;
+            s_ota_bpush_done = false;
+        }
+        portEXIT_CRITICAL(&s_ota_bpush_mux);
+        if (bpush_done) {
+            if (bpush_err == ESP_OK) {
+                pos = 0U;
+                s_ota_push_active = true;
+                s_ota_bin_mode = true;
+                rt_cfg_host_reply("\nOTA_HOST_BREADY %u %u\n", (unsigned)bpush_chunk_sz, (unsigned)bpush_eff_win);
+                rt_cfg_run_bin_loop(stdin_nonblock);
+                continue;
+            } else {
+                s_ota_push_active = false;
+                s_ota_bin_mode = false;
+                rt_cfg_host_reply("\nOTA_HOST_ERR BEGIN_0x%x\n", (unsigned)bpush_err);
+                continue;
+            }
+        }
+
         if (s_ota_bin_mode) {
             pos = 0U;
             rt_cfg_run_bin_loop(stdin_nonblock);
@@ -2184,13 +2235,13 @@ static void rt_cfg_console_task(void *arg) {
                     line[pos++] = c;
                 }
             }
-        } else if (s_ota_push_active && pos > 0U && empty_spins < 16U) {
-            /* Mid-line USB burst: yield briefly instead of sleeping a full 1 ms tick per 64B packet */
+        } else if (pos > 0U && empty_spins < 16U) {
+            /* Mid-line USB burst (commands or OTA): yield briefly instead of sleeping a full tick per 64B packet */
             empty_spins++;
             taskYIELD();
         } else {
             empty_spins = 0U;
-            vTaskDelay(pdMS_TO_TICKS(s_ota_push_active ? 1 : 50));
+            vTaskDelay(pdMS_TO_TICKS((s_ota_push_active || s_ota_bpush_pending) ? 1 : 20));
         }
     }
 }
@@ -2239,8 +2290,28 @@ void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch) {
     if (s_console_started) {
         return;
     }
-    s_console_started = true;
-    xTaskCreate(rt_cfg_console_task, "rt_cfg_cli", 6144, NULL, 3, NULL);
+    BaseType_t rc = xTaskCreate(rt_cfg_console_task, "rt_cfg_cli", 6144, NULL, 5, NULL);
+    if (rc == pdPASS) {
+        s_console_started = true;
+    } else {
+        ESP_LOGE(RT_CFG_TAG, "FATAL: rt_cfg_cli task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
+                 (int)rc, (unsigned long)esp_get_free_heap_size(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    }
+}
+
+bool rt_cfg_console_is_running(void) {
+    return s_console_started;
+}
+
+void rt_cfg_console_notify_bpush_begin_done(esp_err_t err, uint16_t chunk_sz, uint8_t eff_win) {
+    portENTER_CRITICAL(&s_ota_bpush_mux);
+    s_ota_bpush_err = err;
+    s_ota_bpush_chunk_sz = chunk_sz;
+    s_ota_bpush_eff_win = eff_win;
+    s_ota_bpush_pending = false;
+    s_ota_bpush_done = true;
+    portEXIT_CRITICAL(&s_ota_bpush_mux);
 }
 
 #endif /* ESP_PLATFORM */

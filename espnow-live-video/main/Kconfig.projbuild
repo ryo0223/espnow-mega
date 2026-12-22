@@ -76,13 +76,94 @@ menu "ESP-NOW Live Video Config"
             consecutive burst tolerance up to 2*M packets).
 
     config VIDEO_TX_BROADCAST
-        bool "Use ESP-NOW broadcast (no-ACK) for data+FEC chunks (A/B test mode)"
+        bool "Use ESP-NOW broadcast (no-ACK) for data+FEC chunks (1:1 A/B test mode)"
         default n
         help
             When enabled, TX sends video data and FEC parity chunks to the broadcast
             MAC (FF:FF:FF:FF:FF:FF) with zero 802.11 ACK / retry overhead, relying on
             RS(K,M) FEC + interleaving and RX chunk-loss feedback for rate/FEC control.
             Control packets (HELLO/FEEDBACK/CH_SWITCH) remain unicast.
+
+    config VIDEO_BCAST_MULTI_RX
+        bool "Enable open-loop multi-receiver broadcast mode (1 TX -> N passive RX)"
+        default n
+        help
+            When enabled, TX broadcasts periodic 1 Hz BCAST_BEACON packets and streams
+            FVI2 chunks to FF:FF:FF:FF:FF:FF without waiting for HELLO_ACK and without
+            the >4 s feedback-loss abort. Passive RX nodes join from BCAST_BEACON (or
+            fixed channel) and decode with zero RF feedback transmission. Disabled by
+            default (preserves existing 1:1 unicast and 1:1 broadcast behaviour).
+
+    config VIDEO_BCAST_GROUP_ID
+        int "Broadcast group ID (1..255; 0=RX accept any group)"
+        depends on VIDEO_BCAST_MULTI_RX
+        range 0 255
+        default 1
+        help
+            Group identifier carried in BCAST_BEACON.group_id and FVI2.reserved.
+            On TX, set 1..255 (default 1). On RX, set 1..255 to filter a specific
+            transmitter group, or 0 to accept any broadcast group.
+
+    config VIDEO_BCAST_STREAM_ID
+        int "Broadcast stream ID (1=video; 0=RX accept any stream)"
+        depends on VIDEO_BCAST_MULTI_RX
+        range 0 65535
+        default 1
+        help
+            Stream identifier carried in BCAST_BEACON.stream_id (default 1 = video).
+            On RX, set 0 to accept any stream_id.
+
+    config VIDEO_BCAST_LEADER_FB
+        bool "Designate this RX as broadcast leader (sends unicast FEEDBACK to TX)"
+        depends on VIDEO_ROLE_RX && VIDEO_BCAST_MULTI_RX
+        default n
+        help
+            Default is OFF (passive listen-only RX with zero RF transmission).
+            Enable on at most ONE designated receiver per broadcast group to send
+            unicast FEEDBACK to TX for adaptive rate/FEC/TPC while all other
+            receivers stay completely silent.
+
+    config VIDEO_BCAST_FORCE_HT20
+        bool "Cap broadcast group to HT20 (required when HT20-only RX like ESP32-C3 joins)"
+        depends on VIDEO_ROLE_TX && VIDEO_BCAST_MULTI_RX
+        default n
+        help
+            Caps open-loop broadcast TX to HT20 (max rung 7 = HT20 MCS7L, allow_ht40=false)
+            and advertises bw=HT20 in BCAST_BEACON. Leader feedback cannot promote the
+            group into HT40 while enabled, ensuring HT20-only receivers (such as ESP32-C3)
+            can decode all broadcast frames.
+
+    config VIDEO_BCAST_INIT_RUNG
+        int "Open-loop broadcast TX initial rate ladder rung (0..12)"
+        depends on VIDEO_ROLE_TX && VIDEO_BCAST_MULTI_RX
+        range 0 12
+        default 5
+        help
+            Initial PHY rate rung used by open-loop broadcast TX when no leader
+            feedback is active (e.g. 4=HT20 MCS4L 16-QAM 3/4 for weak onboard-antenna
+            C3 around -70 dBm, 5=HT20 MCS5L, 7=HT20 MCS7L, 9=HT40 MCS5L). Clamped to
+            <=7 when VIDEO_BCAST_FORCE_HT20 is enabled.
+
+    config VIDEO_BCAST_PACE_US
+        int "Broadcast TX base inter-packet pacing (us, 0=unpaced)"
+        depends on VIDEO_TX_BROADCAST || VIDEO_BCAST_MULTI_RX
+        range 0 2000
+        default 600
+        help
+            Base inter-packet pacing interval in microseconds passed to
+            vid_pacing_compute_bcast_us() in broadcast mode (default 600 us:
+            spreads a ~20-chunk 720p frame across ~12 ms inside the 33.3 ms
+            30 FPS budget to prevent single-core RX burst overflow and give
+            D=2 FEC interleaving time diversity; 0 disables pacing).
+
+    config VIDEO_BCAST_HIGH_WM
+        int "Broadcast TX max inflight watermark (2..64)"
+        depends on VIDEO_TX_BROADCAST || VIDEO_BCAST_MULTI_RX
+        range 2 64
+        default 4
+        help
+            Upper inflight packet cap passed to vid_pacing_bcast_watermarks() in
+            broadcast mode (default 4).
 
     config VIDEO_TX_PACING_ADAPTIVE
         bool "Enable adaptive TX packet pacing (0us when clean on MCS4+, paced on loss)"
@@ -124,14 +205,57 @@ menu "ESP-NOW Live Video Config"
             to the 500 ms CAM TX log. Disabled by default (zero overhead when off).
             Removal: delete VIDEO_TX_TIMING_DIAG / VIDEO_RX_NULL_SINK blocks.
 
+    config VIDEO_RX_DEFERRED_FEC
+        bool "Defer RX FEC decode & reassembly off Wi-Fi callback (Rank 1 async)"
+        depends on VIDEO_ROLE_RX
+        default y
+        help
+            Copies incoming FVI2 video chunks into an SPSC ring inside rx_espnow_cb()
+            and notifies a dedicated rx_reasm worker task (prio 7) to perform frame
+            reassembly and Cauchy RS(K,M) FEC recovery, keeping the Wi-Fi task free
+            during bursts. Non-video control/OTA packets remain inline. Falls back to
+            inline processing if ring or task allocation fails.
+
+    config VIDEO_TX_PIPELINE
+        bool "Overlap S3 camera capture (Core 0) with TX/FEC (Core 1) (Rank 2 async)"
+        depends on VIDEO_ROLE_TX && IDF_TARGET_ESP32S3
+        default y
+        help
+            Runs a 1-slot camera capture producer task on Core 0 so esp_camera_fb_get()
+            overlaps with FEC encoding and paced ESP-NOW TX on Core 1 using existing
+            PSRAM frame buffers. Falls back to serial capture if task creation fails.
+
     config VIDEO_RX_NULL_SINK
-        bool "Enable RX Null-Sink mode (skip USB JPEG output, 1s ASCII stats, test only)"
+        bool "Enable RX Null-Sink mode (decode/FEC/account then discard frames, no USB JPEG)"
         depends on VIDEO_ROLE_RX
         default n
         help
-            Bypasses USB-Serial/JTAG JPEG payload writes to remove the ~5.7 Mbps
-            USB CDC bottleneck during RF/camera bottleneck isolation, emitting a
-            1-second ASCII throughput/FPS summary instead. Disabled by default.
+            Decodes, reassembles, and runs Cauchy RS FEC accounting on incoming frames,
+            then discards frame payloads without writing JPEG data to USB-Serial/JTAG.
+            Works on ESP32-C3, ESP32-C6, and ESP32-S3 RX (including headless/disconnected
+            passive broadcast receivers). Emits 1-second ASCII stats when USB is attached
+            and supports 'bstats' console dump. Disabled by default.
+
+    config VIDEO_BCAST_STATS_TX_SEC
+        int "Broadcast RX ESP-NOW stats TX interval (sec, 0=off/strictly silent, 1..10)"
+        depends on VIDEO_ROLE_RX && VIDEO_BCAST_MULTI_RX
+        range 0 10
+        default 0
+        help
+            Optional low-rate (<=1 Hz) BSTS performance stats broadcast over 6 Mbps 11g
+            ESP-NOW so TX and/or a USB-connected RX can log a headless receiver's counters
+            (52 B plain / 76 B signed, ~200 us/pkt = ~0.02% airtime at 1 Hz).
+            Default 0 keeps the receiver strictly silent on RF (zero TX).
+
+    config VIDEO_BCAST_STATS_NVS
+        bool "Persist RX performance stats snapshot to NVS for post-test USB dump ('bstats')"
+        depends on VIDEO_ROLE_RX && (VIDEO_BCAST_MULTI_RX || VIDEO_RX_NULL_SINK)
+        default n
+        help
+            Saves a compact bcast_rx_stats_t snapshot to NVS (mega_cfg/bcast_st) every
+            10 s while receiving and once on link drop so a headless/battery-powered RX
+            can be plugged into USB after the test and read back with 'bstats' even
+            across a power cycle. Zero RF transmission.
 
     config VIDEO_HW_STATS_DEBUG
         bool "Enable ESP32-C6 Wi-Fi HW TX/RX debug statistics (debug only)"

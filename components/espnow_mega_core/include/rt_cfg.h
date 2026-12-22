@@ -245,6 +245,9 @@ void rt_cfg_console_set_custom_cmd_hook(rt_cfg_custom_cmd_cb_t cb);
 /* Load optional control-plane HMAC-SHA256 PSK from Kconfig and bump monotonic NVS boot epoch once per boot. */
 bool rt_cfg_init_auth_from_kconfig(mega_auth_state_t *out);
 void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch);
+bool rt_cfg_console_is_running(void);
+/* Notify console of async OTA_BEGIN completion (emits OTA_HOST_BREADY or OTA_HOST_ERR). */
+void rt_cfg_console_notify_bpush_begin_done(esp_err_t err, uint16_t chunk_sz, uint8_t eff_win);
 #endif
 
 #ifdef __cplusplus

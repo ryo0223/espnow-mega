@@ -43,6 +43,8 @@ bool async_log_ring_pop(async_log_ring_t *r, char *out, size_t out_len) {
 #include <stdarg.h>
 #include <stdio.h>
 #include "esp_log.h"
+#include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -79,8 +81,15 @@ void async_log_start(void) {
     portENTER_CRITICAL(&s_ring_mux);
     async_log_ring_init(&s_ring);
     portEXIT_CRITICAL(&s_ring_mux);
-    s_log_started = true;
-    xTaskCreate(async_log_task, "async_log", 3072, NULL, 2, &s_log_task);
+    BaseType_t rc = xTaskCreate(async_log_task, "async_log", 3072, NULL, 2, &s_log_task);
+    if (rc == pdPASS) {
+        s_log_started = true;
+    } else {
+        s_log_task = NULL;
+        ESP_LOGE("async_log", "FATAL: async_log task create failed (rc=%d, free=%lu B, largest_8bit=%lu B); staying on stdout fallback",
+                 (int)rc, (unsigned long)esp_get_free_heap_size(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    }
 }
 
 static bool async_log_enqueue(const char *buf) {

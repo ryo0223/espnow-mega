@@ -9,6 +9,7 @@ issues: "https://github.com/ryo0223/espnow-mega/issues"
 targets:
   - esp32s3
   - esp32c6
+  - esp32c3
 tags:
   - esp-now
   - wifi

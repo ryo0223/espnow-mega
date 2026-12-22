@@ -20,6 +20,7 @@
 #include "ota_proto.h"
 #include "ota_service.h"
 #include "mega_auth.h"
+#include "bcast_beacon.h"
 #include "rx_fb_trig.h"
 #include "async_log.h"
 #include "tx_probe_acct.h"
@@ -3649,6 +3650,174 @@ static void test_mega_auth_and_security(void) {
     assert(!espnow_ota_auth_verify(psk, "OTA1-BEGIN", obuf, olen, sizeof(begin), &ononce)); /* tampered hash */
 }
 
+static void test_bcast_beacon(void) {
+    assert(sizeof(bcast_beacon_t) == 28U);
+    assert(sizeof(bcast_beacon_auth_t) == 52U);
+
+    bcast_beacon_t in;
+    memset(&in, 0, sizeof(in));
+    in.group_id  = 7U;
+    in.stream_id = BCAST_STREAM_VIDEO;
+    in.channel   = 13U;
+    in.second_ch = (uint8_t)CHAN_SEC_BELOW;
+    in.bw        = BCAST_BW_HT40;
+    in.rung      = 9U;
+    in.fec_k     = 8U;
+    in.fec_m     = 2U;
+    in.fec_d     = 2U;
+    in.pace_us   = 120U;
+    in.seq       = 42U;
+    in.flags     = BCAST_BEACON_FLAG_LEADER_FB;
+
+    /* 1. Unauthenticated v1 encode/decode round-trip */
+    uint8_t wire[sizeof(bcast_beacon_auth_t)];
+    size_t n = bcast_beacon_encode(wire, sizeof(wire), &in);
+    assert(n == sizeof(bcast_beacon_t));
+    bcast_beacon_t out;
+    assert(bcast_beacon_decode(wire, n, &out));
+    assert(out.magic == BCAST_BEACON_MAGIC && out.version == BCAST_BEACON_VERSION);
+    assert(out.group_id == 7U && out.stream_id == BCAST_STREAM_VIDEO);
+    assert(out.channel == 13U && out.second_ch == (uint8_t)CHAN_SEC_BELOW && out.bw == BCAST_BW_HT40);
+    assert(out.rung == 9U && out.fec_k == 8U && out.fec_m == 2U && out.fec_d == 2U);
+    assert(out.pace_us == 120U && out.seq == 42U);
+    assert((out.flags & BCAST_BEACON_FLAG_HT40) != 0U);
+    assert((out.flags & BCAST_BEACON_FLAG_LEADER_FB) != 0U);
+    assert((out.flags & BCAST_BEACON_FLAG_AUTH) == 0U);
+
+    /* CRC corruption & truncation rejected */
+    wire[10] ^= 0x01U;
+    assert(!bcast_beacon_decode(wire, n, &out));
+    wire[10] ^= 0x01U;
+    assert(!bcast_beacon_decode(wire, n - 1U, &out));
+
+    /* 2. HT20 valid + invalid field rejections */
+    bcast_beacon_t ht20 = in;
+    ht20.bw = BCAST_BW_HT20;
+    ht20.second_ch = (uint8_t)CHAN_SEC_NONE;
+    ht20.rung = 7U;
+    assert(bcast_beacon_encode(wire, sizeof(wire), &ht20) == sizeof(bcast_beacon_t));
+    assert(bcast_beacon_decode(wire, sizeof(bcast_beacon_t), &out));
+    assert((out.flags & BCAST_BEACON_FLAG_HT40) == 0U);
+
+    bcast_beacon_t bad = in;
+    bad.channel = 0U;   assert(bcast_beacon_encode(wire, sizeof(wire), &bad) == 0U);
+    bad = in; bad.channel = 14U; assert(bcast_beacon_encode(wire, sizeof(wire), &bad) == 0U);
+    bad = in; bad.bw = 0U;       assert(bcast_beacon_encode(wire, sizeof(wire), &bad) == 0U);
+    bad = in; bad.second_ch = (uint8_t)CHAN_SEC_NONE; assert(bcast_beacon_encode(wire, sizeof(wire), &bad) == 0U);
+    bad = ht20; bad.second_ch = (uint8_t)CHAN_SEC_BELOW; assert(bcast_beacon_encode(wire, sizeof(wire), &bad) == 0U);
+    bad = in; bad.rung = 13U;    assert(bcast_beacon_encode(wire, sizeof(wire), &bad) == 0U);
+    bad = in; bad.fec_k = 3U;    assert(bcast_beacon_encode(wire, sizeof(wire), &bad) == 0U);
+    bad = in; bad.fec_m = 5U;    assert(bcast_beacon_encode(wire, sizeof(wire), &bad) == 0U);
+    bad = in; bad.fec_d = 0U;    assert(bcast_beacon_encode(wire, sizeof(wire), &bad) == 0U);
+    bad = in; bad.fec_d = 3U;    assert(bcast_beacon_encode(wire, sizeof(wire), &bad) == 0U);
+
+    /* 3. Authenticated v2 (mega_auth HMAC-SHA256 + anti-replay window) */
+    uint8_t psk[MEGA_AUTH_PSK_LEN], bad_psk[MEGA_AUTH_PSK_LEN];
+    for (size_t i = 0U; i < MEGA_AUTH_PSK_LEN; i++) {
+        psk[i] = (uint8_t)(0x30U + i);
+        bad_psk[i] = (uint8_t)(0xA0U + i);
+    }
+    mega_auth_state_t rx_auth;
+    mega_auth_init(&rx_auth);
+    assert(mega_auth_set_psk(&rx_auth, psk, true));
+
+    uint64_t n1 = ((uint64_t)1U << 32) | 10U;
+    size_t an = bcast_beacon_encode_auth(wire, sizeof(wire), &in, n1, psk);
+    assert(an == sizeof(bcast_beacon_auth_t));
+    uint64_t got_nonce = 0U;
+    assert(bcast_beacon_decode_ex(wire, an, &rx_auth, &out, &got_nonce));
+    assert(got_nonce == n1 && out.version == BCAST_BEACON_VERSION_AUTH);
+    assert((out.flags & BCAST_BEACON_FLAG_AUTH) != 0U);
+
+    /* Replay rejected */
+    assert(!bcast_beacon_decode_ex(wire, an, &rx_auth, &out, &got_nonce));
+    /* Out-of-order within 64-entry window accepted once */
+    uint64_t n_old = ((uint64_t)1U << 32) | 9U;
+    an = bcast_beacon_encode_auth(wire, sizeof(wire), &in, n_old, psk);
+    assert(bcast_beacon_decode_ex(wire, an, &rx_auth, &out, &got_nonce) && got_nonce == n_old);
+    assert(!bcast_beacon_decode_ex(wire, an, &rx_auth, &out, &got_nonce));
+
+    /* Tampered payload and wrong PSK rejected */
+    uint64_t n2 = ((uint64_t)1U << 32) | 11U;
+    an = bcast_beacon_encode_auth(wire, sizeof(wire), &in, n2, psk);
+    wire[6] ^= 0x01U; /* tamper group_id */
+    assert(!bcast_beacon_decode_ex(wire, an, &rx_auth, &out, &got_nonce));
+    an = bcast_beacon_encode_auth(wire, sizeof(wire), &in, n2, bad_psk);
+    assert(!bcast_beacon_decode_ex(wire, an, &rx_auth, &out, &got_nonce));
+
+    /* Plain v1 rejected when required=true, accepted when required=false */
+    size_t pn = bcast_beacon_encode(wire, sizeof(wire), &in);
+    assert(!bcast_beacon_decode_ex(wire, pn, &rx_auth, &out, &got_nonce));
+    rx_auth.required = false;
+    assert(bcast_beacon_decode_ex(wire, pn, &rx_auth, &out, &got_nonce) && got_nonce == 0U);
+
+    /* 4. Group & stream filtering + FVI2 chunk group tag */
+    bcast_group_filter_t flt;
+    bcast_group_filter_init(&flt, 7U, BCAST_STREAM_VIDEO);
+    assert(bcast_beacon_matches_filter(&in, &flt));
+    assert(bcast_chunk_group_matches(bcast_group_chunk_tag(7U), &flt));
+    assert(!bcast_chunk_group_matches(bcast_group_chunk_tag(8U), &flt));
+    assert(!bcast_chunk_group_matches(0U, &flt));
+
+    bcast_beacon_t other = in;
+    other.group_id = 8U;
+    assert(!bcast_beacon_matches_filter(&other, &flt));
+    other = in; other.stream_id = BCAST_STREAM_STILL;
+    assert(!bcast_beacon_matches_filter(&other, &flt));
+
+    bcast_group_filter_init(&flt, BCAST_GROUP_ANY, BCAST_STREAM_ANY);
+    assert(bcast_beacon_matches_filter(&in, &flt));
+    assert(bcast_beacon_matches_filter(&other, &flt));
+    assert(bcast_chunk_group_matches(0U, &flt));
+    assert(bcast_chunk_group_matches(42U, &flt));
+
+    /* 5. Passive/null-sink RX performance stats packet (BSTS v1/v2) */
+    assert(sizeof(bcast_rx_stats_t) == 52U);
+    assert(sizeof(bcast_rx_stats_auth_t) == 76U);
+    bcast_rx_stats_t st_in;
+    memset(&st_in, 0, sizeof(st_in));
+    st_in.flags         = BCAST_STATS_FLAG_NULL_SINK | BCAST_STATS_FLAG_PASSIVE;
+    st_in.group_id      = 1U;
+    st_in.stream_id     = BCAST_STREAM_VIDEO;
+    st_in.channel       = 13U;
+    st_in.rssi_dbm      = -58;
+    st_in.fps_x10       = 295U;
+    st_in.reasm_avg_ms  = 7U;
+    st_in.reasm_p95_ms  = 16U;
+    st_in.reasm_max_ms  = 24U;
+    st_in.join_ms       = 420U;
+    st_in.frames_ok     = 1770U;
+    st_in.frames_drop   = 5U;
+    st_in.chunks_ok     = 24780U;
+    st_in.chunks_lost   = 42U;
+    st_in.fec_recovered = 37U;
+    st_in.uptime_s      = 60U;
+
+    uint8_t swire[sizeof(bcast_rx_stats_auth_t)];
+    size_t sn = bcast_rx_stats_encode(swire, sizeof(swire), &st_in);
+    assert(sn == sizeof(bcast_rx_stats_t));
+    bcast_rx_stats_t st_out;
+    assert(bcast_rx_stats_decode(swire, sn, &st_out));
+    assert(st_out.magic == BCAST_STATS_MAGIC && st_out.version == BCAST_STATS_VERSION);
+    assert(st_out.rssi_dbm == -58 && st_out.fps_x10 == 295U && st_out.join_ms == 420U);
+    assert(st_out.frames_ok == 1770U && st_out.frames_drop == 5U);
+    assert(st_out.chunks_ok == 24780U && st_out.chunks_lost == 42U && st_out.fec_recovered == 37U);
+    assert(st_out.reasm_avg_ms == 7U && st_out.reasm_p95_ms == 16U && st_out.reasm_max_ms == 24U);
+    swire[12] ^= 0x01U;
+    assert(!bcast_rx_stats_decode(swire, sn, &st_out));
+
+    mega_auth_state_t st_auth;
+    mega_auth_init(&st_auth);
+    assert(mega_auth_set_psk(&st_auth, psk, true));
+    uint64_t sn1 = ((uint64_t)2U << 32) | 1U;
+    size_t san = bcast_rx_stats_encode_auth(swire, sizeof(swire), &st_in, sn1, psk);
+    assert(san == sizeof(bcast_rx_stats_auth_t));
+    assert(bcast_rx_stats_decode_ex(swire, san, &st_auth, &st_out, &got_nonce));
+    assert(got_nonce == sn1 && (st_out.flags & BCAST_STATS_FLAG_AUTH) != 0U);
+    assert(!bcast_rx_stats_decode_ex(swire, san, &st_auth, &st_out, &got_nonce)); /* replay */
+    assert(!bcast_rx_stats_decode_ex(swire, sn, &st_auth, &st_out, &got_nonce)); /* truncated/plain */
+}
+
 int main(void) {
     test_fec_rs2_block(8, 256);
     test_fec_rs2_block(10, 197);
@@ -3664,6 +3833,7 @@ int main(void) {
     test_ota_proto();
     test_ota_service();
     test_mega_auth_and_security();
+    test_bcast_beacon();
     test_rx_fb_trig();
     test_remote_cfg();
     test_idle_sleep();
