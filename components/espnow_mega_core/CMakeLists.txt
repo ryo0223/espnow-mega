@@ -16,6 +16,7 @@ idf_component_register(
         "src/ota_service.c"
         "src/mega_auth.c"
         "src/bcast_beacon.c"
+    "src/bcast_adapt.c"
         "src/async_log.c"
         "src/rx_fb_trig.c"
     INCLUDE_DIRS "include"

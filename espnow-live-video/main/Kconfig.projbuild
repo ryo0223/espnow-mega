@@ -123,6 +123,17 @@ menu "ESP-NOW Live Video Config"
             unicast FEEDBACK to TX for adaptive rate/FEC/TPC while all other
             receivers stay completely silent.
 
+    config VIDEO_BCAST_ADAPT_LEADER
+        bool "Adaptive broadcast FEC/pace controller (leader feedback, weakest-RX aware)"
+        depends on VIDEO_ROLE_TX && VIDEO_BCAST_MULTI_RX
+        default y
+        help
+            Uses leader feedback (~1s window) to adapt FEC M (2->3->4 at >=70% of M
+            expected losses/block, step down <30% sustained with hysteresis/dwell),
+            widen pace (220->400->700 us) only on bursty loss (run>=2), request MCS
+            down only if M=4 + wide pace still drops, holds max TX power (TPC does not
+            follow a strong leader), and decays back to RS(8,2)D2/220us when leaderless.
+
     config VIDEO_BCAST_FORCE_HT20
         bool "Cap broadcast group to HT20 (required when HT20-only RX like ESP32-C3 joins)"
         depends on VIDEO_ROLE_TX && VIDEO_BCAST_MULTI_RX

@@ -48,6 +48,7 @@ typedef struct __attribute__((packed)) {
     uint16_t rx_chunks_ok;     /* Data chunks received on-air in last 500ms (for broadcast PER) */
     uint16_t rx_chunks_lost;   /* Missing data chunks detected by RX in last 500ms */
     uint8_t  fb_flags;         /* VID_FB_FLAG_* (e.g. flash recording active on RX) */
+    uint8_t  rx_max_loss_run;  /* Max consecutive missing chunks in last 500ms (burstiness) */
 } vid_ctrl_pkt_t;
 
 /* Test-only cap/tx diag (removal: grep VID_MSG_DIAG / VIDEO_TX_TIMING_DIAG) */
