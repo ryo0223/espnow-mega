@@ -21,6 +21,7 @@
 #include "ota_service.h"
 #include "mega_auth.h"
 #include "bcast_beacon.h"
+#include "bcast_adapt.h"
 #include "rx_fb_trig.h"
 #include "async_log.h"
 #include "tx_probe_acct.h"
@@ -1194,6 +1195,15 @@ static void test_vid_adapt(void) {
     }
     a = vid_adapt_update_ex(&st, 0.0f, 130, 0, 12, 36000U, 50000U);
     assert(a.changed_tier && a.new_tier == VID_TIER_HD && a.new_quality == 20);
+
+    /* 2b. 480p Q32 fallback recovers directly to 720p Q24 in 6 clean epochs (3s) at rung>=7 */
+    vid_adapt_init(&st, VID_TIER_VGA, 32);
+    for (int i = 0; i < 5; i++) {
+        a = vid_adapt_update_ex(&st, 0.0f, 300, 0, 7, 7500U, 7600U);
+        assert(!a.changed_tier && st.tier == VID_TIER_VGA);
+    }
+    a = vid_adapt_update_ex(&st, 0.0f, 300, 0, 7, 7500U, 7600U);
+    assert(a.changed_tier && a.new_tier == VID_TIER_HD && a.new_quality == 24);
 
     /* 3. High-budget (RX flash recording) mode: lifts USB 28 KB cap & locks 1080p tier */
     vid_adapt_init(&st, VID_TIER_FHD, 20);
@@ -3818,6 +3828,60 @@ static void test_bcast_beacon(void) {
     assert(!bcast_rx_stats_decode_ex(swire, sn, &st_auth, &st_out, &got_nonce)); /* truncated/plain */
 }
 
+static void test_bcast_adapt(void) {
+    bcast_adapt_state_t st;
+    bcast_adapt_init(&st, 8U);
+    assert(st.fec_m == 2U && st.pace_level == 0U && st.pace_us == 220U && !st.want_mcs_down);
+
+    /* 1. Simultaneous M step-up (2->3) AND burst pace widen (220->400) on run>=2 */
+    bcast_adapt_input_t in = {
+        .pre_fec_loss_pct = 20.0f,
+        .fec_recovered    = 4U,
+        .residual_drops   = 1U,
+        .rssi_dbm         = -60,
+        .max_loss_run     = 3U,
+        .est_chunks       = 20U,
+        .has_feedback     = true,
+    };
+    assert(bcast_adapt_update(&st, &in));
+    assert(st.fec_m == 3U && st.pace_level == 1U && st.pace_us == 400U && !st.want_mcs_down);
+
+    /* 2. Dwell holds for 2 windows, then 3rd window steps M 3->4 and pace 400->700 */
+    assert(!bcast_adapt_update(&st, &in));
+    assert(!bcast_adapt_update(&st, &in));
+    assert(bcast_adapt_update(&st, &in));
+    assert(st.fec_m == 4U && st.pace_level == 2U && st.pace_us == 700U && !st.want_mcs_down);
+
+    /* 3. After dwell at M=4 + pace=700, residual drops assert want_mcs_down */
+    assert(!bcast_adapt_update(&st, &in));
+    assert(!bcast_adapt_update(&st, &in));
+    assert(bcast_adapt_update(&st, &in));
+    assert(st.want_mcs_down);
+
+    /* 4. Spread cap: 60 chunks -> max_pace = 30000/60 = 500 us */
+    assert(bcast_adapt_pace_for_level(2U, 60U) == 500U);
+
+    /* 5. Clean windows step pace down (700->400->220) and M down (4->3->2) */
+    bcast_adapt_input_t clean = {
+        .pre_fec_loss_pct = 0.5f,
+        .fec_recovered    = 0U,
+        .residual_drops   = 0U,
+        .rssi_dbm         = -55,
+        .max_loss_run     = 0U,
+        .est_chunks       = 20U,
+        .has_feedback     = true,
+    };
+    for (int i = 0; i < 12; i++) (void)bcast_adapt_update(&st, &clean);
+    assert(st.fec_m == 2U && st.pace_level == 0U && st.pace_us == 220U && !st.want_mcs_down);
+
+    /* 6. Leaderless fallback decays from M=3, pace=400 back to RS(8,2)D2 / 220us */
+    assert(bcast_adapt_update(&st, &in));
+    assert(st.fec_m == 3U && st.pace_level == 1U);
+    bcast_adapt_input_t nofb = { .est_chunks = 20U, .has_feedback = false };
+    for (int i = 0; i < 12; i++) (void)bcast_adapt_update(&st, &nofb);
+    assert(st.fec_m == 2U && st.pace_level == 0U && st.pace_us == 220U);
+}
+
 int main(void) {
     test_fec_rs2_block(8, 256);
     test_fec_rs2_block(10, 197);
@@ -3834,6 +3898,7 @@ int main(void) {
     test_ota_service();
     test_mega_auth_and_security();
     test_bcast_beacon();
+    test_bcast_adapt();
     test_rx_fb_trig();
     test_remote_cfg();
     test_idle_sleep();

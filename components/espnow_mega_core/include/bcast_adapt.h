@@ -51,7 +51,8 @@ typedef struct {
     uint8_t  fec_m;
     uint8_t  pace_level;       /* 0=220us, 1=400us, 2=700us */
     uint32_t pace_us;          /* Effective inter-packet pace after frame-spread cap */
-    uint8_t  dwell_win;        /* Windows since last step */
+    uint8_t  dwell_win;        /* Windows since last FEC M step */
+    uint8_t  pace_dwell_win;   /* Windows since last pace step */
     uint8_t  clean_win;        /* Consecutive clean windows for M step-down */
     uint8_t  unburst_win;      /* Consecutive non-bursty windows for pace step-down */
     uint8_t  no_fb_win;        /* Consecutive windows without leader feedback */

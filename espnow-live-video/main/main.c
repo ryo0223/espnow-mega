@@ -1315,6 +1315,11 @@ static void camera_tx_task(void *arg) {
 #endif
 
     uint8_t max_fec_m = (uint8_t)CONFIG_VIDEO_FEC_M;
+#if CONFIG_VIDEO_BCAST_MULTI_RX && CONFIG_VIDEO_BCAST_ADAPT_LEADER
+    if (max_fec_m < BCAST_ADAPT_FEC_M_MAX) {
+        max_fec_m = BCAST_ADAPT_FEC_M_MAX;
+    }
+#endif
     uint8_t max_fec_d = (uint8_t)CONFIG_VIDEO_FEC_INTERLEAVE;
 #ifdef CONFIG_VIDEO_FEC_ADAPTIVE
     const bool adaptive_fec = true;
@@ -1519,6 +1524,10 @@ static void camera_tx_task(void *arg) {
 #if CONFIG_VIDEO_BCAST_ADAPT_LEADER
         bcast_adapt_state_t ba_st;
         bcast_adapt_init(&ba_st, (uint8_t)CONFIG_VIDEO_FEC_K);
+        fec_st.fec_k = ba_st.fec_k;
+        fec_st.fec_m = (ba_st.fec_m <= max_fec_m) ? ba_st.fec_m : max_fec_m;
+        fec_st.interleave = (max_fec_d >= 2U) ? 2U : 1U;
+        cur_pace_us = ba_st.pace_us;
         uint32_t ba_c_ok_1s = 0U, ba_c_lost_1s = 0U, ba_fec_1s = 0U, ba_drops_1s = 0U;
         uint8_t  ba_max_run_1s = 0U;
 #endif
@@ -1628,7 +1637,7 @@ static void camera_tx_task(void *arg) {
                 bool aborted = false;
 
                 uint8_t fec_k = fec_st.fec_k;
-                uint8_t fec_m = fec_st.fec_m;
+                uint8_t fec_m = (fec_st.fec_m <= max_fec_m) ? fec_st.fec_m : max_fec_m;
                 uint8_t grp_d = (fec_m > 0 && fec_st.interleave >= 2 && max_fec_d >= 2) ? 2 : 1;
 
                 uint16_t block_id = 0;
@@ -1837,11 +1846,44 @@ static void camera_tx_task(void *arg) {
 
                 /* Unified shared rate_ctrl_step (500ms epoch); skip in open-loop when no leader feedback */
                 int prev_rung = rc.rung;
-                float rc_gp_mbps = (ok >= 150U || per_pct >= 2.0f) ? (float)mbps : 0.0f;
+#if CONFIG_VIDEO_BCAST_MULTI_RX && CONFIG_VIDEO_BCAST_ADAPT_LEADER
+                /* Post-FEC effective PER: 0% when FEC recovered all missing chunks (zero drops) */
+                float eff_per_pct = (epoch_rx_drops == 0U) ? 0.0f : per_pct;
+#else
+                float eff_per_pct = per_pct;
+#endif
+                float rc_gp_mbps = (ok >= 150U || eff_per_pct >= 2.0f) ? (float)mbps : 0.0f;
 #if CONFIG_VIDEO_BCAST_MULTI_RX
+#if CONFIG_VIDEO_BCAST_ADAPT_LEADER
+                rate_ctrl_state_t rc_snap = rc;
+#endif
                 rate_ctrl_action_t act = leader_active
-                    ? rate_ctrl_step(&rc, eff_snr, per_pct, rc_gp_mbps, 0, 0, 0)
+                    ? rate_ctrl_step(&rc, eff_snr, eff_per_pct, rc_gp_mbps, 0, 0, 0)
                     : RATE_ACT_HOLD;
+#if CONFIG_VIDEO_BCAST_ADAPT_LEADER
+                /* Broadcast-adapt owns MCS downshifts: ONLY want_mcs_down steps rung down;
+                 * restore rc_snap on any rejected rate_ctrl_step downshift so soft_cap_rung is not poisoned. */
+                if (leader_active) {
+                    if (ba_st.want_mcs_down) {
+                        ba_st.want_mcs_down = false;
+                        rc = rc_snap;
+                        if (prev_rung > 0) {
+                            rc.rung = prev_rung - 1;
+                            rc.clean_epochs = 0;
+                            rc.holdoff_epochs = 4;
+                            act = RATE_ACT_FAST_DOWN;
+                        } else {
+                            act = RATE_ACT_HOLD;
+                        }
+                        ba_st.dwell_win = 0U;
+                        async_log_info(TAG, "BCAST_ADAPT: MCS downshift rung %d -> %d (M=%u pace=%luus saturated)",
+                                       prev_rung, rc.rung, (unsigned)ba_st.fec_m, (unsigned long)ba_st.pace_us);
+                    } else if (act == RATE_ACT_FAST_DOWN || act == RATE_ACT_BW_DOWN) {
+                        rc = rc_snap;
+                        act = RATE_ACT_HOLD;
+                    }
+                }
+#endif
 #else
                 rate_ctrl_action_t act = rate_ctrl_step(&rc, eff_snr, per_pct, rc_gp_mbps, 0, 0, 0);
 #endif
@@ -1855,7 +1897,11 @@ static void camera_tx_task(void *arg) {
                         atomic_store_explicit(&s_olla_cdb, -200, memory_order_relaxed);
                     }
                 }
+#if CONFIG_VIDEO_BCAST_MULTI_RX && CONFIG_VIDEO_BCAST_ADAPT_LEADER
+                cur_pace_us = ba_st.pace_us;
+#else
                 cur_pace_us = compute_adaptive_pace_us(rc.rung, per_pct);
+#endif
                 if ((epoch_cnt & 3U) == 0) {
                     hw_debug_stats_dump(TAG, "VID_TX");
                 }
@@ -1946,7 +1992,7 @@ static void camera_tx_task(void *arg) {
 #endif
                 bool rx_recording = (s_tx_fb.fb_flags & VID_FB_FLAG_RECORDING) != 0U;
                 vid_adapt_action_t vact = vid_adapt_update_mode(
-                    &vid_st, per_pct, s_tx_fb.rx_fps_x10, stale_drops, rc.rung,
+                    &vid_st, eff_per_pct, s_tx_fb.rx_fps_x10, stale_drops, rc.rung,
                     avg_frame_bytes, max_frame_bytes, rx_recording);
                 if (vact.changed_tier || vact.changed_quality) {
                     sensor_t *s = esp_camera_sensor_get();
@@ -1992,14 +2038,16 @@ static void camera_tx_task(void *arg) {
                         .est_chunks       = est_pkts,
                         .has_feedback     = leader_active,
                     };
-                    if (bcast_adapt_update(&ba_st, &bin)) {
-                        fec_st.fec_k = ba_st.fec_k;
-                        fec_st.fec_m = ba_st.fec_m;
-                        fec_st.interleave = 2U;
-                        cur_pace_us = ba_st.pace_us;
-                        async_log_info(TAG, "BCAST_ADAPT: RS(%u,%u)D2 pace=%luus (lvl=%u) leader=%d loss=%.1f%% run=%u drops=%lu up=%lu dn=%lu",
+                    bool ba_changed = bcast_adapt_update(&ba_st, &bin);
+                    fec_st.fec_k = ba_st.fec_k;
+                    fec_st.fec_m = (ba_st.fec_m <= max_fec_m) ? ba_st.fec_m : max_fec_m;
+                    fec_st.interleave = (max_fec_d >= 2U) ? 2U : 1U;
+                    cur_pace_us = ba_st.pace_us;
+                    if (ba_changed) {
+                        async_log_info(TAG, "BCAST_ADAPT: RS(%u,%u)D2 pace=%luus (lvl=%u) mcs_dn=%d leader=%d loss=%.1f%% run=%u drops=%lu up=%lu dn=%lu",
                                        (unsigned)ba_st.fec_k, (unsigned)ba_st.fec_m,
                                        (unsigned long)ba_st.pace_us, (unsigned)ba_st.pace_level,
+                                       ba_st.want_mcs_down ? 1 : 0,
                                        leader_active ? 1 : 0, loss_1s, (unsigned)ba_max_run_1s,
                                        (unsigned long)ba_drops_1s,
                                        (unsigned long)ba_st.steps_up, (unsigned long)ba_st.steps_down);
