@@ -1205,7 +1205,13 @@ static void camera_tx_task(void *arg) {
     }
 #endif
     if (peer_ok && !s_vid_rcfg_task) {
-        xTaskCreate(vid_tx_rcfg_worker_task, "vid_rcfg", 4096, NULL, 4, &s_vid_rcfg_task);
+        BaseType_t rc_rcfg = xTaskCreate(vid_tx_rcfg_worker_task, "vid_rcfg", 4096, NULL, 4, &s_vid_rcfg_task);
+        if (rc_rcfg != pdPASS) {
+            s_vid_rcfg_task = NULL;
+            ESP_LOGE(TAG, "FATAL: vid_rcfg task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
+                     (int)rc_rcfg, (unsigned long)esp_get_free_heap_size(),
+                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        }
     }
 
 #if !CONFIG_VIDEO_BCAST_MULTI_RX
@@ -2076,6 +2082,7 @@ static volatile uint16_t s_usb_fec_rec    = 0;
 static volatile uint16_t s_usb_reasm_ms   = 0;
 static TaskHandle_t      s_usb_task       = NULL;
 static TaskHandle_t      s_rx_ctrl_task   = NULL;
+static volatile bool     s_rx_ctrl_create_failed = false;
 static rx_fb_trig_t      s_rx_fb_trig     = {0};
 static portMUX_TYPE      s_rx_fb_trig_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -3181,8 +3188,15 @@ static void usb_video_tx_task(void *arg) {
             int64_t now_us = esp_timer_get_time();
             if (last_wait_hb_us == 0 || (now_us - last_wait_hb_us) >= 2000000LL) {
                 char hb[208];
+                int n;
+                if (s_rx_ctrl_create_failed) {
+                    n = snprintf(hb, sizeof(hb),
+                                 "VID_RX [ERROR]: rx_ctrl task create failed (free=%lu B, largest_8bit=%lu B)\n",
+                                 (unsigned long)esp_get_free_heap_size(),
+                                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+                } else {
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-                int n = snprintf(hb, sizeof(hb),
+                    n = snprintf(hb, sizeof(hb),
                                  "VID_RX [BCAST WAIT]: ch=%u (fixed=%u, grp=%u, bcn=%lu, %s, fec=%s, ok=%lu, drop=%lu, cli=%s, heap=%lu, max=%lu)\n",
                                  (unsigned)s_agreed_ch, (unsigned)s_rx_fixed_ch,
                                  (unsigned)CONFIG_VIDEO_BCAST_GROUP_ID,
@@ -3198,7 +3212,7 @@ static void usb_video_tx_task(void *arg) {
                                  (unsigned long)esp_get_free_heap_size(),
                                  (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 #else
-                int n = snprintf(hb, sizeof(hb),
+                    n = snprintf(hb, sizeof(hb),
                                  "VID_RX [WAIT]: listening Ch %u (fixed=%u, fec=%s, ok=%lu, drop=%lu, cli=%s, heap=%lu, max=%lu)\n",
                                  (unsigned)VID_RENDEZVOUS_CH, (unsigned)s_rx_fixed_ch,
                                  s_rx_fec_enabled ? "ON" : "OFF",
@@ -3207,6 +3221,7 @@ static void usb_video_tx_task(void *arg) {
                                  (unsigned long)esp_get_free_heap_size(),
                                  (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 #endif
+                }
                 if (n > 0) {
                     size_t wlen = ((size_t)n < sizeof(hb)) ? (size_t)n : (sizeof(hb) - 1U);
                     usb_serial_jtag_write_bytes(hb, wlen, pdMS_TO_TICKS(50));
@@ -3532,7 +3547,12 @@ void app_main(void) {
     /* Boot health confirmation is deferred until init_xiao_s3_camera() succeeds in camera_tx_task() */
     ESP_ERROR_CHECK(esp_now_register_recv_cb(tx_recv_cb));
     ESP_ERROR_CHECK(esp_now_register_send_cb(tx_send_cb));
-    xTaskCreatePinnedToCore(camera_tx_task, "cam_tx", 8192, NULL, 18, NULL, 1);
+    BaseType_t rc_cam = xTaskCreatePinnedToCore(camera_tx_task, "cam_tx", 8192, NULL, 18, NULL, 1);
+    if (rc_cam != pdPASS) {
+        ESP_LOGE(TAG, "FATAL: cam_tx task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
+                 (int)rc_cam, (unsigned long)esp_get_free_heap_size(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    }
 #else
     ESP_LOGI(TAG, "RX boot heap before alloc: free=%lu B, largest_8bit=%lu B (FEC_M=%d)",
              (unsigned long)esp_get_free_heap_size(),
@@ -3612,11 +3632,20 @@ void app_main(void) {
 #endif
     ESP_ERROR_CHECK(esp_now_register_recv_cb(rx_espnow_cb));
     ota_mgr_confirm_boot_health();
-    BaseType_t rc_ctrl = xTaskCreate(rx_ctrl_task, "rx_ctrl", 4096, NULL, 6, NULL);
-    BaseType_t rc_usb  = xTaskCreate(usb_video_tx_task, "usb_vid", 4096, NULL, 10, NULL);
-    if (rc_ctrl != pdPASS || rc_usb != pdPASS) {
-        ESP_LOGE(TAG, "RX task create failed (rx_ctrl=%d, usb_vid=%d, free=%lu B)",
-                 (int)rc_ctrl, (int)rc_usb, (unsigned long)esp_get_free_heap_size());
+    BaseType_t rc_ctrl = xTaskCreate(rx_ctrl_task, "rx_ctrl", 4096, NULL, 6, &s_rx_ctrl_task);
+    if (rc_ctrl != pdPASS) {
+        s_rx_ctrl_task = NULL;
+        s_rx_ctrl_create_failed = true;
+        ESP_LOGE(TAG, "FATAL: rx_ctrl task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
+                 (int)rc_ctrl, (unsigned long)esp_get_free_heap_size(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    }
+    BaseType_t rc_usb = xTaskCreate(usb_video_tx_task, "usb_vid", 4096, NULL, 10, &s_usb_task);
+    if (rc_usb != pdPASS) {
+        s_usb_task = NULL;
+        ESP_LOGE(TAG, "FATAL: usb_vid task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
+                 (int)rc_usb, (unsigned long)esp_get_free_heap_size(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     }
 #endif
 }

@@ -24,6 +24,8 @@
 #include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_wifi.h"
 #include "esp_now.h"
 #include "esp_log.h"
@@ -621,7 +623,13 @@ static void rcfg_ensure_worker_started(bool is_tx) {
     s_rcfg_is_tx = is_tx;
     if (!s_rcfg_worker_task) {
         (void)rt_cfg_init_auth_from_kconfig(&s_rcfg_auth);
-        xTaskCreate(rcfg_worker_task, "rcfg_rx", 4096, NULL, 4, &s_rcfg_worker_task);
+        BaseType_t rc_rcfg = xTaskCreate(rcfg_worker_task, "rcfg_rx", 4096, NULL, 4, &s_rcfg_worker_task);
+        if (rc_rcfg != pdPASS) {
+            s_rcfg_worker_task = NULL;
+            ESP_LOGE(TAG, "FATAL: rcfg_rx task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
+                     (int)rc_rcfg, (unsigned long)esp_get_free_heap_size(),
+                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        }
     }
 }
 
@@ -1187,7 +1195,12 @@ void fast_espnow_start_rx(void) {
     rt_cfg_console_set_remote_hook(fast_espnow_remote_cfg_cmd);
     fast_espnow_init_idle_sleep();
     ESP_ERROR_CHECK(esp_now_register_recv_cb(rx_espnow_cb));
-    xTaskCreate(rx_ctrl_task, "fast_rx_ctrl", 4096, NULL, 6, NULL);
+    BaseType_t rc_rx = xTaskCreate(rx_ctrl_task, "fast_rx_ctrl", 4096, NULL, 6, NULL);
+    if (rc_rx != pdPASS) {
+        ESP_LOGE(TAG, "FATAL: fast_rx_ctrl task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
+                 (int)rc_rx, (unsigned long)esp_get_free_heap_size(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    }
 }
 
 /* ============================================================================
@@ -2058,5 +2071,10 @@ void fast_espnow_start_tx(const uint8_t peer_mac[6]) {
     rt_cfg_console_set_remote_hook(fast_espnow_remote_cfg_cmd);
     fast_espnow_init_idle_sleep();
     ESP_ERROR_CHECK(esp_now_register_send_cb(tx_send_cb));
-    xTaskCreate(tx_main_task, "fast_tx_main", 6144, NULL, 6, NULL);
+    BaseType_t rc_tx = xTaskCreate(tx_main_task, "fast_tx_main", 6144, NULL, 6, NULL);
+    if (rc_tx != pdPASS) {
+        ESP_LOGE(TAG, "FATAL: fast_tx_main task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
+                 (int)rc_tx, (unsigned long)esp_get_free_heap_size(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    }
 }
