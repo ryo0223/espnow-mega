@@ -225,7 +225,7 @@ Evaluated every **500 ms** epoch using a rolling time window for latency percent
 
 ## 8. Remote Configuration Protocol (`RCFG` v1 / v2)
 
-Used by both `esp32-p2p-bench` (symmetric TX ↔ RX) and `espnow-live-video` (C6 RX → S3 TX) over 6 Mbps 11g unicast ESP-NOW. Magic: `0x52434647` (`"RCFG"`), IEEE 802.3 CRC-32 verified.
+Used by `esp32-p2p-bench`, `espnow-live-video`, `examples/still-photo-test`, and `espnow-mega-unified` over 6 Mbps 11g unicast ESP-NOW. Magic: `0x52434647` (`"RCFG"`), IEEE 802.3 CRC-32 verified.
 
 - **v1 (`version = 1`):** unauthenticated source-MAC match against the configured peer MAC (dev/bench mode when no PSK is set, or when `CONFIG_ESPNOW_MEGA_AUTH_REQUIRED=n`).
 - **v2 (`version = 2`, `mega_auth`):** appends a **24-byte auth trailer** (8-byte monotonic 64-bit nonce + 16-byte truncated RFC 2104 HMAC-SHA256 tag over domain-separated `"RCFG-REQ"` / `"RCFG-ACK"`), verified in constant time against a 64-entry sliding anti-replay window. `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` configures the 256-bit PSK; when set with `CONFIG_ESPNOW_MEGA_AUTH_REQUIRED=y` (default), unauthenticated v1 frames are rejected. The same `mega_auth` trailer protects `ota_proto` control frames (`"OTA1-BEGIN"`, `"OTA1-COMMIT"`, `"OTA1-ABORT"`, `"OTA1-ACK"`).
@@ -237,12 +237,14 @@ Used by both `esp32-p2p-bench` (symmetric TX ↔ RX) and `espnow-live-video` (C6
 | 0 | 4 | `uint32` | `magic` | `0x52434647` (`"RCFG"`) |
 | 4 | 1 | `uint8` | `version` | `1` |
 | 5 | 1 | `uint8` | `msg_type` | `1 = REMOTE_CFG_MSG_REQ` |
-| 6 | 1 | `uint8` | `op` | `1=SHOW`, `2=SET_CHAN`, `3=SET_ROLE`, `4=REBOOT`, `5=SET_SLEEP`, `6=SET_VID_RES`, `7=SET_VID_Q`, `8=SET_VID_FB`, `9=SET_VID_FPS`, `10=SET_TX_RUN` |
+| 6 | 1 | `uint8` | `op` | `1=SHOW`, `2=SET_CHAN`, `3=SET_ROLE`, `4=REBOOT`, `5=SET_SLEEP`, `6=SET_VID_RES`, `7=SET_VID_Q`, `8=SET_VID_FB`, `9=SET_VID_FPS`, `10=SET_TX_RUN`, `11=SET_APP_MODE` |
 | 7 | 1 | `uint8` | `reserved` | `0` |
-| 8 | 2 | `uint16` | `arg0` | `SET_CHAN`: `0..13`; `SET_ROLE`: `0=rx, 1=tx`; `SET_SLEEP`: `0` or `10..3600`; `SET_VID_RES`: `0=vga, 1=720p, 2=1080p, 0xFFFF=reset`; `SET_VID_Q`: `4..63` or `0/0xFFFF=reset`; `SET_VID_FB`: `1..6` or `0/0xFFFF=reset`; `SET_VID_FPS`: `0=auto, 5..60, 0xFFFF=reset`; `SET_TX_RUN`: `0=stop/pause, 1=start/resume` |
+| 8 | 2 | `uint16` | `arg0` | `SET_CHAN`: `0..13`; `SET_ROLE`: `0=rx, 1=tx`; `SET_SLEEP`: `0` or `10..3600`; `SET_VID_RES`: `0=vga, 1=720p, 2=1080p, 0xFFFF=reset`; `SET_VID_Q`: `4..63` or `0/0xFFFF=reset`; `SET_VID_FB`: `1..6` or `0/0xFFFF=reset`; `SET_VID_FPS`: `0=auto, 5..60, 0xFFFF=reset`; `SET_TX_RUN`: `0=stop/pause, 1=start/resume`; `SET_APP_MODE`: `0=bench, 1=video, 2=still, 0xFFFF=reset` |
 | 10 | 2 | `uint16` | `reserved2` | `0` |
 | 12 | 4 | `uint32` | `seq` | Request sequence number echoed in ACK |
 | 16 | 4 | `uint32` | `crc32` | IEEE 802.3 CRC-32 over bytes `0..15` |
+
+`SET_APP_MODE` (op `11`) is implemented only in `espnow-mega-unified` builds (`ESPNOW_UNIFIED_BUILD`); standalone `bench` / `video` / `still` apps reply `ERR_UNSUP` (`4`). On success the responder saves the mode to NVS (`mega_cfg/app_mode`, `0=bench`, `1=video`, `2=still`, or clears the override for `0xFFFF=reset`) and sets `will_reboot=1` so the target app module boots on the next reset.
 
 ### 8.2 ACK Packet (`remote_cfg_ack_t`, 36 bytes)
 
@@ -259,7 +261,7 @@ Used by both `esp32-p2p-bench` (symmetric TX ↔ RX) and `espnow-live-video` (C6
 | 14 | 1 | `uint8` | `active_role` | Active role (`0=rx`, `1=tx`) |
 | 15 | 1 | `uint8` | `next_role` | Next-boot role (`0=rx`, `1=tx`) |
 | 16 | 6 | `uint8[6]` | `peer_mac` | Configured peer MAC on responder |
-| 22 | 1 | `uint8` | `will_reboot` | `1` if responder will reboot after ACK (`SET_CHAN`, `SET_ROLE`, `REBOOT`, `SET_VID_RES`, `SET_VID_FB`) |
+| 22 | 1 | `uint8` | `will_reboot` | `1` if responder will reboot after ACK (`SET_CHAN`, `SET_ROLE`, `REBOOT`, `SET_VID_RES`, `SET_VID_FB`, `SET_APP_MODE`) |
 | 23 | 1 | `uint8` | `flags` | `bit0=CH_NVS`, `bit1=ROLE_NVS`, `bit2=PEER_SET`, `bit3=SLEEP_NVS` |
 | 24 | 4 | `uint32` | `uptime_ms` | Responder uptime (ms) |
 | 28 | 2 | `uint16` | `sleep_timeout_s` | Bench: idle sleep timeout (s). Video TX: exact sleep timeout (s) on `SET_SLEEP` ACK, or target `fps` (`0=auto`, `5..60`) when `vid_cfg_packed` `bit14=1` |
@@ -273,6 +275,16 @@ When `mega_auth` is enabled (`CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` set), `version` i
 - **Nonce construction (`rt_cfg_init_auth_from_kconfig`):** On each boot, a 32-bit `auth_epoch` counter in NVS (`mega_cfg/auth_epoch`) is incremented and placed in the upper 32 bits of `tx_nonce = ((uint64_t)epoch) << 32`. Each transmitted request increments the lower counter via `mega_auth_next_nonce()`, guaranteeing strictly monotonic nonces across reboots for the receiver's 64-entry sliding anti-replay window.
 - **`remote_cfg_auth_req_t` (44 bytes):** `[0..19]` `remote_cfg_req_t` (`version = 2`) | `[20..27]` `uint64 nonce` (LE) | `[28..43]` `tag[16]` = `HMAC-SHA256(psk, "RCFG-REQ\0" || req[0..19] || nonce[0..7])[0..16]`.
 - **`remote_cfg_auth_ack_t` (60 bytes):** `[0..35]` `remote_cfg_ack_t` (`version = 2`) | `[36..43]` `uint64 nonce` (echoed request nonce, LE) | `[44..59]` `tag[16]` = `HMAC-SHA256(psk, "RCFG-ACK\0" || ack[0..35] || nonce[0..7])[0..16]`.
+
+### 8.4 RX Peer Resolution & Bonding (`last_peer`)
+
+RX-side `remote_cfg` and OTA source validation resolves the allowed peer MAC via `remote_cfg_resolve_rx_peer_ex()` in priority order:
+
+1. **Explicit** — `mega_cfg/peer_mac` from NVS, or a non-placeholder Kconfig `CONFIG_PEER_MAC`.
+2. **Linked** — the peer MAC of the active ESP-NOW handshake.
+3. **Bonded** — `mega_cfg/last_peer` from NVS, learned from a prior negotiated link or an accepted OTA `BEGIN`.
+
+The Kconfig placeholder `02:00:00:00:00:01` is treated as unset unless it was explicitly stored in NVS; all-zero and broadcast (`FF:FF:FF:FF:FF:FF`) MACs are always rejected (`remote_cfg_peer_mac_allowed`). `last_peer` survives reboots (bonded on bench/video/still RX link negotiation and on OTA `BEGIN` acceptance), so remote config and OTA on Rendezvous Ch 11 are reachable immediately after a reboot, cross-mode switch, or post-OTA reset while RX is still unlinked. When operating-channel `remote_cfg` attempts bring no ACK, TX tries the Rendezvous channel (`remote_cfg_should_try_rendezvous`).
 
 ## 9. Wireless OTA Wire Protocol (`OTB1` Serial Framing & `OTA1` RF Packets)
 
@@ -306,6 +318,13 @@ Raw `payload[0..payload_len]` immediately follows the 16-byte header. Console al
 - **AIMD sliding window & flow control (`espnow_ota_tx_win_t`):** Window ceiling `ESPNOW_OTA_WIN_MAX = 16`, RX ring depth `16`, initial `cwnd = min(ESPNOW_OTA_WIN_DEFAULT=8, win_size)` (`tools/ota_push.py` requests `12` by default). Effective window is `min(cwnd, win_size, max(1, rx_free))`. Slow-start grows `cwnd += 1` per `cwnd` retired chunks below `ssthresh`, additive avoidance grows `+1` per `2*cwnd` at/above `ssthresh`; NACK/RTO (`250 ms` RTO, `15 ms` NACK gap, max `12` retries) halves `cwnd` at most once per loss recovery epoch.
 - **Auth trailers (`mega_auth`):** Control frames (`BEGIN`, `COMMIT`, `ABORT`, `ACK`) set `ESPNOW_OTA_FLAG_AUTH` (`0x01`) in `reserved` and append `24 B` (`8 B` LE nonce + `16 B` truncated HMAC-SHA256) with domain separation `"OTA1-BEGIN"`, `"OTA1-COMMIT"`, `"OTA1-ABORT"`, and `"OTA1-ACK"`. Because `BEGIN` and `COMMIT` bind `image_size` + `sha256` + `nonce`, the entire firmware image is cryptographically authenticated with zero per-chunk HMAC overhead on `OTA_DATA`.
 - **Flash staging & smart pre-erase (`ota_mgr.c`):** RX stages writes in `16 KB` DRAM (`ESPNOW_OTA_WRITE_BUF_SZ`) and skips already-`0xFF` `64 KB` blocks during `OTA_BEGIN` and post-confirm inactive-slot pre-erase (first `1 MB`, disabled if flash encryption is active or `ota_mgr_set_preerase_enabled(false)` is called).
+
+### 9.3 Control Handshake Retry, Pre-Erase Progress & Lost-ACK Recovery (`v0.0.5`)
+
+`OTA_BEGIN` and `OTA_COMMIT` use the wall-clock retry scheduler in `ota_proto.h` (`espnow_ota_ctrl_retry_t`): a fast retransmit cadence is decoupled from a longer total budget, late ACKs are never discarded across retry boundaries, and `ESP_ERR_ESPNOW_NO_MEM` sends are retried. `ota_service` waits briefly (`30 ms`) before `OTA_BEGIN` so high-priority data/video TX loops drain the Wi-Fi TX FIFO first.
+
+- **`OTA_BEGIN`:** retransmitted every `600 ms` within a `15 s` wall-clock budget (`>= 6` attempts inside the 4 s RX link watchdog). After `5` unanswered attempts (~`3.0 s`) TX falls back to `6 Mbps` 11g control rate. RX sends an immediate progress ACK (`status = RETRY`, `err_code = NONE`, `seq = 0`) before running smart pre-erase; TX then defers retries for `4 s` and suppresses the `6 Mbps` fallback while the peer erases. An idempotent duplicate `BEGIN` for the same image re-ACKs `OK` without re-erasing. After a transfer that used the control-rate fallback, TX restores the negotiated peer rate (`restore_peer_rate` hook).
+- **`OTA_COMMIT`:** retransmitted every `1 s` within a `12.5 s` wall-clock budget (covers RX SHA-256 verification and a lost `OK` ACK); `OK` completes the transfer, `REJECT` aborts it.
 
 ## 10. Distance-Sweep CSV Telemetry Format
 

@@ -41,18 +41,22 @@ Full methodology, historical baselines, and 5-minute runs are in [`BENCHMARKS.md
 | Default ESP-NOW v1.0 (`1M`, `250 B`, `q=1`) | `0.47 Mbps` | `0.7×` |
 | Default ESP-NOW v2.0 (`1M`, `1,470 B`, `q=1`) | `0.65 Mbps` | `1.0×` *(baseline)* |
 | SoftAP + UDP (lwIP, `HT40`) | `14.43 – 16.77 Mbps` | `22× – 26×` |
-| **espnow-mega Unicast (1 m, 5 min, `mega_auth` + TPC)** | **`33.24 Mbps` avg / `37.24 Mbps` max** *(`0` `fec_recov`)* | **`51.1×` avg** |
+| **espnow-mega Unicast (1 m, 5 min, `mega_auth` + TPC, `2026-12-21`)** | **`33.24 Mbps` avg / `37.24 Mbps` max** *(`0` `fec_recov`)* | **`51.1×` avg** |
 | **espnow-mega Unicast (1 m, 60 s, `v0.0.4`)** | **`33.16 Mbps` avg / `45.48 Mbps` max** | **`51.0×` avg / `70.0×` peak** |
 | **espnow-mega Unicast (5 m, 60 s, `v0.0.4`)** | **`30.11 Mbps` avg / `36.23 Mbps` max** | **`46.3×` avg** |
-| **espnow-mega Unicast (5 m, 5 min, `mega_auth`)** | **`25.48 Mbps` avg / `29.56 Mbps` max** | **`39.2×` avg** |
+| **espnow-mega Unicast (5 m, 5 min, `mega_auth`, `2026-12-21`)** | **`25.48 Mbps` avg / `29.56 Mbps` max** | **`39.2×` avg** |
 | **espnow-mega Broadcast (Desk, `HT40 MCS7 SGI`)** | **`39.06 – 42.64 Mbps`** *(~5.7% unpaced loss)* | **`60.1× – 65.6×` peak** |
-| **Wireless OTA (C6 → S3, warm slot, `win=12`)** | **`306.2 KB/s` e2e** (`2.65 s`, `364.9 KB/s` data, `rtx=0`) | — |
-| **Wireless OTA (signed `mega_auth`, `required=yes`)** | **`285.4 – 298.8 KB/s`** (`2.72–2.85 s`, `rtx=0`) | — |
+| **Wireless OTA (C6 → S3, warm slot, `win=12`, `2026-12-21`)** | **`306.2 KB/s` e2e** (`2.65 s`, `364.9 KB/s` data, `rtx=0`) | — |
+| **Wireless OTA (signed `mega_auth`, `required=yes`, `2026-12-21`)** | **`285.4 – 298.8 KB/s`** (`2.72–2.85 s`, `rtx=0`) | — |
+| **Unified `v0.1.0` Still Photo (`187.9 KB`, `HT40 MCS7L`, PER `0%`)** | **`19.00 Mbps`** (`81 ms`/photo) | — |
+
+*Throughput rows above are historical `v0.0.4` / `2026-12-21` measurements; `v0.0.5` changed rate-control/TPC/OTA behavior and `v0.1.0` added the unified firmware. Unified `v0.1.0` hardware verification (`2026-12-23`) covered wireless OTA, all local/remote mode switches, 720p video at ~`30 FPS`, and the still-photo row above (`19.00 Mbps`, PER `0%`, RSSI `-61 dBm`, `HT40 MCS7L`).*
 
 ### Live Video & Still Photo
 - **720p30 Live Stream (`1280×720` MJPEG, Ch 13):** **`29.9 FPS / 5.12 Mbps`**, `FEC +0`, `reasm p95 = 16 ms` (photo above).
 - **1080p Desk (`1920×1080` MJPEG):** **`23 FPS / 12.47 Mbps`** over the air (`0` drops); host recording via C6 USB-Serial/JTAG is bounded by the ~`5.7 Mbps` CDC ceiling.
-- **Still Photo (`2048×1536` QXGA JPEG, ~1 m):** `~79.6 KB` per photo in `51–60 ms` (`10.9–12.8 Mbps`).
+- **Unified `v0.1.0` mode switching (`2026-12-23`):** one ~`941 KB` image; all `mode bench|video|still|reset` and `remote mode ...` switches verified, 720p video at ~`30 FPS`, wireless OTA verified.
+- **Still Photo (`2048×1536` QXGA JPEG):** `v0.0.4` baseline (`~1 m`) `~79.6 KB` per photo in `51–60 ms` (`10.9–12.8 Mbps`); **unified `v0.1.0` hardware-verified (`2026-12-23`):** **`187.9 KB` in `81 ms` (`19.00 Mbps`, PER `0%`, RSSI `-61 dBm`, `HT40 MCS7L`)**.
 
 ---
 
@@ -138,8 +142,34 @@ python3 tools/ota_push.py /dev/ttyACM0 espnow-live-video/build/espnow-live-video
 - On reboot into a newly written OTA slot (`ESP_OTA_IMG_PENDING_VERIFY`), each app calls `ota_mgr_confirm_boot_health()` only after initialization passes (`esp_camera_init()` on Video TX; Wi-Fi/ESP-NOW init on Bench/Still/Video RX). If initialization fails or crashes before confirmation, the bootloader rolls back automatically (or manually via `ota rollback` / `ota_mgr_rollback_now()`).
 - Once confirmed, `ota_mgr_confirm_boot_health()` runs a one-time smart 64 KB block-skip pre-erase of the first 1 MB of the superseded inactive slot (skipped automatically if flash encryption is enabled or if `ota_mgr_set_preerase_enabled(false)` is called, as when `CONFIG_VIDEO_FLASH_REC=y` is enabled).
 - **Cold vs. warm timing:** The first push to an un-erased slot spends ~`2.4 s` erasing during `OTA_BEGIN` (`~160–170 KB/s` e2e); subsequent pushes to a pre-erased slot skip `0xFF` blocks (`OTA_BEGIN ~0.16 s`), reaching **`285–306 KB/s` e2e**.
+- **Saturated-queue handshake (`v0.0.5`):** `OTA_BEGIN` retries every `600 ms` within a `15 s` wall-clock budget with a pre-erase progress ACK and `6 Mbps` fallback only after `5` unanswered attempts; `OTA_COMMIT` retries every `1 s` within `12.5 s`, and the negotiated peer data rate is restored afterwards. Wire details in [`docs/PROTOCOL.md` §9.3](docs/PROTOCOL.md).
 
-### 4. Periodic Still-Photo Transfer (`examples/still-photo-test`)
+### 4. Unified Bench + Video + Still Firmware (`espnow-mega-unified`)
+One image carries all three apps (`bench`, `video`, `still`) with NVS-persisted mode switching — no reflash per mode:
+```sh
+source ~/esp/esp-idf-v5.4/export.sh
+cd espnow-mega-unified
+
+# ESP32-S3 Sense (TX: Bench TX + Video TX + Still TX, Octal PSRAM, 240 MHz)
+idf.py -B build-unified-s3 set-target esp32s3   # applies sdkconfig.defaults + sdkconfig.defaults.esp32s3
+idf.py -B build-unified-s3 build
+idf.py -B build-unified-s3 -p /dev/ttyACM0 flash monitor
+
+# ESP32-C6 (RX: Bench RX + Video RX + Still RX, 160 MHz)
+idf.py -B build-unified-c6 set-target esp32c6   # applies sdkconfig.defaults + sdkconfig.defaults.esp32c6
+idf.py -B build-unified-c6 build
+idf.py -B build-unified-c6 -p /dev/ttyACM0 flash monitor
+```
+The compile default is `bench` (`CONFIG_UNIFIED_DEFAULT_MODE_BENCH=y` in `sdkconfig.defaults`). Switch modes at runtime from the console (state lives in NVS `mega_cfg/app_mode`):
+```sh
+mode show              # active mode | next-boot NVS mode | compile default
+mode video             # save to NVS and auto-reboot when switching from the active mode
+remote mode still      # switch the linked peer over ESP-NOW and reboot it (unified peer required)
+mode reset             # clear NVS override; reboot if the compile default differs
+```
+The unified image is ~`941 KB` (measured `940,848 B` ESP32-C6 / `941,776 B` ESP32-S3, ~`48%` of the `1.92 MB` / `0x1E0000` OTA slot) and keeps full wireless OTA support (`tools/ota_push.py`).
+
+### 5. Periodic Still-Photo Transfer (`examples/still-photo-test`)
 1. Flash **RX Bridge** (`esp32c6`, `Device Role: RX` in `idf.py menuconfig`) and note its MAC address.
 2. Flash **Camera TX** (`esp32s3`, `Device Role: TX`, set `CONFIG_PEER_MAC` to the C6 RX MAC).
 3. Capture `2048×1536` (QXGA) JPEGs on Linux:
@@ -148,7 +178,7 @@ python3 examples/still-photo-test/receiver.py --port /dev/ttyACM0 --out-dir capt
 ```
 *(Flags: `--port`, `--baud`, `--out-dir`, `--csv`, `--timeout` default `360` s, `--read-file` for offline replay.)*
 
-### 5. Host Unit Tests
+### 6. Host Unit Tests
 ```sh
 make test && make test-san && make clean
 ```
@@ -157,18 +187,20 @@ make test && make test-san && make clean
 
 ## Runtime Console, Remote Control, Idle Sleep & Auth
 
-Both `esp32-p2p-bench` and `espnow-live-video` expose a non-blocking USB-Serial/JTAG console (`rt_cfg`, direct-write replies visible even under `ESP_LOG_NONE` on Video RX) and ESP-NOW remote control (`RCFG` v1/v2 over 6 Mbps 11g unicast).
+`esp32-p2p-bench`, `espnow-live-video`, `examples/still-photo-test`, and `espnow-mega-unified` expose a non-blocking USB-Serial/JTAG console (`rt_cfg`, direct-write replies visible even under `ESP_LOG_NONE` on Video RX) and ESP-NOW remote control (`RCFG` v1/v2 over 6 Mbps 11g unicast). Runtime `mode` switching is available only in the unified firmware.
 
 | Command | Scope | Arguments | Apply Mode |
 | :--- | :--- | :--- | :--- |
 | `chan` | Local (all) | `[show\|<1..13>\|auto\|reset]` | NVS (`reboot` to apply) |
+| `mode` | Local (unified only) | `[show\|bench\|video\|still\|reset]` | NVS + **auto-reboot** (no reboot if target is already active) |
 | `role` / `peer` | Local (bench) | `tx\|rx\|reset` / `<MAC>\|reset` | NVS (`reboot` to apply) |
 | `vid` | Local (video TX) | `[show\|reset]` | NVS (`reboot` for `res`/`fb`) |
 | `res` / `fb` (`fb_count`) | Local (video TX) | `<1080p\|720p\|vga\|reset>` / `<1..6\|reset>` | NVS (`reboot` to apply) |
 | `q` (`quality`) / `fps` | Local (video TX) | `<4..63\|reset>` / `<5..60\|auto\|0\|reset>` | NVS, **live** (next frame) |
 | `sleep` | Local (bench, video TX) | `[show\|<10..3600>\|off\|0\|usb on\|off\|reset]` | NVS, **live** |
-| `ota` / `reboot` / `help` | Local (all) | `ota [status\|send\|rollback\|abort]` | Immediate |
+| `ota` / `reboot` / `help` | Local (all) | `ota [status\|send\|rollback\|abort\|ping]` | Immediate |
 | `remote show` | Remote (bench, video RX→TX) | — | Read-only ACK |
+| `remote mode` | Remote (unified; bench/video/still) | `<bench\|video\|still\|reset>` | NVS on peer + **auto-reboot** (`ERR_UNSUP` on standalone peer) |
 | `remote stop` / `remote start` | Remote (video RX→TX) | aliases: `pause`/`resume`, `remote tx stop\|start\|off\|on` | **Live** (no reboot) |
 | `remote q` / `remote fps` | Remote (video RX→TX) | `<4..63\|reset>` / `<5..60\|auto\|0\|reset>` | NVS, **live** (no reboot) |
 | `remote sleep` | Remote (bench, video RX→TX) | `<10..3600\|off>` | NVS, **live** (no reboot) |
@@ -176,6 +208,7 @@ Both `esp32-p2p-bench` and `espnow-live-video` expose a non-blocking USB-Serial/
 | `remote chan` / `remote role` | Remote (all / bench only) | `<1..13\|auto>` / `<tx\|rx>` | NVS + **auto-reboot** |
 | `remote reboot` | Remote (bench, video RX→TX) | — | ACK + **reboot** |
 
+- **Console robustness (`v0.0.5`):** `ota ping` replies `OTA_HOST_PONG`; malformed host OTA commands (`bpush`/`push`/`chunk`/`commit`) fail fast with `OTA_HOST_ERR BAD_CMD`; stale partial console lines expire. Remote-config/OTA RX peer resolution follows explicit NVS/Kconfig → linked peer → bonded `last_peer`, treating the placeholder `02:00:00:00:00:01` as unset.
 - **Idle deep sleep (`idle_sleep`, default OFF):** Supported on `esp32-p2p-bench` (TX & RX) and `espnow-live-video` (**TX only**; Video RX never sleeps). When unlinked for `timeout_s`, the board enters deep sleep for `15 s` (Video TX calls `esp_camera_deinit()` first), then wakes on timer, finishes channel scan, resets the listen window, and listens on Ch 11 for **`12 s` RF** or **`20 s` when USB is enumerated** (with `60 s` console grace and `usb_inhibit` off by default so USB boards also cool down).
 - **Linux USB-Serial/JTAG DTR/RTS warning (`tools/serial_safe.py`):** Plain `pyserial` (`ser.dtr=False; ser.rts=False`) emits two separate `ioctl`s that can toggle ESP32-C6/S3 into chip reset or ROM download mode (`/dev/ttyACM*` stays present with 0 bytes output). Open serial ports via `tools/serial_safe.py` (`open_serial_safe`, which clears `termios.HUPCL` and atomically clears `DTR|RTS` in one `TIOCMSET` call; `ota_push.py` and `viewer.py` already use it).
 - **Control-plane authentication (`mega_auth`):** Under `Component config -> ESP-NOW Mega Core`, set `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` to a 64-hex-char (256-bit) key generated with `python3 -c "import secrets; print(secrets.token_hex(32))"` and keep `CONFIG_ESPNOW_MEGA_AUTH_REQUIRED=y` (default) to reject unauthenticated `remote_cfg` v1 and unsigned OTA control frames. Leave `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` empty for open bench compatibility.

@@ -1,6 +1,6 @@
 # `espnow-mega` Verified Test & Benchmark Results
 
-> **Release Scope:** Includes verified **`2026-12-21`**, **`v0.0.4` (2026-12-20)**, **`v0.0.3` (2026-12-19)**, and **`v0.0.2` (2026-12-18)** benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Most older video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`. *(Naming note: historical sections below reference the app-level `CONFIG_BENCH_HW_STATS_DEBUG` / `CONFIG_VIDEO_HW_STATS_DEBUG` options, which now `select CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG` in `espnow_mega_core`.)*
+> **Release Scope:** Includes verified **`2026-12-23` (`v0.1.0` unified / `v0.0.5`)**, **`2026-12-21`**, **`v0.0.4` (2026-12-20)**, **`v0.0.3` (2026-12-19)**, and **`v0.0.2` (2026-12-18)** benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Most older video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`. *(Naming note: historical sections below reference the app-level `CONFIG_BENCH_HW_STATS_DEBUG` / `CONFIG_VIDEO_HW_STATS_DEBUG` options, which now `select CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG` in `espnow_mega_core`.)*
 
 All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified Wi-Fi binary blobs or kernel patches) using:
 - **Seeed XIAO ESP32-C6** (`BASE MAC 10:bd:a3:xx:xx:xx`, `GPIO3=0` RF switch enable, `GPIO14=1` external u.FL antenna unless noted)
@@ -41,6 +41,23 @@ All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified 
 
 ---
 
+### `v0.0.5` / `v0.1.0` Verified Results (2026-12-23, HW Debug Stats OFF)
+
+Hardware-verified on the unified firmware (`espnow-mega-unified`, `v0.1.0`), one image per role: XIAO ESP32-C6 RX (Bench/Video/Still RX) and XIAO ESP32-S3 Sense TX (Bench/Video/Still TX). `v0.0.5` was a behavior/fix release (CCA-aware rate control + TPC decoupling, OTA BEGIN/COMMIT handshake, remote app-mode/bonding, robust console, still ACK race + post-OTA re-handshake); neither release adds a new desk/5 m throughput sweep — the latest throughput numbers remain the `v0.0.4` / `2026-12-21` tables above and below.
+
+| Scenario | Firmware | Config / Conditions | Result | Label |
+| :--- | :--- | :--- | :--- | :--- |
+| **Unified image size (C6 RX / S3 TX)** | `v0.1.0` | `espnow-mega-unified` build outputs (`build-unified-c6`, `build-unified-s3`) | **`940,848 B` / `941,776 B`** (~`941 KB`, ~`48%` of the `1,966,080 B` `0x1E0000` OTA slot) | Measured binary size; slot size code-derived (`partitions_ota.csv`) |
+| **Still Photo (QXGA JPEG)** | `v0.1.0` unified | Hardware-verified `2026-12-23`; `RSSI -61 dBm`, `HT40 MCS7L`, `PER 0%` | **`187.9 KB` in `81 ms`** (**`19.00 Mbps`**) | Measured |
+| **Live 720p video** | `v0.1.0` unified | Hardware-verified `2026-12-23` | **~`30 FPS`** | Measured |
+| **Runtime mode switching** | `v0.1.0` unified | Local `mode bench\|video\|still\|reset` and remote `remote mode ...` | **All switches verified** (NVS-persisted; auto-reboot on change) | Measured |
+| **Wireless OTA** | `v0.1.0` unified | Unified images, hardware-verified `2026-12-23` | **Verified** | Measured |
+| **Rate control CCA hint + TPC decoupling** | `v0.0.5` | `LINK_OBS_CCA` hint (inflated airtime + elevated RTT p50) suppresses goodput-reversal/soft-cap strikes at `PER < 2%`; `tx_tpc_is_probing` excludes experimental TX power-backoff from cap strikes | Behavior change (no new throughput sweep) | Code-derived (`rate_ctrl.c`, `link_obs.c`, `tx_tpc.h`) |
+| **OTA BEGIN/COMMIT handshake** | `v0.0.5` | `600 ms` BEGIN retry / `15 s` budget, `6 Mbps` fallback after 5 attempts, pre-erase progress ACK + `4 s` retry defer, `1 s` COMMIT retry / `12.5 s` budget | Survives saturated TX queue | Code-derived (`ota_proto.h`, `ota_mgr.c`) |
+
+`v0.0.5` also fixed the still-photo ACK timing race (cached/resent ACKs by `photo_id`), added post-OTA/dead-link re-handshake with rendezvous fallback, peer resolution/bonding (`explicit → linked → last_peer`), and robust console commands (`ota ping`/`PONG`, fast `BAD_CMD`).
+
+---
 
 ### `v0.0.4` Verified Benchmarks (2026-12-20, HW Debug Stats OFF)
 
