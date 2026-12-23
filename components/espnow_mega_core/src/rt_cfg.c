@@ -163,6 +163,69 @@ const char *rt_cfg_format_vid_fps(uint8_t fps, char *buf, size_t buf_len) {
     return buf;
 }
 
+const char *rt_cfg_app_mode_name(uint8_t mode) {
+    switch (mode) {
+        case RT_CFG_APP_MODE_BENCH: return "bench";
+        case RT_CFG_APP_MODE_VIDEO: return "video";
+        case RT_CFG_APP_MODE_STILL: return "still";
+        default:                    return "unknown";
+    }
+}
+
+bool rt_cfg_parse_app_mode(const char *str, uint8_t *out_mode) {
+    if (!str || !out_mode) return false;
+    if (ascii_strieq(str, "bench") || ascii_strieq(str, "p2p") || strcmp(str, "0") == 0) {
+        *out_mode = (uint8_t)RT_CFG_APP_MODE_BENCH;
+        return true;
+    }
+    if (ascii_strieq(str, "video") || ascii_strieq(str, "vid") || strcmp(str, "1") == 0) {
+        *out_mode = (uint8_t)RT_CFG_APP_MODE_VIDEO;
+        return true;
+    }
+    if (ascii_strieq(str, "still") || ascii_strieq(str, "photo") || strcmp(str, "2") == 0) {
+        *out_mode = (uint8_t)RT_CFG_APP_MODE_STILL;
+        return true;
+    }
+    return false;
+}
+
+uint8_t rt_cfg_resolve_app_mode(uint8_t default_mode, bool has_nvs, uint8_t nvs_val) {
+    if (has_nvs && nvs_val <= (uint8_t)RT_CFG_APP_MODE_STILL) {
+        return nvs_val;
+    }
+    if (default_mode <= (uint8_t)RT_CFG_APP_MODE_STILL) {
+        return default_mode;
+    }
+    return (uint8_t)RT_CFG_APP_MODE_BENCH;
+}
+
+bool rt_cfg_app_mode_needs_reboot(uint8_t active_mode, uint8_t target_mode) {
+    return (target_mode <= (uint8_t)RT_CFG_APP_MODE_STILL) && (target_mode != active_mode);
+}
+
+static bool ascii_contains_ci(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !needle[0]) return false;
+    for (const char *h = haystack; *h; h++) {
+        const char *a = h;
+        const char *b = needle;
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
+            a++;
+            b++;
+        }
+        if (*b == '\0') return true;
+    }
+    return false;
+}
+
+bool rt_cfg_line_looks_like_ota_host(const char *line) {
+    if (!line) return false;
+    return ascii_contains_ci(line, "ota bpush") ||
+           ascii_contains_ci(line, "ota push") ||
+           ascii_contains_ci(line, "ota chunk") ||
+           ascii_contains_ci(line, "ota commit") ||
+           ascii_contains_ci(line, "ota ping");
+}
+
 static bool parse_u32_decimal(const char *s, uint32_t max_val, uint32_t *out_val) {
     if (!s || *s == '\0') return false;
     uint32_t v = 0U;
@@ -276,6 +339,10 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
             out.type = RT_CFG_CMD_OTA_COMMIT;
             return out;
         }
+        if (ntok == 2 && ascii_strieq(tok[1], "ping")) {
+            out.type = RT_CFG_CMD_OTA_PING;
+            return out;
+        }
         if (ntok == 5 && ascii_strieq(tok[1], "push")) {
             /* ota push <size> <chip_id> <sha256_hex> */
             uint32_t sz = 0U;
@@ -337,6 +404,25 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
             out.ota_size = sz;
             out.ota_chip_id = (uint16_t)cid;
             out.ota_window = (uint8_t)win;
+            return out;
+        }
+        out.type = RT_CFG_CMD_INVALID;
+        return out;
+    }
+
+    if (ascii_strieq(tok[0], "mode")) {
+        if (ntok == 1 || (ntok == 2 && (ascii_strieq(tok[1], "show") || strcmp(tok[1], "?") == 0))) {
+            out.type = RT_CFG_CMD_APP_MODE_SHOW;
+            return out;
+        }
+        if (ntok == 2 && (ascii_strieq(tok[1], "reset") || ascii_strieq(tok[1], "default"))) {
+            out.type = RT_CFG_CMD_APP_MODE_CLR;
+            return out;
+        }
+        uint8_t m = 0U;
+        if (ntok == 2 && rt_cfg_parse_app_mode(tok[1], &m)) {
+            out.type = RT_CFG_CMD_APP_MODE_SET;
+            out.app_mode = m;
             return out;
         }
         out.type = RT_CFG_CMD_INVALID;
@@ -481,6 +567,21 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
             if (ascii_strieq(tok[2], "rx")) {
                 out.type = RT_CFG_CMD_REMOTE_ROLE;
                 out.role = RT_CFG_ROLE_RX;
+                return out;
+            }
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
+        if (ntok == 3 && ascii_strieq(tok[1], "mode")) {
+            if (ascii_strieq(tok[2], "reset") || ascii_strieq(tok[2], "default")) {
+                out.type = RT_CFG_CMD_REMOTE_APP_MODE;
+                out.app_mode = RT_CFG_APP_MODE_RESET;
+                return out;
+            }
+            uint8_t m = 0U;
+            if (rt_cfg_parse_app_mode(tok[2], &m)) {
+                out.type = RT_CFG_CMD_REMOTE_APP_MODE;
+                out.app_mode = m;
                 return out;
             }
             out.type = RT_CFG_CMD_INVALID;
@@ -848,6 +949,9 @@ static rt_cfg_vid_q_cb_t            s_vid_q_cb        = NULL;
 static uint8_t                      s_vid_default_fps = 0U;
 static uint8_t                      s_vid_active_fps  = 0U;
 static rt_cfg_vid_fps_cb_t          s_vid_fps_cb      = NULL;
+static bool                         s_app_mode_enabled = false;
+static uint8_t                      s_app_mode_default = (uint8_t)RT_CFG_APP_MODE_BENCH;
+static uint8_t                      s_app_mode_active  = (uint8_t)RT_CFG_APP_MODE_BENCH;
 static volatile int64_t             s_last_console_us = -1;
 static bool                         s_ota_push_active = false;
 static bool                         s_ota_bin_mode = false;
@@ -976,6 +1080,55 @@ esp_err_t rt_cfg_clear_peer_mac(void) {
     if (err != ESP_OK) return err;
     err = nvs_erase_key(h, RT_CFG_NVS_KEY_PEER);
     if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) {
+        esp_err_t e2 = nvs_erase_key(h, RT_CFG_NVS_KEY_LAST_PEER);
+        if (e2 != ESP_OK && e2 != ESP_ERR_NVS_NOT_FOUND) err = e2;
+    }
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+bool rt_cfg_load_last_peer_mac(uint8_t out_mac[6], char out_str[18]) {
+    bool ok = false;
+    nvs_handle_t h;
+    if (nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        char buf[24] = {0};
+        size_t len = sizeof(buf);
+        if (nvs_get_str(h, RT_CFG_NVS_KEY_LAST_PEER, buf, &len) == ESP_OK) {
+            uint8_t tmp[6];
+            if (rt_cfg_parse_mac(buf, tmp, out_str) &&
+                !remote_cfg_is_placeholder_mac(tmp)) {
+                static const uint8_t zero_mac[6]  = { 0, 0, 0, 0, 0, 0 };
+                static const uint8_t bcast_mac[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+                if (memcmp(tmp, zero_mac, 6) != 0 && memcmp(tmp, bcast_mac, 6) != 0) {
+                    if (out_mac) memcpy(out_mac, tmp, 6);
+                    ok = true;
+                }
+            }
+        }
+        nvs_close(h);
+    }
+    return ok;
+}
+
+esp_err_t rt_cfg_save_last_peer_mac(const uint8_t mac[6]) {
+    if (!mac || remote_cfg_is_placeholder_mac(mac)) return ESP_ERR_INVALID_ARG;
+    static const uint8_t zero_mac[6]  = { 0, 0, 0, 0, 0, 0 };
+    static const uint8_t bcast_mac[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    if (memcmp(mac, zero_mac, 6) == 0 || memcmp(mac, bcast_mac, 6) == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t cur[6];
+    if (rt_cfg_load_last_peer_mac(cur, NULL) && memcmp(cur, mac, 6) == 0) {
+        return ESP_OK; /* Already persisted: avoid unnecessary NVS flash wear */
+    }
+    char s[18];
+    rt_cfg_format_mac(mac, s);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_str(h, RT_CFG_NVS_KEY_LAST_PEER, s);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
     return err;
@@ -1285,7 +1438,11 @@ static void rt_cfg_console_reply(char level, const char *fmt, ...) {
 
 bool rt_cfg_console_has_pending_rx(void) {
 #if RT_CFG_POLL_USB_JTAG_LL
-    return s_ota_push_active || usb_serial_jtag_ll_rxfifo_data_available();
+    if (s_ota_push_active) return true;
+    if (usb_serial_jtag_is_driver_installed()) {
+        return false; /* ISR driver drains HW RX FIFO into ringbuffer */
+    }
+    return usb_serial_jtag_ll_rxfifo_data_available();
 #else
     return false;
 #endif
@@ -1370,6 +1527,49 @@ void rt_cfg_console_set_vid_fps_hook(rt_cfg_vid_fps_cb_t cb) {
 
 void rt_cfg_console_set_custom_cmd_hook(rt_cfg_custom_cmd_cb_t cb) {
     s_custom_cmd_cb = cb;
+}
+
+uint8_t rt_cfg_load_app_mode(uint8_t default_mode, bool *from_nvs_out) {
+    bool has_nvs = false;
+    uint8_t nvs_val = 0U;
+    nvs_handle_t h;
+    if (nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, RT_CFG_NVS_KEY_APP_MODE, &nvs_val) == ESP_OK &&
+            nvs_val <= (uint8_t)RT_CFG_APP_MODE_STILL) {
+            has_nvs = true;
+        }
+        nvs_close(h);
+    }
+    if (from_nvs_out) *from_nvs_out = has_nvs;
+    return rt_cfg_resolve_app_mode(default_mode, has_nvs, nvs_val);
+}
+
+esp_err_t rt_cfg_save_app_mode(uint8_t mode) {
+    if (mode > (uint8_t)RT_CFG_APP_MODE_STILL) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(h, RT_CFG_NVS_KEY_APP_MODE, mode);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t rt_cfg_clear_app_mode(void) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_erase_key(h, RT_CFG_NVS_KEY_APP_MODE);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+void rt_cfg_console_configure_app_mode(uint8_t default_mode, uint8_t active_mode) {
+    s_app_mode_enabled = true;
+    s_app_mode_default = (default_mode <= (uint8_t)RT_CFG_APP_MODE_STILL) ? default_mode : (uint8_t)RT_CFG_APP_MODE_BENCH;
+    s_app_mode_active  = (active_mode <= (uint8_t)RT_CFG_APP_MODE_STILL) ? active_mode : (uint8_t)RT_CFG_APP_MODE_BENCH;
 }
 
 void rt_cfg_console_configure_bench(bool is_tx, bool kconfig_is_tx,
@@ -1534,6 +1734,10 @@ static void rt_cfg_handle_line(const char *line) {
             rt_cfg_console_reply('I', "%s", st_buf);
             return;
         }
+
+        case RT_CFG_CMD_OTA_PING:
+            rt_cfg_host_reply("\nOTA_HOST_PONG\n");
+            return;
 
         case RT_CFG_CMD_OTA_SEND:
             if (s_ota_send_cb) {
@@ -1959,15 +2163,90 @@ static void rt_cfg_handle_line(const char *line) {
             }
             return;
 
+        case RT_CFG_CMD_APP_MODE_SHOW: {
+            if (!s_app_mode_enabled) {
+                rt_cfg_console_reply('W', "Runtime 'mode' switching requires espnow-mega-unified firmware");
+                return;
+            }
+            bool from_nvs = false;
+            uint8_t next_m = rt_cfg_load_app_mode(s_app_mode_default, &from_nvs);
+            rt_cfg_console_reply('I', "App mode: active=%s | next_boot=%s (src=%s, default=%s)",
+                                 rt_cfg_app_mode_name(s_app_mode_active),
+                                 rt_cfg_app_mode_name(next_m),
+                                 from_nvs ? "nvs" : "kconfig",
+                                 rt_cfg_app_mode_name(s_app_mode_default));
+            return;
+        }
+
+        case RT_CFG_CMD_APP_MODE_SET: {
+            if (!s_app_mode_enabled) {
+                rt_cfg_console_reply('W', "Runtime 'mode' switching requires espnow-mega-unified firmware");
+                return;
+            }
+            esp_err_t err = rt_cfg_save_app_mode(cmd.app_mode);
+            if (err == ESP_OK) {
+                if (rt_cfg_app_mode_needs_reboot(s_app_mode_active, cmd.app_mode)) {
+                    rt_cfg_console_reply('I', "Saved mode=%s to NVS -> rebooting to switch (was %s)...",
+                                         rt_cfg_app_mode_name(cmd.app_mode),
+                                         rt_cfg_app_mode_name(s_app_mode_active));
+                    vTaskDelay(pdMS_TO_TICKS(150));
+                    esp_restart();
+                } else {
+                    rt_cfg_console_reply('I', "Saved mode=%s to NVS (already active=%s; no reboot needed)",
+                                         rt_cfg_app_mode_name(cmd.app_mode),
+                                         rt_cfg_app_mode_name(s_app_mode_active));
+                }
+            } else {
+                rt_cfg_console_reply('E', "Failed to save mode to NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_APP_MODE_CLR: {
+            if (!s_app_mode_enabled) {
+                rt_cfg_console_reply('W', "Runtime 'mode' switching requires espnow-mega-unified firmware");
+                return;
+            }
+            esp_err_t err = rt_cfg_clear_app_mode();
+            if (err == ESP_OK) {
+                if (rt_cfg_app_mode_needs_reboot(s_app_mode_active, s_app_mode_default)) {
+                    rt_cfg_console_reply('I', "Cleared NVS mode override -> rebooting to default=%s (was %s)...",
+                                         rt_cfg_app_mode_name(s_app_mode_default),
+                                         rt_cfg_app_mode_name(s_app_mode_active));
+                    vTaskDelay(pdMS_TO_TICKS(150));
+                    esp_restart();
+                } else {
+                    rt_cfg_console_reply('I', "Cleared NVS mode override -> default=%s (already active)",
+                                         rt_cfg_app_mode_name(s_app_mode_default));
+                }
+            } else {
+                rt_cfg_console_reply('E', "Failed to clear mode in NVS: 0x%x", (unsigned)err);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_REMOTE_APP_MODE:
+            if (s_remote_cb) {
+                uint16_t arg = (cmd.app_mode == RT_CFG_APP_MODE_RESET) ? REMOTE_CFG_VID_RESET_ARG : (uint16_t)cmd.app_mode;
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_APP_MODE, arg);
+            } else {
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
+            }
+            return;
+
         case RT_CFG_CMD_HELP:
             if (s_bench_cfg_enabled) {
-                rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'remote <show|chan|role|sleep|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'");
+                rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'remote <show|chan|role|mode|sleep|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                                     s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             } else if (s_vid_cfg_enabled && s_vid_cfg_is_tx) {
-                rt_cfg_console_reply('I', "Commands: 'vid [show|reset]' | 'res <1080p|720p|vga|reset>' | 'q <4..63|reset>' | 'fb <1..6|reset>' | 'fps <5..60|auto|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'");
+                rt_cfg_console_reply('I', "Commands: 'vid [show|reset]' | 'res <1080p|720p|vga|reset>' | 'q <4..63|reset>' | 'fb <1..6|reset>' | 'fps <5..60|auto|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                                     s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             } else if (s_vid_cfg_enabled) {
-                rt_cfg_console_reply('I', "Commands: 'remote <show|stop|start|res <1080p|720p|vga|reset>|q <4..63|reset>|fb <1..6|reset>|fps <5..60|auto|reset>|sleep <10..3600|off>|chan <1..13|auto>|reboot>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'");
+                rt_cfg_console_reply('I', "Commands: 'remote <show|mode|stop|start|res <1080p|720p|vga|reset>|q <4..63|reset>|fb <1..6|reset>|fps <5..60|auto|reset>|sleep <10..3600|off>|chan <1..13|auto>|reboot>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                                     s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             } else {
-                rt_cfg_console_reply('I', "Commands: 'chan' (show) | 'chan <1..13>' (fixed JP) | 'chan auto' (scan) | 'chan reset' (kconfig default) | 'ota [status|send|rollback|abort]' | 'reboot'");
+                rt_cfg_console_reply('I', "Commands: 'chan' (show) | 'chan <1..13>' (fixed JP) | 'chan auto' (scan) | 'chan reset' (kconfig default) | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                                     s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             }
             return;
 
@@ -1975,6 +2254,10 @@ static void rt_cfg_handle_line(const char *line) {
         default:
             if (s_custom_cmd_cb && s_custom_cmd_cb(line)) {
                 return;
+            }
+            if (rt_cfg_line_looks_like_ota_host(line)) {
+                /* Fail fast for host OTA uploader instead of letting it wait 20 s for an OTA_HOST_* marker */
+                rt_cfg_host_reply("\nOTA_HOST_ERR BAD_CMD\n");
             }
             rt_cfg_console_reply('W', "Invalid command '%s' (type 'help' for usage; JP channels 1..13 or 'auto')", line);
             return;
@@ -2154,6 +2437,7 @@ static void rt_cfg_console_task(void *arg) {
 
     static char line[1536];
     size_t pos = 0U;
+    int64_t line_last_rx_us = 0;
     uint8_t tmp[64];
     unsigned empty_spins = 0U;
 
@@ -2166,7 +2450,13 @@ static void rt_cfg_console_task(void *arg) {
 
         int got = rt_cfg_read_serial_chunk(tmp, sizeof(tmp), stdin_nonblock);
         if (got > 0) {
-            s_last_console_us = esp_timer_get_time();
+            int64_t now_us = esp_timer_get_time();
+            if (pos > 0U && (now_us - line_last_rx_us) > 2000000LL) {
+                /* Discard stale partial bytes left by earlier noise/disconnects before new command */
+                pos = 0U;
+            }
+            s_last_console_us = now_us;
+            line_last_rx_us = now_us;
             empty_spins = 0U;
             for (int i = 0; i < got; i++) {
                 char c = (char)tmp[i];
@@ -2175,11 +2465,13 @@ static void rt_cfg_console_task(void *arg) {
                         line[pos] = '\0';
                         rt_cfg_handle_line(line);
                         fflush(stdout);
+                        /* Refresh timestamp after blocking commands (e.g. 'remote ...') so
+                         * a follow-up command split across USB packets is not discarded. */
+                        line_last_rx_us = esp_timer_get_time();
+                        s_last_console_us = line_last_rx_us;
                         pos = 0U;
                         if (s_ota_bin_mode) {
-                            /* Discard any remaining '
-' of '
-' right after 'ota bpush' */
+                            /* Discard any remaining newline of CRLF right after 'ota bpush' */
                             if (i + 1 < got && (tmp[i + 1] == '\n' || tmp[i + 1] == '\r')) {
                                 i++;
                             }
@@ -2193,12 +2485,16 @@ static void rt_cfg_console_task(void *arg) {
                 }
             }
         } else if (pos > 0U && empty_spins < 16U) {
-            /* Mid-line USB burst (commands or OTA): yield briefly instead of sleeping a full tick per 64B packet */
+            /* Mid-line USB burst (commands or OTA): yield briefly instead of sleeping between 64B packets */
             empty_spins++;
             taskYIELD();
         } else {
             empty_spins = 0U;
-            vTaskDelay(pdMS_TO_TICKS(s_ota_push_active ? 1 : 20));
+            if (pos > 0U && (esp_timer_get_time() - line_last_rx_us) > 2000000LL) {
+                pos = 0U;
+            }
+            /* Poll at 1 ms while assembling a multi-packet command (e.g. 91B 'ota bpush') or during OTA */
+            vTaskDelay(pdMS_TO_TICKS((s_ota_push_active || pos > 0U) ? 1 : 20));
         }
     }
 }
@@ -2247,7 +2543,7 @@ void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch) {
     if (s_console_started) {
         return;
     }
-    BaseType_t rc = xTaskCreate(rt_cfg_console_task, "rt_cfg_cli", 6144, NULL, 5, NULL);
+    BaseType_t rc = xTaskCreate(rt_cfg_console_task, "rt_cfg_cli", 6144, NULL, 7, NULL);
     if (rc == pdPASS) {
         s_console_started = true;
     } else {

@@ -49,6 +49,7 @@ typedef enum {
     REMOTE_CFG_OP_SET_VID_FB  = 8, /* arg0: 1..6, or 0/0xFFFF=reset */
     REMOTE_CFG_OP_SET_VID_FPS = 9,  /* arg0: 0=auto, 5..60=target fps, 0xFFFF=reset */
     REMOTE_CFG_OP_SET_TX_RUN  = 10, /* arg0: 0=stop/pause TX, 1=start/resume TX */
+    REMOTE_CFG_OP_SET_APP_MODE = 11, /* arg0: 0=bench, 1=video, 2=still, 0xFFFF=reset */
 } remote_cfg_op_t;
 
 #define REMOTE_CFG_VID_RESET_ARG 0xFFFFU
@@ -163,6 +164,41 @@ bool remote_cfg_decode_ack_ex(const uint8_t *buf, size_t len,
 bool remote_cfg_peer_mac_allowed(const uint8_t src_mac[6],
                                  const uint8_t configured_peer_mac[6],
                                  bool has_configured_peer);
+
+/* True if `mac` equals the Kconfig placeholder peer MAC (02:00:00:00:00:01). */
+bool remote_cfg_is_placeholder_mac(const uint8_t mac[6]);
+
+/*
+ * Resolve the effective peer MAC for RX remote-cfg / OTA validation:
+ * - Enforces an explicit NVS override or a non-placeholder Kconfig peer MAC.
+ * - Treats the Kconfig placeholder (02:00:00:00:00:01) when not from NVS as unset
+ *   and falls back to the active linked peer MAC.
+ */
+bool remote_cfg_resolve_rx_peer(const uint8_t configured_mac[6],
+                                bool has_configured,
+                                bool configured_from_nvs,
+                                const uint8_t linked_mac[6],
+                                bool is_linked,
+                                uint8_t out_mac[6]);
+
+/*
+ * Extended RX peer MAC resolver with NVS-bonded last-peer fallback for cross-mode
+ * and post-OTA remote_cfg recovery when RX is unlinked on Rendezvous Ch 11:
+ *   1. Explicit NVS peer or non-placeholder Kconfig peer MAC
+ *   2. Active live linked peer MAC
+ *   3. Bonded NVS last_peer MAC (learned from prior handshake or verified OTA)
+ */
+bool remote_cfg_resolve_rx_peer_ex(const uint8_t configured_mac[6],
+                                   bool has_configured,
+                                   bool configured_from_nvs,
+                                   const uint8_t linked_mac[6],
+                                   bool is_linked,
+                                   const uint8_t bonded_mac[6],
+                                   bool has_bonded,
+                                   uint8_t out_mac[6]);
+
+/* True if TX remote_cfg should fall back to Rendezvous Ch after operating-ch attempts fail. */
+bool remote_cfg_should_try_rendezvous(uint8_t cur_ch, uint8_t rendezvous_ch, bool got_ack);
 
 /* Pack/unpack optional video TX config inside remote_cfg_ack_t.vid_cfg_packed (zero wire size change). */
 uint16_t remote_cfg_pack_vid(uint8_t res, uint8_t q, uint8_t fb);

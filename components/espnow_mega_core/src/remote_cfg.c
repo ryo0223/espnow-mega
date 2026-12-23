@@ -30,6 +30,8 @@ bool remote_cfg_op_valid(uint8_t op, uint16_t arg0) {
             return (arg0 == 0U) || (arg0 >= 5U && arg0 <= 60U) || (arg0 == REMOTE_CFG_VID_RESET_ARG);
         case REMOTE_CFG_OP_SET_TX_RUN:
             return (arg0 <= 1U); /* 0 = stop/pause, 1 = start/resume */
+        case REMOTE_CFG_OP_SET_APP_MODE:
+            return (arg0 <= 2U) || (arg0 == REMOTE_CFG_VID_RESET_ARG); /* 0=bench, 1=video, 2=still, 0xFFFF=reset */
         default:
             return false;
     }
@@ -259,16 +261,61 @@ bool remote_cfg_decode_ack_ex(const uint8_t *buf, size_t len,
     return remote_cfg_decode_ack(buf, len, out);
 }
 
+static bool rcfg_mac_is_usable(const uint8_t mac[6]) {
+    if (!mac) return false;
+    static const uint8_t zero_mac[6]  = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    static const uint8_t bcast_mac[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    return (memcmp(mac, zero_mac, 6) != 0 && memcmp(mac, bcast_mac, 6) != 0);
+}
+
+bool remote_cfg_is_placeholder_mac(const uint8_t mac[6]) {
+    if (!mac) return false;
+    static const uint8_t placeholder_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    return (memcmp(mac, placeholder_mac, 6) == 0);
+}
+
+bool remote_cfg_resolve_rx_peer_ex(const uint8_t configured_mac[6],
+                                   bool has_configured,
+                                   bool configured_from_nvs,
+                                   const uint8_t linked_mac[6],
+                                   bool is_linked,
+                                   const uint8_t bonded_mac[6],
+                                   bool has_bonded,
+                                   uint8_t out_mac[6]) {
+    if (has_configured && rcfg_mac_is_usable(configured_mac) &&
+        (configured_from_nvs || !remote_cfg_is_placeholder_mac(configured_mac))) {
+        if (out_mac) memcpy(out_mac, configured_mac, 6);
+        return true;
+    }
+    if (is_linked && rcfg_mac_is_usable(linked_mac)) {
+        if (out_mac) memcpy(out_mac, linked_mac, 6);
+        return true;
+    }
+    if (has_bonded && rcfg_mac_is_usable(bonded_mac) && !remote_cfg_is_placeholder_mac(bonded_mac)) {
+        if (out_mac) memcpy(out_mac, bonded_mac, 6);
+        return true;
+    }
+    return false;
+}
+
+bool remote_cfg_resolve_rx_peer(const uint8_t configured_mac[6],
+                                bool has_configured,
+                                bool configured_from_nvs,
+                                const uint8_t linked_mac[6],
+                                bool is_linked,
+                                uint8_t out_mac[6]) {
+    return remote_cfg_resolve_rx_peer_ex(configured_mac, has_configured, configured_from_nvs,
+                                         linked_mac, is_linked, NULL, false, out_mac);
+}
+
+bool remote_cfg_should_try_rendezvous(uint8_t cur_ch, uint8_t rendezvous_ch, bool got_ack) {
+    return (!got_ack && rendezvous_ch >= 1U && rendezvous_ch <= 13U && cur_ch != rendezvous_ch);
+}
+
 bool remote_cfg_peer_mac_allowed(const uint8_t src_mac[6],
                                  const uint8_t configured_peer_mac[6],
                                  bool has_configured_peer) {
-    if (!has_configured_peer || !src_mac || !configured_peer_mac) {
-        return false;
-    }
-    static const uint8_t zero_mac[6]  = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-    static const uint8_t bcast_mac[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-    if (memcmp(configured_peer_mac, zero_mac, 6) == 0 ||
-        memcmp(configured_peer_mac, bcast_mac, 6) == 0) {
+    if (!has_configured_peer || !src_mac || !rcfg_mac_is_usable(configured_peer_mac)) {
         return false;
     }
     return (memcmp(src_mac, configured_peer_mac, 6) == 0);
@@ -313,6 +360,7 @@ const char *remote_cfg_op_name(remote_cfg_op_t op) {
         case REMOTE_CFG_OP_SET_VID_FB:  return "fb";
         case REMOTE_CFG_OP_SET_VID_FPS: return "fps";
         case REMOTE_CFG_OP_SET_TX_RUN:  return "tx";
+        case REMOTE_CFG_OP_SET_APP_MODE: return "mode";
         default:                        return "unknown";
     }
 }

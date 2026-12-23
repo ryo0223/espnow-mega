@@ -32,13 +32,23 @@ extern "C" {
 #define RT_CFG_NVS_NAMESPACE   "mega_cfg"
 #define RT_CFG_NVS_KEY_CHAN    "fixed_ch"
 #define RT_CFG_NVS_KEY_ROLE    "bench_role"
-#define RT_CFG_NVS_KEY_PEER    "peer_mac"
+#define RT_CFG_NVS_KEY_PEER      "peer_mac"
+#define RT_CFG_NVS_KEY_LAST_PEER "last_peer"
 #define RT_CFG_NVS_KEY_SLEEP     "idle_slp"
 #define RT_CFG_NVS_KEY_SLEEP_USB "slp_usb"
 #define RT_CFG_NVS_KEY_VID_RES   "vid_res"
 #define RT_CFG_NVS_KEY_VID_Q     "vid_q"
 #define RT_CFG_NVS_KEY_VID_FB    "vid_fb"
 #define RT_CFG_NVS_KEY_VID_FPS   "vid_fps"
+#define RT_CFG_NVS_KEY_APP_MODE  "app_mode"
+
+typedef enum {
+    RT_CFG_APP_MODE_BENCH = 0, /* P2P throughput benchmark (fast_espnow) */
+    RT_CFG_APP_MODE_VIDEO = 1, /* Live MJPEG video streaming (espnow-live-video) */
+    RT_CFG_APP_MODE_STILL = 2, /* Periodic high-res still photo transfer (still-photo-test) */
+} rt_cfg_app_mode_t;
+
+#define RT_CFG_APP_MODE_RESET 0xFFU
 
 typedef enum {
     RT_CFG_VID_RES_VGA   = 0, /* 640x480 */
@@ -107,6 +117,11 @@ typedef enum {
     RT_CFG_CMD_REMOTE_VID_FPS  = 43, /* "remote fps <5..60|auto|0|reset|default>" */
     RT_CFG_CMD_REMOTE_TX_STOP  = 44, /* "remote stop", "remote pause", "remote tx stop" */
     RT_CFG_CMD_REMOTE_TX_START = 45, /* "remote start", "remote resume", "remote tx start" */
+    RT_CFG_CMD_APP_MODE_SHOW   = 46, /* "mode", "mode show", "mode ?" */
+    RT_CFG_CMD_APP_MODE_SET    = 47, /* "mode bench", "mode video", "mode still" */
+    RT_CFG_CMD_APP_MODE_CLR    = 48, /* "mode reset", "mode default" */
+    RT_CFG_CMD_REMOTE_APP_MODE = 49, /* "remote mode <bench|video|still|reset|default>" */
+    RT_CFG_CMD_OTA_PING        = 50, /* "ota ping" -> "OTA_HOST_PONG" */
 } rt_cfg_cmd_type_t;
 
 typedef struct {
@@ -127,6 +142,7 @@ typedef struct {
     uint8_t           vid_q;             /* Valid for VID_Q_SET / REMOTE_VID_Q (4..63, 0=reset) */
     uint8_t           vid_fb;            /* Valid for VID_FB_SET / REMOTE_VID_FB (1..6, 0=reset) */
     uint8_t           vid_fps;           /* Valid for VID_FPS_SET / REMOTE_VID_FPS (0=auto, 5..60, 0xFF=reset) */
+    uint8_t           app_mode;          /* Valid for APP_MODE_SET / REMOTE_APP_MODE (0..2, 0xFF=reset) */
 } rt_cfg_cmd_t;
 
 /* Pure-C resolver: prefers valid NVS value (0 or JP 1..13), else valid Kconfig default, else 0 (auto). */
@@ -154,6 +170,14 @@ bool rt_cfg_vid_fps_valid(uint32_t fps);
 uint8_t rt_cfg_resolve_vid_fps(uint8_t default_fps, bool has_nvs, uint8_t nvs_val);
 const char *rt_cfg_format_vid_fps(uint8_t fps, char *buf, size_t buf_len);
 
+/* Pure-C unified firmware app-mode helpers (host-testable). */
+const char *rt_cfg_app_mode_name(uint8_t mode);
+bool rt_cfg_parse_app_mode(const char *str, uint8_t *out_mode);
+uint8_t rt_cfg_resolve_app_mode(uint8_t default_mode, bool has_nvs, uint8_t nvs_val);
+bool rt_cfg_app_mode_needs_reboot(uint8_t active_mode, uint8_t target_mode);
+/* Return true if an invalid command line looks like a host OTA protocol command (bpush/push/chunk/commit). */
+bool rt_cfg_line_looks_like_ota_host(const char *line);
+
 #ifdef ESP_PLATFORM
 /* Load active fixed channel from NVS ("mega_cfg"/"fixed_ch"), falling back to kconfig_default. */
 uint8_t rt_cfg_load_fixed_ch(uint8_t kconfig_default, bool *from_nvs_out);
@@ -163,6 +187,8 @@ esp_err_t rt_cfg_clear_bench_role(void);
 bool rt_cfg_load_peer_mac(const char *kconfig_mac, uint8_t out_mac[6], char out_str[18], bool *from_nvs_out);
 esp_err_t rt_cfg_save_peer_mac(const uint8_t mac[6]);
 esp_err_t rt_cfg_clear_peer_mac(void);
+bool rt_cfg_load_last_peer_mac(uint8_t out_mac[6], char out_str[18]);
+esp_err_t rt_cfg_save_last_peer_mac(const uint8_t mac[6]);
 uint16_t rt_cfg_load_idle_sleep(uint16_t kconfig_default, bool *from_nvs_out);
 esp_err_t rt_cfg_save_idle_sleep(uint16_t timeout_s);
 esp_err_t rt_cfg_clear_idle_sleep(void);
@@ -244,6 +270,12 @@ typedef bool (*rt_cfg_custom_cmd_cb_t)(const char *line);
 void rt_cfg_console_set_custom_cmd_hook(rt_cfg_custom_cmd_cb_t cb);
 /* Load optional control-plane HMAC-SHA256 PSK from Kconfig and bump monotonic NVS boot epoch once per boot. */
 bool rt_cfg_init_auth_from_kconfig(mega_auth_state_t *out);
+/* Unified firmware runtime app-mode persistence ("mega_cfg"/"app_mode"). */
+uint8_t   rt_cfg_load_app_mode(uint8_t default_mode, bool *from_nvs_out);
+esp_err_t rt_cfg_save_app_mode(uint8_t mode);
+esp_err_t rt_cfg_clear_app_mode(void);
+void      rt_cfg_console_configure_app_mode(uint8_t default_mode, uint8_t active_mode);
+
 void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch);
 bool rt_cfg_console_is_running(void);
 #endif

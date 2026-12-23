@@ -2908,6 +2908,62 @@ static void test_rt_cfg(void) {
     assert(c.type == RT_CFG_CMD_PEER_CLR);
     assert(rt_cfg_parse_line("peer badmac").type == RT_CFG_CMD_INVALID);
     assert(rt_cfg_parse_line("peer aa:bb:cc:dd:ee").type == RT_CFG_CMD_INVALID);
+
+    /* Unified firmware app-mode helpers & console parser */
+    assert(strcmp(rt_cfg_app_mode_name(RT_CFG_APP_MODE_BENCH), "bench") == 0);
+    assert(strcmp(rt_cfg_app_mode_name(RT_CFG_APP_MODE_VIDEO), "video") == 0);
+    assert(strcmp(rt_cfg_app_mode_name(RT_CFG_APP_MODE_STILL), "still") == 0);
+    assert(strcmp(rt_cfg_app_mode_name(99U), "unknown") == 0);
+
+    uint8_t m = 99U;
+    assert(rt_cfg_parse_app_mode("bench", &m) && m == RT_CFG_APP_MODE_BENCH);
+    assert(rt_cfg_parse_app_mode("P2P", &m) && m == RT_CFG_APP_MODE_BENCH);
+    assert(rt_cfg_parse_app_mode("0", &m) && m == RT_CFG_APP_MODE_BENCH);
+    assert(rt_cfg_parse_app_mode("VIDEO", &m) && m == RT_CFG_APP_MODE_VIDEO);
+    assert(rt_cfg_parse_app_mode("vid", &m) && m == RT_CFG_APP_MODE_VIDEO);
+    assert(rt_cfg_parse_app_mode("still", &m) && m == RT_CFG_APP_MODE_STILL);
+    assert(rt_cfg_parse_app_mode("photo", &m) && m == RT_CFG_APP_MODE_STILL);
+    assert(rt_cfg_parse_app_mode("2", &m) && m == RT_CFG_APP_MODE_STILL);
+    assert(!rt_cfg_parse_app_mode("3", &m));
+    assert(!rt_cfg_parse_app_mode("bogus", &m));
+
+    assert(rt_cfg_resolve_app_mode(RT_CFG_APP_MODE_BENCH, false, 0U) == RT_CFG_APP_MODE_BENCH);
+    assert(rt_cfg_resolve_app_mode(RT_CFG_APP_MODE_BENCH, true, RT_CFG_APP_MODE_VIDEO) == RT_CFG_APP_MODE_VIDEO);
+    assert(rt_cfg_resolve_app_mode(RT_CFG_APP_MODE_STILL, true, 99U) == RT_CFG_APP_MODE_STILL);
+    assert(rt_cfg_resolve_app_mode(99U, false, 0U) == RT_CFG_APP_MODE_BENCH);
+
+    assert(rt_cfg_app_mode_needs_reboot(RT_CFG_APP_MODE_BENCH, RT_CFG_APP_MODE_VIDEO));
+    assert(rt_cfg_app_mode_needs_reboot(RT_CFG_APP_MODE_VIDEO, RT_CFG_APP_MODE_BENCH));
+    assert(!rt_cfg_app_mode_needs_reboot(RT_CFG_APP_MODE_VIDEO, RT_CFG_APP_MODE_VIDEO));
+    assert(!rt_cfg_app_mode_needs_reboot(RT_CFG_APP_MODE_BENCH, 99U));
+
+    c = rt_cfg_parse_line("mode");
+    assert(c.type == RT_CFG_CMD_APP_MODE_SHOW);
+    c = rt_cfg_parse_line("mode show");
+    assert(c.type == RT_CFG_CMD_APP_MODE_SHOW);
+    c = rt_cfg_parse_line("mode ?");
+    assert(c.type == RT_CFG_CMD_APP_MODE_SHOW);
+    c = rt_cfg_parse_line("MODE VIDEO");
+    assert(c.type == RT_CFG_CMD_APP_MODE_SET && c.app_mode == RT_CFG_APP_MODE_VIDEO);
+    c = rt_cfg_parse_line("mode still");
+    assert(c.type == RT_CFG_CMD_APP_MODE_SET && c.app_mode == RT_CFG_APP_MODE_STILL);
+    c = rt_cfg_parse_line("mode bench");
+    assert(c.type == RT_CFG_CMD_APP_MODE_SET && c.app_mode == RT_CFG_APP_MODE_BENCH);
+    c = rt_cfg_parse_line("mode reset");
+    assert(c.type == RT_CFG_CMD_APP_MODE_CLR);
+    c = rt_cfg_parse_line("mode default");
+    assert(c.type == RT_CFG_CMD_APP_MODE_CLR);
+    assert(rt_cfg_parse_line("mode invalid").type == RT_CFG_CMD_INVALID);
+    assert(rt_cfg_parse_line("mode video extra").type == RT_CFG_CMD_INVALID);
+
+    /* OTA host console ping & fail-fast malformed OTA host line detector */
+    assert(rt_cfg_parse_line("ota ping").type == RT_CFG_CMD_OTA_PING);
+    assert(rt_cfg_parse_line("OTA PING").type == RT_CFG_CMD_OTA_PING);
+    assert(rt_cfg_line_looks_like_ota_host("junk ota bpush 100 13 deadbeef"));
+    assert(rt_cfg_line_looks_like_ota_host("OTA PUSH bad"));
+    assert(rt_cfg_line_looks_like_ota_host("ota ping extra"));
+    assert(!rt_cfg_line_looks_like_ota_host("chan 13"));
+    assert(!rt_cfg_line_looks_like_ota_host("mode video"));
 }
 
 static void test_ota_proto(void) {
@@ -3220,6 +3276,50 @@ static void test_remote_cfg(void) {
     assert(!remote_cfg_peer_mac_allowed(zero, zero, true));
     assert(!remote_cfg_peer_mac_allowed(bcast, bcast, true));
 
+    /* 5b. Placeholder Kconfig peer MAC & Bench RX linked-peer fallback resolution */
+    uint8_t placeholder[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    uint8_t resolved[6]    = { 0 };
+    assert(remote_cfg_is_placeholder_mac(placeholder));
+    assert(!remote_cfg_is_placeholder_mac(pmac));
+    assert(!remote_cfg_is_placeholder_mac(NULL));
+    /* Placeholder from Kconfig (not NVS) falls back to active linked peer */
+    assert(remote_cfg_resolve_rx_peer(placeholder, true, false, pmac, true, resolved));
+    assert(memcmp(resolved, pmac, 6) == 0);
+    /* Placeholder from Kconfig when unlinked -> rejected (no peer) */
+    assert(!remote_cfg_resolve_rx_peer(placeholder, true, false, pmac, false, resolved));
+    /* Explicit NVS peer (even if matching placeholder) is enforced over linked peer */
+    assert(remote_cfg_resolve_rx_peer(placeholder, true, true, pmac, true, resolved));
+    assert(memcmp(resolved, placeholder, 6) == 0);
+    /* Explicit non-placeholder Kconfig peer is enforced over linked peer */
+    assert(remote_cfg_resolve_rx_peer(other, true, false, pmac, true, resolved));
+    assert(memcmp(resolved, other, 6) == 0);
+    /* Unconfigured peer falls back to linked peer; invalid linked MACs rejected */
+    assert(remote_cfg_resolve_rx_peer(zero, false, false, pmac, true, resolved));
+    assert(memcmp(resolved, pmac, 6) == 0);
+    assert(!remote_cfg_resolve_rx_peer(zero, false, false, zero, true, resolved));
+    assert(!remote_cfg_resolve_rx_peer(zero, false, false, bcast, true, resolved));
+
+    /* 5c. Extended RX peer resolver (NVS bonded last_peer fallback) & Ch 11 rendezvous fallback */
+    uint8_t bonded[6] = { 0x24, 0xEC, 0x4A, 0x01, 0x02, 0x03 };
+    /* Placeholder Kconfig + unlinked -> falls back to bonded last_peer (cross-mode / post-OTA) */
+    assert(remote_cfg_resolve_rx_peer_ex(placeholder, true, false, zero, false, bonded, true, resolved));
+    assert(memcmp(resolved, bonded, 6) == 0);
+    /* Live linked peer takes priority over bonded last_peer */
+    assert(remote_cfg_resolve_rx_peer_ex(placeholder, true, false, pmac, true, bonded, true, resolved));
+    assert(memcmp(resolved, pmac, 6) == 0);
+    /* Explicit NVS peer takes priority over both linked and bonded */
+    assert(remote_cfg_resolve_rx_peer_ex(other, true, true, pmac, true, bonded, true, resolved));
+    assert(memcmp(resolved, other, 6) == 0);
+    /* Placeholder/zero/bcast bonded MAC rejected */
+    assert(!remote_cfg_resolve_rx_peer_ex(placeholder, true, false, zero, false, placeholder, true, resolved));
+    assert(!remote_cfg_resolve_rx_peer_ex(placeholder, true, false, zero, false, zero, true, resolved));
+    assert(!remote_cfg_resolve_rx_peer_ex(placeholder, true, false, zero, false, bcast, true, resolved));
+    /* Rendezvous Ch 11 fallback decision */
+    assert(remote_cfg_should_try_rendezvous(13U, 11U, false));
+    assert(!remote_cfg_should_try_rendezvous(11U, 11U, false));
+    assert(!remote_cfg_should_try_rendezvous(13U, 11U, true));
+    assert(!remote_cfg_should_try_rendezvous(13U, 0U, false));
+
     /* 6. Console parser: remote show / chan / role / reboot */
     rt_cfg_cmd_t rc = rt_cfg_parse_line("remote show");
     assert(rc.type == RT_CFG_CMD_REMOTE_SHOW);
@@ -3371,6 +3471,47 @@ static void test_remote_cfg(void) {
     fack.vid_cfg_packed |= 0x1000U;
     assert(remote_cfg_unpack_vid(fack.vid_cfg_packed, &ur, &uq, &ufb) && ur == RT_CFG_VID_RES_720P && uq == 45U && ufb == 6U);
     assert(remote_cfg_ack_get_vid_fps(&fack, &ufps) && ufps == 30U);
+
+    /* 8. Remote unified app-mode switching (bench / video / still / reset) + v2 HMAC auth */
+    rc = rt_cfg_parse_line("remote mode video");
+    assert(rc.type == RT_CFG_CMD_REMOTE_APP_MODE && rc.app_mode == RT_CFG_APP_MODE_VIDEO);
+    rc = rt_cfg_parse_line("remote mode still");
+    assert(rc.type == RT_CFG_CMD_REMOTE_APP_MODE && rc.app_mode == RT_CFG_APP_MODE_STILL);
+    rc = rt_cfg_parse_line("remote mode bench");
+    assert(rc.type == RT_CFG_CMD_REMOTE_APP_MODE && rc.app_mode == RT_CFG_APP_MODE_BENCH);
+    rc = rt_cfg_parse_line("remote mode reset");
+    assert(rc.type == RT_CFG_CMD_REMOTE_APP_MODE && rc.app_mode == RT_CFG_APP_MODE_RESET);
+    rc = rt_cfg_parse_line("remote mode bogus");
+    assert(rc.type == RT_CFG_CMD_INVALID);
+
+    assert(strcmp(remote_cfg_op_name(REMOTE_CFG_OP_SET_APP_MODE), "mode") == 0);
+    assert(remote_cfg_op_valid(REMOTE_CFG_OP_SET_APP_MODE, RT_CFG_APP_MODE_BENCH));
+    assert(remote_cfg_op_valid(REMOTE_CFG_OP_SET_APP_MODE, RT_CFG_APP_MODE_VIDEO));
+    assert(remote_cfg_op_valid(REMOTE_CFG_OP_SET_APP_MODE, RT_CFG_APP_MODE_STILL));
+    assert(remote_cfg_op_valid(REMOTE_CFG_OP_SET_APP_MODE, REMOTE_CFG_VID_RESET_ARG));
+    assert(!remote_cfg_op_valid(REMOTE_CFG_OP_SET_APP_MODE, 3U));
+
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_APP_MODE, RT_CFG_APP_MODE_VIDEO, 25) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) &&
+           req.op == REMOTE_CFG_OP_SET_APP_MODE && req.arg0 == RT_CFG_APP_MODE_VIDEO && req.seq == 25);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_APP_MODE, REMOTE_CFG_VID_RESET_ARG, 26) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) &&
+           req.op == REMOTE_CFG_OP_SET_APP_MODE && req.arg0 == REMOTE_CFG_VID_RESET_ARG);
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_APP_MODE, 3U, 27) == 0U);
+
+    uint8_t auth_buf[sizeof(remote_cfg_auth_req_t)];
+    mega_auth_state_t ma;
+    mega_auth_init(&ma);
+    uint8_t psk[MEGA_AUTH_PSK_LEN];
+    for (size_t i = 0; i < sizeof(psk); i++) psk[i] = (uint8_t)(0xA5U ^ i);
+    mega_auth_set_psk(&ma, psk, true);
+    size_t alen = remote_cfg_encode_auth_req(auth_buf, sizeof(auth_buf),
+                                             REMOTE_CFG_OP_SET_APP_MODE, RT_CFG_APP_MODE_STILL, 28,
+                                             1001ULL, psk);
+    assert(alen == sizeof(remote_cfg_auth_req_t));
+    uint64_t got_nonce = 0ULL;
+    assert(remote_cfg_decode_req_ex(auth_buf, alen, &ma, &req, &got_nonce));
+    assert(req.op == REMOTE_CFG_OP_SET_APP_MODE && req.arg0 == RT_CFG_APP_MODE_STILL && got_nonce == 1001ULL);
 }
 
 static void test_idle_sleep(void) {
