@@ -43,8 +43,11 @@
 #include "vid_pacing.h"
 #include "chan_select.h"
 #include "rate_ctrl.h"
+#include "link_obs.h"
+#include "hw_debug_stats.h"
 #include "tx_tpc.h"
 #include "rt_cfg.h"
+#include "remote_cfg.h"
 
 #ifdef CONFIG_STILL_ROLE_TX
 #include "esp_camera.h"
@@ -81,18 +84,6 @@ static const phy_rung_t s_phy_ladder[RATE_CTRL_LADDER_LEN] = {
     { WIFI_PHY_MODE_HT40, WIFI_PHY_RATE_MCS7_SGI }, /* 12: HT40 MCS7S */
 };
 
-static bool parse_mac_str(const char *str, uint8_t out[6]) {
-    unsigned int m[6];
-    if (!str || sscanf(str, "%x:%x:%x:%x:%x:%x",
-                       &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) {
-        return false;
-    }
-    for (int i = 0; i < 6; i++) {
-        if (m[i] > 0xFFU) return false;
-        out[i] = (uint8_t)m[i];
-    }
-    return true;
-}
 #endif
 
 static void set_peer_rate_only(const uint8_t mac[6], wifi_phy_mode_t mode, wifi_phy_rate_t rate) {
@@ -226,9 +217,24 @@ static atomic_int     s_olla_cdb  = 0;
 static volatile bool     s_got_start     = false;
 static volatile bool     s_got_stop      = false;
 static volatile bool     s_got_photo_ack = false;
+static uint32_t          s_cur_photo_id  = 0U;
+static portMUX_TYPE      s_tx_ack_mux    = portMUX_INITIALIZER_UNLOCKED;
 static still_ctrl_pkt_t  s_start_pkt;
 static still_ctrl_pkt_t  s_stop_pkt;
 static still_ctrl_pkt_t  s_ack_pkt;
+static atomic_int        s_still_tx_rung = -1;
+static portMUX_TYPE      s_still_tx_rcfg_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool     s_still_tx_rcfg_req_pending = false;
+static uint8_t           s_still_tx_rcfg_req_src[6];
+static uint8_t           s_still_tx_rcfg_req_buf[sizeof(remote_cfg_auth_req_t)];
+static int               s_still_tx_rcfg_req_len = 0;
+static volatile bool     s_still_tx_rcfg_got_ack = false;
+static remote_cfg_ack_t  s_still_tx_rcfg_last_ack = {0};
+static uint32_t          s_still_tx_rcfg_seq = 1U;
+static uint64_t          s_still_tx_rcfg_exp_nonce = 0U;
+static atomic_bool       s_still_tx_rcfg_busy = false;
+static atomic_bool       s_still_tx_rehandshake = false;
+static mega_auth_state_t s_still_tx_rcfg_auth;
 
 static esp_err_t init_xiao_s3_camera(uint8_t jpeg_quality) {
     camera_config_t config = {
@@ -322,9 +328,239 @@ static bool still_tx_ota_get_peer(uint8_t out_mac[6]) {
     return true;
 }
 
+static void still_tx_ota_restore_peer_rate(void) {
+    int r = atomic_load_explicit(&s_still_tx_rung, memory_order_acquire);
+    if (r >= 0 && r < RATE_CTRL_LADDER_LEN) {
+        set_peer_rate_only(s_rx_mac, s_phy_ladder[r].mode, s_phy_ladder[r].rate);
+    }
+}
+
+static uint8_t still_current_channel(void) {
+    uint8_t ch = STILL_RENDEZVOUS_CH;
+    wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
+    if (esp_wifi_get_channel(&ch, &sec) == ESP_OK && ch >= 1U && ch <= 13U) {
+        return ch;
+    }
+    return STILL_RENDEZVOUS_CH;
+}
+
+static void still_tx_service_rcfg(void) {
+    if (!s_still_tx_rcfg_req_pending || ota_service_is_busy()) return;
+    uint8_t rsrc[6];
+    uint8_t rbuf[sizeof(remote_cfg_auth_req_t)];
+    int rlen = 0;
+    bool has_r = false;
+    portENTER_CRITICAL(&s_still_tx_rcfg_mux);
+    if (s_still_tx_rcfg_req_pending) {
+        memcpy(rsrc, s_still_tx_rcfg_req_src, 6);
+        memcpy(rbuf, s_still_tx_rcfg_req_buf, sizeof(rbuf));
+        rlen = s_still_tx_rcfg_req_len;
+        s_still_tx_rcfg_req_pending = false;
+        has_r = true;
+    }
+    portEXIT_CRITICAL(&s_still_tx_rcfg_mux);
+    if (!has_r) return;
+
+    remote_cfg_req_t req;
+    uint64_t req_nonce = 0U;
+    if (!remote_cfg_decode_req_ex(rbuf, (size_t)rlen, &s_still_tx_rcfg_auth, &req, &req_nonce) ||
+        !remote_cfg_peer_mac_allowed(rsrc, s_rx_mac, true)) {
+        return;
+    }
+    remote_cfg_status_t st = REMOTE_CFG_STATUS_OK;
+    bool will_reboot = false;
+    if (req.op == (uint8_t)REMOTE_CFG_OP_SET_CHAN) {
+        if (rt_cfg_save_fixed_ch((uint8_t)req.arg0) == ESP_OK) {
+            will_reboot = true;
+        } else {
+            st = REMOTE_CFG_STATUS_ERR_NVS;
+        }
+    } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_APP_MODE) {
+#ifdef ESPNOW_UNIFIED_BUILD
+        esp_err_t merr = (req.arg0 == REMOTE_CFG_VID_RESET_ARG)
+            ? rt_cfg_clear_app_mode()
+            : rt_cfg_save_app_mode((uint8_t)req.arg0);
+        if (merr == ESP_OK) {
+            will_reboot = true;
+        } else {
+            st = REMOTE_CFG_STATUS_ERR_NVS;
+        }
+#else
+        st = REMOTE_CFG_STATUS_ERR_UNSUP;
+#endif
+    } else if (req.op == (uint8_t)REMOTE_CFG_OP_REBOOT) {
+        will_reboot = true;
+    } else if (req.op != (uint8_t)REMOTE_CFG_OP_SHOW) {
+        st = REMOTE_CFG_STATUS_ERR_UNSUP;
+    }
+
+    bool ch_nvs = false;
+    uint8_t next_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_nvs);
+    remote_cfg_ack_t ack;
+    memset(&ack, 0, sizeof(ack));
+    ack.op            = req.op;
+    ack.status        = (uint8_t)st;
+    ack.seq           = req.seq;
+    ack.active_ch     = still_current_channel();
+    ack.next_fixed_ch = next_ch;
+    ack.active_role   = (uint8_t)RT_CFG_ROLE_TX;
+    ack.next_role     = (uint8_t)RT_CFG_ROLE_TX;
+    ack.will_reboot   = will_reboot ? 1U : 0U;
+    ack.flags         = (uint8_t)((ch_nvs ? REMOTE_CFG_FLAG_CH_NVS : 0U) | REMOTE_CFG_FLAG_PEER_SET);
+    memcpy(ack.peer_mac, s_rx_mac, 6);
+    ack.uptime_ms     = (uint32_t)(esp_timer_get_time() / 1000LL);
+
+    uint8_t awire[sizeof(remote_cfg_auth_ack_t)];
+    size_t alen = (s_still_tx_rcfg_auth.enabled && req_nonce != 0U)
+        ? remote_cfg_encode_auth_ack(awire, sizeof(awire), &ack, req_nonce, s_still_tx_rcfg_auth.psk)
+        : remote_cfg_encode_ack(awire, sizeof(awire), &ack);
+    if (alen > 0U) {
+        add_or_update_peer(rsrc, still_current_channel(), WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+        (void)esp_now_send(rsrc, awire, alen);
+        vTaskDelay(pdMS_TO_TICKS(25));
+        still_tx_ota_restore_peer_rate();
+    }
+    if (will_reboot && st == REMOTE_CFG_STATUS_OK) {
+        ESP_LOGI(TAG, "Still TX remote cfg: rebooting to apply...");
+        vTaskDelay(pdMS_TO_TICKS(250));
+        esp_restart();
+    }
+}
+
+static esp_err_t still_tx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
+    uint32_t seq = s_still_tx_rcfg_seq++;
+    if (s_still_tx_rcfg_seq == 0U) s_still_tx_rcfg_seq = 1U;
+    uint8_t wire[sizeof(remote_cfg_auth_req_t)];
+    size_t wire_len;
+    if (s_still_tx_rcfg_auth.enabled) {
+        uint64_t nonce = mega_auth_next_nonce(&s_still_tx_rcfg_auth);
+        s_still_tx_rcfg_exp_nonce = nonce;
+        wire_len = remote_cfg_encode_auth_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq,
+                                              nonce, s_still_tx_rcfg_auth.psk);
+    } else {
+        s_still_tx_rcfg_exp_nonce = 0U;
+        wire_len = remote_cfg_encode_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq);
+    }
+    if (wire_len == 0U) {
+        rt_cfg_console_reply_ext('E', "Remote cfg: invalid op=%u arg=%u", (unsigned)op, (unsigned)arg0);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    atomic_store_explicit(&s_still_tx_rcfg_busy, true, memory_order_release);
+    vTaskDelay(pdMS_TO_TICKS(30));
+
+    uint8_t cur_ch = STILL_RENDEZVOUS_CH;
+    wifi_second_chan_t cur_sec = WIFI_SECOND_CHAN_NONE;
+    wifi_bandwidth_t cur_bw = WIFI_BW_HT40;
+    if (esp_wifi_get_channel(&cur_ch, &cur_sec) != ESP_OK || cur_ch < 1U || cur_ch > 13U) {
+        cur_ch = STILL_RENDEZVOUS_CH;
+        cur_sec = WIFI_SECOND_CHAN_BELOW;
+    }
+    (void)esp_wifi_get_bandwidth(WIFI_IF_STA, &cur_bw);
+    add_or_update_peer(s_rx_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+    remote_cfg_ack_t ack;
+    memset(&ack, 0, sizeof(ack));
+    bool got = false;
+    int primary_attempts = (cur_ch != STILL_RENDEZVOUS_CH) ? 3 : 5;
+    for (int attempt = 0; attempt < primary_attempts && !got; attempt++) {
+        portENTER_CRITICAL(&s_still_tx_rcfg_mux);
+        s_still_tx_rcfg_got_ack = false;
+        portEXIT_CRITICAL(&s_still_tx_rcfg_mux);
+        (void)esp_now_send(s_rx_mac, wire, wire_len);
+        for (int w = 0; w < 25; w++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            portENTER_CRITICAL(&s_still_tx_rcfg_mux);
+            if (s_still_tx_rcfg_got_ack && s_still_tx_rcfg_last_ack.seq == seq) {
+                ack = s_still_tx_rcfg_last_ack;
+                s_still_tx_rcfg_got_ack = false;
+                got = true;
+            }
+            portEXIT_CRITICAL(&s_still_tx_rcfg_mux);
+            if (got) break;
+        }
+    }
+    if (remote_cfg_should_try_rendezvous(cur_ch, STILL_RENDEZVOUS_CH, got)) {
+        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+        esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
+        add_or_update_peer(s_rx_mac, STILL_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+        for (int attempt = 0; attempt < 3 && !got; attempt++) {
+            portENTER_CRITICAL(&s_still_tx_rcfg_mux);
+            s_still_tx_rcfg_got_ack = false;
+            portEXIT_CRITICAL(&s_still_tx_rcfg_mux);
+            (void)esp_now_send(s_rx_mac, wire, wire_len);
+            for (int w = 0; w < 25; w++) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                portENTER_CRITICAL(&s_still_tx_rcfg_mux);
+                if (s_still_tx_rcfg_got_ack && s_still_tx_rcfg_last_ack.seq == seq) {
+                    ack = s_still_tx_rcfg_last_ack;
+                    s_still_tx_rcfg_got_ack = false;
+                    got = true;
+                }
+                portEXIT_CRITICAL(&s_still_tx_rcfg_mux);
+                if (got) break;
+            }
+        }
+        esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
+        esp_wifi_set_channel(cur_ch, cur_sec);
+        add_or_update_peer(s_rx_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+    }
+    still_tx_ota_restore_peer_rate();
+    if (got && ack.will_reboot) {
+        atomic_store_explicit(&s_still_tx_rehandshake, true, memory_order_release);
+    }
+    atomic_store_explicit(&s_still_tx_rcfg_busy, false, memory_order_release);
+    if (!got) {
+        rt_cfg_console_reply_ext('W', "Remote cfg '%s' TIMEOUT (no ACK on Ch %u%s)",
+                                 remote_cfg_op_name((remote_cfg_op_t)op), (unsigned)cur_ch,
+                                 (cur_ch != STILL_RENDEZVOUS_CH) ? "+ch11" : "");
+        return ESP_ERR_TIMEOUT;
+    }
+    char next_ch_s[8];
+    rt_cfg_console_reply_ext('I', "Remote RX ACK [%s]: status=%s | ch=%u next_ch=%s | reboot=%s | up=%lums",
+                             remote_cfg_op_name((remote_cfg_op_t)ack.op),
+                             remote_cfg_status_name((remote_cfg_status_t)ack.status),
+                             (unsigned)ack.active_ch,
+                             rt_cfg_format_ch(ack.next_fixed_ch, next_ch_s, sizeof(next_ch_s)),
+                             ack.will_reboot ? "yes" : "no",
+                             (unsigned long)ack.uptime_ms);
+    return (ack.status == REMOTE_CFG_STATUS_OK) ? ESP_OK : ESP_FAIL;
+}
+
 static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     if (ota_service_on_rx_frame((info && info->src_addr) ? info->src_addr : s_rx_mac, data, len)) {
         return;
+    }
+    if (len >= (int)sizeof(remote_cfg_req_t)) {
+        uint32_t rmagic = 0U;
+        memcpy(&rmagic, data, sizeof(rmagic));
+        if (rmagic == REMOTE_CFG_MAGIC) {
+            if (data[5] == (uint8_t)REMOTE_CFG_MSG_ACK && len >= (int)sizeof(remote_cfg_ack_t)) {
+                remote_cfg_ack_t ack;
+                if (remote_cfg_decode_ack_ex(data, (size_t)len, &s_still_tx_rcfg_auth, s_still_tx_rcfg_exp_nonce, &ack)) {
+                    portENTER_CRITICAL(&s_still_tx_rcfg_mux);
+                    s_still_tx_rcfg_last_ack = ack;
+                    s_still_tx_rcfg_got_ack = true;
+                    portEXIT_CRITICAL(&s_still_tx_rcfg_mux);
+                }
+                return;
+            }
+            if (data[5] == (uint8_t)REMOTE_CFG_MSG_REQ) {
+                portENTER_CRITICAL(&s_still_tx_rcfg_mux);
+                if (!s_still_tx_rcfg_req_pending) {
+                    if (info && info->src_addr) {
+                        memcpy(s_still_tx_rcfg_req_src, info->src_addr, 6);
+                    } else {
+                        memset(s_still_tx_rcfg_req_src, 0, 6);
+                    }
+                    size_t copy_len = ((size_t)len > sizeof(s_still_tx_rcfg_req_buf)) ? sizeof(s_still_tx_rcfg_req_buf) : (size_t)len;
+                    memcpy(s_still_tx_rcfg_req_buf, data, copy_len);
+                    s_still_tx_rcfg_req_len = (int)copy_len;
+                    s_still_tx_rcfg_req_pending = true;
+                }
+                portEXIT_CRITICAL(&s_still_tx_rcfg_mux);
+                return;
+            }
+        }
     }
     if (len < (int)sizeof(still_ctrl_pkt_t)) return;
     const still_ctrl_pkt_t *cp = (const still_ctrl_pkt_t *)data;
@@ -333,8 +569,12 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
         memcpy(&s_start_pkt, cp, sizeof(s_start_pkt));
         s_got_start = true;
     } else if (cp->msg_type == STILL_MSG_PHOTO_ACK) {
-        memcpy(&s_ack_pkt, cp, sizeof(s_ack_pkt));
-        s_got_photo_ack = true;
+        portENTER_CRITICAL(&s_tx_ack_mux);
+        if (cp->photo_id == (uint16_t)s_cur_photo_id) {
+            memcpy(&s_ack_pkt, cp, sizeof(s_ack_pkt));
+            s_got_photo_ack = true;
+        }
+        portEXIT_CRITICAL(&s_tx_ack_mux);
     } else if (cp->msg_type == STILL_MSG_STOP) {
         memcpy(&s_stop_pkt, cp, sizeof(s_stop_pkt));
         s_got_stop = true;
@@ -343,7 +583,7 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
 
 static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
     (void)mac_addr;
-    if (ota_service_is_busy()) {
+    if (ota_service_is_busy() || atomic_load_explicit(&s_still_tx_rcfg_busy, memory_order_acquire)) {
         return;
     }
     if (status == ESP_NOW_SEND_SUCCESS) {
@@ -363,10 +603,16 @@ static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
     }
 }
 
+static bool still_tx_preempted(void) {
+    return ota_service_is_busy() ||
+           atomic_load_explicit(&s_still_tx_rcfg_busy, memory_order_acquire) ||
+           s_still_tx_rcfg_req_pending;
+}
+
 static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
                               int64_t *next_pace_us, uint32_t pace_us, int64_t deadline_us) {
     int64_t now = esp_timer_get_time();
-    if (now > deadline_us || s_got_stop) return false;
+    if (now > deadline_us || s_got_stop || still_tx_preempted()) return false;
 
     if (pace_us > 0 && now < *next_pace_us) {
         int64_t wait_us = *next_pace_us - now;
@@ -375,11 +621,11 @@ static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
         } else if (wait_us > 20) {
             esp_rom_delay_us((uint32_t)wait_us);
         }
-        if (esp_timer_get_time() > deadline_us || s_got_stop) return false;
+        if (esp_timer_get_time() > deadline_us || s_got_stop || still_tx_preempted()) return false;
     }
 
     while (atomic_load_explicit(&s_inflight, memory_order_acquire) >= high_wm) {
-        if (esp_timer_get_time() > deadline_us || s_got_stop) return false;
+        if (esp_timer_get_time() > deadline_us || s_got_stop || still_tx_preempted()) return false;
         atomic_store_explicit(&s_waiting, true, memory_order_release);
         if (atomic_load_explicit(&s_inflight, memory_order_acquire) > s_low_wm) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
@@ -388,7 +634,7 @@ static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
     }
 
     while (1) {
-        if (esp_timer_get_time() > deadline_us || s_got_stop) return false;
+        if (esp_timer_get_time() > deadline_us || s_got_stop || still_tx_preempted()) return false;
 
         atomic_fetch_add_explicit(&s_inflight, 1, memory_order_acq_rel);
 #ifdef CONFIG_STILL_TX_BROADCAST
@@ -415,8 +661,8 @@ static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
 static void still_tx_task(void *arg) {
     (void)arg;
     s_tx_task = xTaskGetCurrentTaskHandle();
-    if (!parse_mac_str(CONFIG_PEER_MAC, s_rx_mac)) {
-        ESP_LOGE(TAG, "Invalid CONFIG_PEER_MAC '%s' (expected AA:BB:CC:DD:EE:FF)", CONFIG_PEER_MAC);
+    if (!rt_cfg_load_peer_mac(CONFIG_PEER_MAC, s_rx_mac, NULL, NULL)) {
+        ESP_LOGE(TAG, "Invalid peer MAC (nvs/kconfig '%s', expected AA:BB:CC:DD:EE:FF)", CONFIG_PEER_MAC);
         vTaskDelete(NULL);
         return;
     }
@@ -464,22 +710,28 @@ static void still_tx_task(void *arg) {
     ESP_LOGI(TAG, "Still TX runtime channel config: %s (src=%s, kconfig=%d; console: 'chan <1..13|auto|reset>', 'reboot')",
              rt_cfg_format_ch(fixed_ch, ch_s, sizeof(ch_s)),
              ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
+    (void)rt_cfg_init_auth_from_kconfig(&s_still_tx_rcfg_auth);
+    rt_cfg_console_set_remote_hook(still_tx_remote_cfg_cmd);
     rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, fixed_ch);
     ota_service_cfg_t ota_cfg = {
-        .get_peer_mac = still_tx_ota_get_peer,
-        .get_channel  = NULL,
-        .on_activity  = NULL,
-        .enable_rx    = true,
-        .enable_tx    = true,
+        .get_peer_mac      = still_tx_ota_get_peer,
+        .get_channel       = NULL,
+        .on_activity       = NULL,
+        .restore_peer_rate = still_tx_ota_restore_peer_rate,
+        .enable_rx         = true,
+        .enable_tx         = true,
     };
     ota_service_start(&ota_cfg);
 
+    while (1) {
     uint16_t tx_scores[CHAN_SELECT_NUM_CANDS] = {0};
     if (fixed_ch == 0U) {
         scan_channel_scores(tx_scores);
     }
 
     /* 1. Rendezvous on Ch 11: send STILL_MSG_READY until C6 RX sends STILL_MSG_START */
+    atomic_store_explicit(&s_still_tx_rung, -1, memory_order_release);
+    atomic_store_explicit(&s_still_tx_rehandshake, false, memory_order_release);
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
     esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
     int8_t hello_pwr = 72; /* 18.0 dBm */
@@ -494,13 +746,21 @@ static void still_tx_task(void *arg) {
     };
     memcpy(ready.ch_scores, tx_scores, sizeof(tx_scores));
 
+    char rx_mac_s[18];
+    rt_cfg_format_mac(s_rx_mac, rx_mac_s);
     ESP_LOGI(TAG, "Waiting for START signal from C6 RX (%s) on Ch %d...",
-             CONFIG_PEER_MAC, STILL_RENDEZVOUS_CH);
+             rx_mac_s, STILL_RENDEZVOUS_CH);
     s_got_start = false;
     s_got_stop = false;
     while (!s_got_start) {
-        esp_now_send(s_rx_mac, (const uint8_t *)&ready, sizeof(ready));
-        vTaskDelay(pdMS_TO_TICKS(200));
+        still_tx_service_rcfg();
+        if (!ota_service_is_busy() && !atomic_load_explicit(&s_still_tx_rcfg_busy, memory_order_acquire)) {
+            esp_now_send(s_rx_mac, (const uint8_t *)&ready, sizeof(ready));
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    while (ota_service_is_busy()) {
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 
     /* 2. Apply START parameters & hop to agreed operating channel */
@@ -541,6 +801,7 @@ static void still_tx_task(void *arg) {
         tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
     }
     tx_pwr = tx_tpc_current(&tx_tpc);
+    atomic_store_explicit(&s_still_tx_rung, rc.rung, memory_order_release);
     add_or_update_peer(s_rx_mac, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #ifdef CONFIG_STILL_TX_BROADCAST
     add_or_update_peer(STILL_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
@@ -561,6 +822,8 @@ static void still_tx_task(void *arg) {
     uint32_t photo_id = 0;
     uint32_t ok_photos = 0;
     uint32_t fail_photos = 0;
+    uint32_t consec_no_ack = 0;
+    bool rehandshake = false;
     fec_adapt_state_t fec_st;
     fec_adapt_init(&fec_st, (uint8_t)CONFIG_STILL_FEC_K, max_fec_m, max_fec_d, adaptive_fec);
     if (adaptive_fec && max_fec_m >= 3) {
@@ -571,7 +834,16 @@ static void still_tx_task(void *arg) {
 
     while (!s_got_stop) {
         int64_t due_us = still_session_next_capture_us(session_start_us, photo_id, interval_sec);
-        while (!s_got_stop && (esp_timer_get_time() < due_us || ota_service_is_busy())) {
+        bool ota_was_active = false;
+        while (!s_got_stop && (esp_timer_get_time() < due_us || still_tx_preempted())) {
+            still_tx_service_rcfg();
+            if (ota_service_is_busy()) {
+                ota_was_active = true;
+            } else if (ota_was_active || atomic_load_explicit(&s_still_tx_rehandshake, memory_order_acquire)) {
+                /* Peer rebooted after wireless OTA or remote_cfg -> re-handshake on Ch 11 immediately */
+                rehandshake = true;
+                break;
+            }
             /* Safety fallback: stop if RX STOP packet was lost past duration + 30s (inhibited during OTA) */
             if (!ota_service_is_busy() &&
                 still_session_should_stop(session_start_us, esp_timer_get_time(), (uint16_t)(duration_sec + 30U))) {
@@ -581,7 +853,11 @@ static void still_tx_task(void *arg) {
             }
             vTaskDelay(pdMS_TO_TICKS(50));
         }
-        if (s_got_stop) break;
+        if (s_got_stop || rehandshake) break;
+        if (ota_was_active || atomic_load_explicit(&s_still_tx_rehandshake, memory_order_acquire)) {
+            rehandshake = true;
+            break;
+        }
 
         /* Flush both buffered PSRAM frames (fb_count=2) then capture fresh QXGA JPEG */
         for (int f = 0; f < 2; f++) {
@@ -617,6 +893,13 @@ static void still_tx_task(void *arg) {
         atomic_store(&s_waiting, false);
         atomic_store(&s_cb_ok, 0);
         atomic_store(&s_cb_fail, 0);
+        /* Arm PHOTO_ACK state BEFORE chunk 0 so an early ACK sent by RX as soon as
+         * data chunks complete (while TX is still finishing RS parity) is preserved. */
+        portENTER_CRITICAL(&s_tx_ack_mux);
+        s_cur_photo_id = photo_id;
+        s_got_photo_ack = false;
+        memset(&s_ack_pkt, 0, sizeof(s_ack_pkt));
+        portEXIT_CRITICAL(&s_tx_ack_mux);
         ulTaskNotifyTake(pdTRUE, 0);
 
         uint16_t total_chunks = (uint16_t)((fb->len + STILL_CHUNK_PAYLOAD_MAX - 1U) / STILL_CHUNK_PAYLOAD_MAX);
@@ -740,23 +1023,56 @@ static void still_tx_task(void *arg) {
             block_id = (uint16_t)(block_id + n_blks);
         }
 
+        if (aborted && still_tx_preempted()) {
+            /* Preempted mid-photo by OTA or remote_cfg: immediately yield radio without polluting rate_ctrl */
+            esp_camera_fb_return(fb);
+            atomic_store(&s_inflight, 0);
+            bool mid_ota = false;
+            while (still_tx_preempted()) {
+                if (ota_service_is_busy()) mid_ota = true;
+                still_tx_service_rcfg();
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+            if (mid_ota || atomic_load_explicit(&s_still_tx_rehandshake, memory_order_acquire)) {
+                rehandshake = true;
+                break;
+            }
+            still_tx_ota_restore_peer_rate();
+            continue;
+        }
+
         /* Drain remaining inflight TX callbacks */
         int64_t drain_end = esp_timer_get_time() + 500000LL;
         while (atomic_load_explicit(&s_inflight, memory_order_acquire) > 0 &&
+               !still_tx_preempted() &&
                esp_timer_get_time() < drain_end) {
             vTaskDelay(pdMS_TO_TICKS(5));
         }
 
         size_t photo_len = fb->len;
         esp_camera_fb_return(fb);
+        if (still_tx_preempted()) {
+            atomic_store(&s_inflight, 0);
+            bool mid_ota = false;
+            while (still_tx_preempted()) {
+                if (ota_service_is_busy()) mid_ota = true;
+                still_tx_service_rcfg();
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+            if (mid_ota || atomic_load_explicit(&s_still_tx_rehandshake, memory_order_acquire)) {
+                rehandshake = true;
+                break;
+            }
+            still_tx_ota_restore_peer_rate();
+            continue;
+        }
 
         uint32_t tx_ok = atomic_load(&s_cb_ok);
         uint32_t tx_fail = atomic_load(&s_cb_fail);
         uint32_t tx_elapsed_ms = (uint32_t)((esp_timer_get_time() - tx_start_us) / 1000LL);
         if (tx_elapsed_ms == 0) tx_elapsed_ms = 1;
 
-        /* Notify RX end-of-photo and wait up to 800 ms for PHOTO_ACK */
-        s_got_photo_ack = false;
+        /* Notify RX end-of-photo if early PHOTO_ACK has not already arrived, then wait up to 800 ms */
         still_ctrl_pkt_t done = {
             .magic       = STILL_CTRL_MAGIC,
             .msg_type    = STILL_MSG_PHOTO_DONE,
@@ -772,15 +1088,31 @@ static void still_tx_task(void *arg) {
             vTaskDelay(pdMS_TO_TICKS(20));
         }
         int64_t ack_wait_end = esp_timer_get_time() + 800000LL;
+        int64_t next_done_retry_us = esp_timer_get_time() + 200000LL;
         while (!s_got_photo_ack && !s_got_stop && esp_timer_get_time() < ack_wait_end) {
+            int64_t now_w = esp_timer_get_time();
+            if (now_w >= next_done_retry_us) {
+                esp_now_send(s_rx_mac, (const uint8_t *)&done, sizeof(done));
+                next_done_retry_us = now_w + 200000LL;
+            }
             vTaskDelay(pdMS_TO_TICKS(10));
         }
 
+        still_ctrl_pkt_t ack_copy = {0};
+        bool got_ack = false;
+        portENTER_CRITICAL(&s_tx_ack_mux);
+        got_ack = s_got_photo_ack;
+        if (got_ack) {
+            ack_copy = s_ack_pkt;
+        }
+        portEXIT_CRITICAL(&s_tx_ack_mux);
+        got_ack = still_tx_photo_ack_matches(got_ack, &ack_copy, photo_id);
+
 #ifdef CONFIG_STILL_TX_BROADCAST
         float per_pct = 100.0f;
-        if (s_got_photo_ack) {
-            uint32_t rx_tot = (uint32_t)s_ack_pkt.metric_ok + (uint32_t)s_ack_pkt.metric_fail;
-            per_pct = (rx_tot > 0) ? (100.0f * (float)s_ack_pkt.metric_fail / (float)rx_tot) : 0.0f;
+        if (got_ack) {
+            uint32_t rx_tot = (uint32_t)ack_copy.metric_ok + (uint32_t)ack_copy.metric_fail;
+            per_pct = (rx_tot > 0) ? (100.0f * (float)ack_copy.metric_fail / (float)rx_tot) : 0.0f;
         }
 #else
         uint32_t tot_pkts = tx_ok + tx_fail;
@@ -794,26 +1126,35 @@ static void still_tx_task(void *arg) {
         }
 #endif
 
-        bool rx_ok = s_got_photo_ack && (s_ack_pkt.photo_id == (uint16_t)photo_id) &&
-                     (s_ack_pkt.status == STILL_STATUS_OK);
+        bool rx_ok = got_ack && (ack_copy.status == STILL_STATUS_OK);
         if (rx_ok) {
             ok_photos++;
         } else {
             fail_photos++;
         }
 
-        if (s_got_photo_ack) {
-            tx_tpc_apply_target(&tx_tpc, s_ack_pkt.tx_pwr_qdbm, s_ack_pkt.measured_rssi, TAG, "TX");
+        if (got_ack) {
+            tx_tpc_apply_target(&tx_tpc, ack_copy.tx_pwr_qdbm, ack_copy.measured_rssi, TAG, "TX");
             tx_pwr = tx_tpc_current(&tx_tpc);
-            int8_t sm_rssi = tx_tpc.rssi_valid ? tx_tpc_smoothed_rssi(&tx_tpc) : s_ack_pkt.measured_rssi;
-            base_snr = (int)sm_rssi - (int)(s_ack_pkt.noise_floor ? s_ack_pkt.noise_floor : -95);
+            int8_t sm_rssi = tx_tpc.rssi_valid ? tx_tpc_smoothed_rssi(&tx_tpc) : ack_copy.measured_rssi;
+            base_snr = (int)sm_rssi - (int)(ack_copy.noise_floor ? ack_copy.noise_floor : -95);
         }
 
-        /* Adapt rate_ctrl rung between photos; skip goodput checks on tiny/non-saturated bursts */
+        /* Adapt rate_ctrl rung between photos with link_obs CCA/RETRY hints & cap_snr_equiv */
         int prev_rung = rc.rung;
         int eff_snr = base_snr + (atomic_load(&s_olla_cdb) / 100);
         float rc_gp_mbps = (photo_len >= 16384U && tx_elapsed_ms >= 5U) ? mbps : 0.0f;
-        rate_ctrl_action_t act = rate_ctrl_step(&rc, eff_snr, per_pct, rc_gp_mbps, 0, 0, 0);
+        uint32_t hw_rty = 0U, hw_cnt = 0U;
+        hw_debug_stats_peek_tx_retry(&hw_rty, &hw_cnt);
+        uint64_t photo_air_us = (rc_gp_mbps > 0.0f) ? ((uint64_t)tx_elapsed_ms * 1000ULL) : 0ULL;
+        link_obs_t obs = link_obs_compute(prev_rung, tx_ok, tx_fail, photo_air_us, per_pct,
+                                          0U, 0U, 0U, hw_rty, hw_cnt);
+        int cap_snr_equiv = rate_ctrl_equiv_max_pwr_snr(eff_snr, tx_pwr, tx_tpc.max_pwr_qdbm);
+        rate_ctrl_note_retry_regime(&rc, obs.regime == LINK_OBS_RETRY);
+        rate_ctrl_note_cca_regime(&rc, obs.regime == LINK_OBS_CCA);
+        rate_ctrl_note_tpc_probing(&rc, tx_tpc_is_probing(&tx_tpc));
+        rate_ctrl_action_t act = rate_ctrl_step_ex(&rc, eff_snr, per_pct, rc_gp_mbps,
+                                                   0, 0, 0, cap_snr_equiv);
         if (act != RATE_ACT_HOLD) {
             if (act == RATE_ACT_SLOW_UP || act == RATE_ACT_BW_UP) {
                 pre_probe_olla = atomic_load(&s_olla_cdb);
@@ -832,15 +1173,17 @@ static void still_tx_task(void *arg) {
                 esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
                 esp_wifi_set_channel(cur_ch, cur_sec);
             }
+            atomic_store_explicit(&s_still_tx_rung, rc.rung, memory_order_release);
             set_peer_rate_only(s_rx_mac, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #ifdef CONFIG_STILL_TX_BROADCAST
             set_peer_rate_only(STILL_BCAST_MAC, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #endif
         }
+        tx_tpc_note_cca_regime(&tx_tpc, obs.regime == LINK_OBS_CCA);
         tx_tpc_apply_rate_step(&tx_tpc, prev_rung, rc.rung, eff_snr, per_pct, TAG, "TX");
         tx_pwr = tx_tpc_current(&tx_tpc);
 
-        uint16_t ack_fec_rec = s_got_photo_ack ? s_ack_pkt.fec_recovered : 0U;
+        uint16_t ack_fec_rec = got_ack ? ack_copy.fec_recovered : 0U;
         fec_adapt_update(&fec_st, per_pct, rx_ok ? 0U : 1U, ack_fec_rec, adaptive_fec);
 
         /* Runtime channel retreat after consecutive bad or CCA-starved photos */
@@ -856,7 +1199,8 @@ static void still_tx_task(void *arg) {
             .ctrl_rtt_samples  = 0U,
             .saturated         = (photo_len >= 16384U && tx_elapsed_ms >= 5U),
         };
-        if (chan_retreat_update_metrics(&ch_retreat, &srm, &next_ch, &next_sec)) {
+        if (!ota_service_is_busy() &&
+            chan_retreat_update_metrics(&ch_retreat, &srm, &next_ch, &next_sec)) {
             wifi_second_chan_t next_wsec = (cur_bw == WIFI_BW_HT40)
                 ? (wifi_second_chan_t)next_sec : WIFI_SECOND_CHAN_NONE;
             still_ctrl_pkt_t sw = {
@@ -876,7 +1220,8 @@ static void still_tx_task(void *arg) {
             cur_sec = next_wsec;
             esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
             esp_wifi_set_channel(cur_ch, cur_sec);
-            add_or_update_peer(s_rx_mac, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+            atomic_store_explicit(&s_still_tx_rung, rc.rung, memory_order_release);
+    add_or_update_peer(s_rx_mac, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #ifdef CONFIG_STILL_TX_BROADCAST
             add_or_update_peer(STILL_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #endif
@@ -898,16 +1243,43 @@ static void still_tx_task(void *arg) {
                  (unsigned)fec_k, (unsigned)fec_m, (unsigned)grp_d,
                  (unsigned)fec_st.fec_k, (unsigned)fec_st.fec_m, (unsigned)fec_st.interleave,
                  per_pct, (unsigned)ack_fec_rec,
-                 s_got_photo_ack ? (int)s_ack_pkt.measured_rssi : 0);
+                 got_ack ? (int)ack_copy.measured_rssi : 0);
+
+        if (got_ack) {
+            consec_no_ack = 0;
+        } else {
+            consec_no_ack++;
+        }
+        bool peer_rebt = atomic_load_explicit(&s_still_tx_rehandshake, memory_order_acquire);
+        if (still_tx_rehandshake_needed(false, peer_rebt, got_ack, per_pct, consec_no_ack)) {
+            ESP_LOGW(TAG, "Still TX link lost (PER=%.1f%%, consec_no_ack=%lu, peer_rebt=%d) -> returning to Ch %d to re-handshake!",
+                     per_pct, (unsigned long)consec_no_ack, (int)peer_rebt, STILL_RENDEZVOUS_CH);
+            rehandshake = true;
+            break;
+        }
 
         photo_id++;
     }
 
-    ESP_LOGI(TAG, "STOP received! Still photo test complete: tx_total=%lu tx_ok=%lu tx_fail=%lu (rx_ok=%u rx_fail=%u)",
-             (unsigned long)(ok_photos + fail_photos), (unsigned long)ok_photos, (unsigned long)fail_photos,
-             (unsigned)s_stop_pkt.metric_ok, (unsigned)s_stop_pkt.metric_fail);
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(5000));
+    if (rehandshake) {
+        ESP_LOGW(TAG, "Still TX re-handshaking on Rendezvous Ch %d (tx_ok=%lu tx_fail=%lu)...",
+                 STILL_RENDEZVOUS_CH, (unsigned long)ok_photos, (unsigned long)fail_photos);
+    } else {
+        ESP_LOGI(TAG, "STOP received! Still photo session complete: tx_total=%lu tx_ok=%lu tx_fail=%lu (rx_ok=%u rx_fail=%u) -> returning to Ch %d",
+                 (unsigned long)(ok_photos + fail_photos), (unsigned long)ok_photos, (unsigned long)fail_photos,
+                 (unsigned)s_stop_pkt.metric_ok, (unsigned)s_stop_pkt.metric_fail, STILL_RENDEZVOUS_CH);
+    }
+    while (ota_service_is_busy()) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    s_got_start = false;
+    s_got_stop = false;
+    atomic_store_explicit(&s_still_tx_rehandshake, false, memory_order_release);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
+    add_or_update_peer(s_rx_mac, STILL_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+    atomic_store_explicit(&s_still_tx_rung, -1, memory_order_release);
+    vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
 
@@ -917,7 +1289,7 @@ static void still_tx_task(void *arg) {
 #else
 
 static uint8_t           *s_photo_buf   = NULL;
-static still_reasm_t      s_reasm;
+static still_reasm_t     *s_reasm       = NULL;
 static portMUX_TYPE       s_rx_mux      = portMUX_INITIALIZER_UNLOCKED;
 
 static uint8_t            s_tx_mac[6]   = {0};
@@ -927,8 +1299,11 @@ static volatile bool      s_got_done          = false;
 static volatile int64_t   s_done_rx_us        = 0;
 static volatile int32_t   s_last_delivered_id = -1;
 static still_ctrl_pkt_t   s_done_pkt;
+static still_ack_cache_t  s_ack_cache;
+static volatile bool      s_resend_ack        = false;
 static volatile bool      s_session_up  = false;
 static volatile bool      s_usb_busy    = false;
+static atomic_bool        s_rx_ota_mem_paused = false;
 static volatile int       s_last_rssi   = -50;
 static volatile int       s_last_nf     = -95;
 static volatile int64_t   s_last_pkt_us = 0;
@@ -939,24 +1314,57 @@ static uint8_t            s_sw_ch       = STILL_RENDEZVOUS_CH;
 static wifi_second_chan_t s_sw_sec      = WIFI_SECOND_CHAN_NONE;
 static uint8_t            s_sw_bw       = WIFI_BW_HT20;
 
-static tx_tpc_state_t s_rx_tpc;
-
-static bool still_rx_parse_mac(const char *str, uint8_t out[6]) {
-    unsigned int b[6];
-    if (!str || sscanf(str, "%2x:%2x:%2x:%2x:%2x:%2x",
-                       &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
-        return false;
-    }
-    for (int i = 0; i < 6; i++) out[i] = (uint8_t)b[i];
-    return true;
-}
+static tx_tpc_state_t    s_rx_tpc;
+static portMUX_TYPE      s_still_rx_rcfg_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool     s_still_rx_rcfg_req_pending = false;
+static uint8_t           s_still_rx_rcfg_req_src[6];
+static uint8_t           s_still_rx_rcfg_req_buf[sizeof(remote_cfg_auth_req_t)];
+static int               s_still_rx_rcfg_req_len = 0;
+static volatile bool     s_still_rx_rcfg_got_ack = false;
+static remote_cfg_ack_t  s_still_rx_rcfg_last_ack = {0};
+static uint32_t          s_still_rx_rcfg_seq = 1U;
+static uint64_t          s_still_rx_rcfg_exp_nonce = 0U;
+static atomic_bool       s_still_rx_rcfg_busy = false;
+static mega_auth_state_t s_still_rx_rcfg_auth;
 
 static bool still_rx_ota_get_peer(uint8_t out_mac[6]) {
-    if (s_got_ready || s_session_up) {
-        memcpy(out_mac, s_tx_mac, 6);
-        return true;
+    uint8_t cfg_mac[6] = {0};
+    uint8_t bonded_mac[6] = {0};
+    bool from_nvs = false;
+    bool has_cfg = rt_cfg_load_peer_mac(CONFIG_PEER_MAC, cfg_mac, NULL, &from_nvs);
+    bool has_bonded = rt_cfg_load_last_peer_mac(bonded_mac, NULL);
+    bool linked = (s_got_ready || s_session_up);
+    return remote_cfg_resolve_rx_peer_ex(cfg_mac, has_cfg, from_nvs,
+                                         s_tx_mac, linked,
+                                         bonded_mac, has_bonded, out_mac);
+}
+
+static void still_rx_ota_release_buf(void) {
+    atomic_store_explicit(&s_rx_ota_mem_paused, true, memory_order_release);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    portENTER_CRITICAL(&s_rx_mux);
+    if (s_reasm) {
+        still_reasm_reset(s_reasm);
+        s_reasm->photo_buf = NULL;
+        s_reasm->photo_buf_cap = 0;
     }
-    return still_rx_parse_mac(CONFIG_PEER_MAC, out_mac);
+    uint8_t *old = s_photo_buf;
+    s_photo_buf = NULL;
+    portEXIT_CRITICAL(&s_rx_mux);
+    free(old);
+}
+
+static void still_rx_ota_restore_buf(void) {
+    uint8_t *buf = malloc(STILL_MAX_PHOTO_BYTES);
+    portENTER_CRITICAL(&s_rx_mux);
+    s_photo_buf = buf;
+    if (s_reasm && s_photo_buf) {
+        still_reasm_init(s_reasm, s_photo_buf, STILL_MAX_PHOTO_BYTES);
+    }
+    portEXIT_CRITICAL(&s_rx_mux);
+    if (s_photo_buf && s_reasm) {
+        atomic_store_explicit(&s_rx_ota_mem_paused, false, memory_order_release);
+    }
 }
 
 static uint8_t still_rx_ota_get_channel(void) {
@@ -967,11 +1375,195 @@ static void still_rx_ota_on_activity(void) {
     s_last_pkt_us = esp_timer_get_time();
 }
 
+static void still_rx_service_rcfg(void) {
+    if (!s_still_rx_rcfg_req_pending || ota_service_is_busy()) return;
+    uint8_t rsrc[6];
+    uint8_t rbuf[sizeof(remote_cfg_auth_req_t)];
+    int rlen = 0;
+    bool has_r = false;
+    portENTER_CRITICAL(&s_still_rx_rcfg_mux);
+    if (s_still_rx_rcfg_req_pending) {
+        memcpy(rsrc, s_still_rx_rcfg_req_src, 6);
+        memcpy(rbuf, s_still_rx_rcfg_req_buf, sizeof(rbuf));
+        rlen = s_still_rx_rcfg_req_len;
+        s_still_rx_rcfg_req_pending = false;
+        has_r = true;
+    }
+    portEXIT_CRITICAL(&s_still_rx_rcfg_mux);
+    if (!has_r) return;
+
+    remote_cfg_req_t req;
+    uint64_t req_nonce = 0U;
+    uint8_t allowed_mac[6];
+    bool has_allowed = still_rx_ota_get_peer(allowed_mac);
+    if (!remote_cfg_decode_req_ex(rbuf, (size_t)rlen, &s_still_rx_rcfg_auth, &req, &req_nonce) ||
+        !remote_cfg_peer_mac_allowed(rsrc, allowed_mac, has_allowed)) {
+        return;
+    }
+    remote_cfg_status_t st = REMOTE_CFG_STATUS_OK;
+    bool will_reboot = false;
+    if (req.op == (uint8_t)REMOTE_CFG_OP_SET_CHAN) {
+        if (rt_cfg_save_fixed_ch((uint8_t)req.arg0) == ESP_OK) {
+            will_reboot = true;
+        } else {
+            st = REMOTE_CFG_STATUS_ERR_NVS;
+        }
+    } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_APP_MODE) {
+#ifdef ESPNOW_UNIFIED_BUILD
+        esp_err_t merr = (req.arg0 == REMOTE_CFG_VID_RESET_ARG)
+            ? rt_cfg_clear_app_mode()
+            : rt_cfg_save_app_mode((uint8_t)req.arg0);
+        if (merr == ESP_OK) {
+            will_reboot = true;
+        } else {
+            st = REMOTE_CFG_STATUS_ERR_NVS;
+        }
+#else
+        st = REMOTE_CFG_STATUS_ERR_UNSUP;
+#endif
+    } else if (req.op == (uint8_t)REMOTE_CFG_OP_REBOOT) {
+        will_reboot = true;
+    } else if (req.op != (uint8_t)REMOTE_CFG_OP_SHOW) {
+        st = REMOTE_CFG_STATUS_ERR_UNSUP;
+    }
+
+    bool ch_nvs = false;
+    uint8_t next_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_nvs);
+    remote_cfg_ack_t ack;
+    memset(&ack, 0, sizeof(ack));
+    ack.op            = req.op;
+    ack.status        = (uint8_t)st;
+    ack.seq           = req.seq;
+    ack.active_ch     = still_rx_ota_get_channel();
+    ack.next_fixed_ch = next_ch;
+    ack.active_role   = (uint8_t)RT_CFG_ROLE_RX;
+    ack.next_role     = (uint8_t)RT_CFG_ROLE_RX;
+    ack.will_reboot   = will_reboot ? 1U : 0U;
+    ack.flags         = (uint8_t)((ch_nvs ? REMOTE_CFG_FLAG_CH_NVS : 0U) |
+                                  (has_allowed ? REMOTE_CFG_FLAG_PEER_SET : 0U));
+    if (has_allowed) memcpy(ack.peer_mac, allowed_mac, 6);
+    ack.uptime_ms     = (uint32_t)(esp_timer_get_time() / 1000LL);
+
+    uint8_t awire[sizeof(remote_cfg_auth_ack_t)];
+    size_t alen = (s_still_rx_rcfg_auth.enabled && req_nonce != 0U)
+        ? remote_cfg_encode_auth_ack(awire, sizeof(awire), &ack, req_nonce, s_still_rx_rcfg_auth.psk)
+        : remote_cfg_encode_ack(awire, sizeof(awire), &ack);
+    if (alen > 0U) {
+        add_or_update_peer(rsrc, still_rx_ota_get_channel(), WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+        (void)esp_now_send(rsrc, awire, alen);
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    if (will_reboot && st == REMOTE_CFG_STATUS_OK) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        esp_restart();
+    }
+}
+
+static esp_err_t still_rx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
+    uint8_t dst_mac[6];
+    if (!still_rx_ota_get_peer(dst_mac)) {
+        rt_cfg_console_reply_ext('W', "Remote cfg: no peer MAC yet");
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint32_t seq = s_still_rx_rcfg_seq++;
+    if (s_still_rx_rcfg_seq == 0U) s_still_rx_rcfg_seq = 1U;
+    uint8_t wire[sizeof(remote_cfg_auth_req_t)];
+    size_t wire_len;
+    if (s_still_rx_rcfg_auth.enabled) {
+        uint64_t nonce = mega_auth_next_nonce(&s_still_rx_rcfg_auth);
+        s_still_rx_rcfg_exp_nonce = nonce;
+        wire_len = remote_cfg_encode_auth_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq,
+                                              nonce, s_still_rx_rcfg_auth.psk);
+    } else {
+        s_still_rx_rcfg_exp_nonce = 0U;
+        wire_len = remote_cfg_encode_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq);
+    }
+    if (wire_len == 0U) {
+        rt_cfg_console_reply_ext('E', "Remote cfg: invalid op=%u arg=%u", (unsigned)op, (unsigned)arg0);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    atomic_store_explicit(&s_still_rx_rcfg_busy, true, memory_order_release);
+    vTaskDelay(pdMS_TO_TICKS(25));
+
+    uint8_t cur_ch = still_rx_ota_get_channel();
+    add_or_update_peer(dst_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+    remote_cfg_ack_t ack;
+    memset(&ack, 0, sizeof(ack));
+    bool got = false;
+    for (int attempt = 0; attempt < 5 && !got; attempt++) {
+        portENTER_CRITICAL(&s_still_rx_rcfg_mux);
+        s_still_rx_rcfg_got_ack = false;
+        portEXIT_CRITICAL(&s_still_rx_rcfg_mux);
+        (void)esp_now_send(dst_mac, wire, wire_len);
+        for (int w = 0; w < 25; w++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            portENTER_CRITICAL(&s_still_rx_rcfg_mux);
+            if (s_still_rx_rcfg_got_ack && s_still_rx_rcfg_last_ack.seq == seq) {
+                ack = s_still_rx_rcfg_last_ack;
+                s_still_rx_rcfg_got_ack = false;
+                got = true;
+            }
+            portEXIT_CRITICAL(&s_still_rx_rcfg_mux);
+            if (got) break;
+        }
+    }
+    atomic_store_explicit(&s_still_rx_rcfg_busy, false, memory_order_release);
+    if (!got) {
+        rt_cfg_console_reply_ext('W', "Remote cfg '%s' TIMEOUT (no ACK on Ch %u)",
+                                 remote_cfg_op_name((remote_cfg_op_t)op), (unsigned)cur_ch);
+        return ESP_ERR_TIMEOUT;
+    }
+    char next_ch_s[8];
+    rt_cfg_console_reply_ext('I', "Remote TX ACK [%s]: status=%s | ch=%u next_ch=%s | reboot=%s | up=%lums",
+                             remote_cfg_op_name((remote_cfg_op_t)ack.op),
+                             remote_cfg_status_name((remote_cfg_status_t)ack.status),
+                             (unsigned)ack.active_ch,
+                             rt_cfg_format_ch(ack.next_fixed_ch, next_ch_s, sizeof(next_ch_s)),
+                             ack.will_reboot ? "yes" : "no",
+                             (unsigned long)ack.uptime_ms);
+    return (ack.status == REMOTE_CFG_STATUS_OK) ? ESP_OK : ESP_FAIL;
+}
+
 static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     int64_t now = esp_timer_get_time();
     if (ota_service_on_rx_frame((info && info->src_addr) ? info->src_addr : s_tx_mac, data, len)) {
         s_last_pkt_us = now;
         return;
+    }
+    if (len >= (int)sizeof(remote_cfg_req_t)) {
+        uint32_t rmagic = 0U;
+        memcpy(&rmagic, data, sizeof(rmagic));
+        if (rmagic == REMOTE_CFG_MAGIC) {
+            if (data[5] == (uint8_t)REMOTE_CFG_MSG_ACK && len >= (int)sizeof(remote_cfg_ack_t)) {
+                remote_cfg_ack_t ack;
+                if (remote_cfg_decode_ack_ex(data, (size_t)len, &s_still_rx_rcfg_auth, s_still_rx_rcfg_exp_nonce, &ack)) {
+                    portENTER_CRITICAL(&s_still_rx_rcfg_mux);
+                    s_still_rx_rcfg_last_ack = ack;
+                    s_still_rx_rcfg_got_ack = true;
+                    portEXIT_CRITICAL(&s_still_rx_rcfg_mux);
+                    s_last_pkt_us = now;
+                }
+                return;
+            }
+            if (data[5] == (uint8_t)REMOTE_CFG_MSG_REQ) {
+                portENTER_CRITICAL(&s_still_rx_rcfg_mux);
+                if (!s_still_rx_rcfg_req_pending) {
+                    if (info && info->src_addr) {
+                        memcpy(s_still_rx_rcfg_req_src, info->src_addr, 6);
+                    } else {
+                        memset(s_still_rx_rcfg_req_src, 0, 6);
+                    }
+                    size_t copy_len = ((size_t)len > sizeof(s_still_rx_rcfg_req_buf)) ? sizeof(s_still_rx_rcfg_req_buf) : (size_t)len;
+                    memcpy(s_still_rx_rcfg_req_buf, data, copy_len);
+                    s_still_rx_rcfg_req_len = (int)copy_len;
+                    s_still_rx_rcfg_req_pending = true;
+                }
+                portEXIT_CRITICAL(&s_still_rx_rcfg_mux);
+                s_last_pkt_us = now;
+                return;
+            }
+        }
     }
     if (info && info->rx_ctrl) {
         s_last_rssi = info->rx_ctrl->rssi;
@@ -980,12 +1572,13 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
 
     if (len >= (int)sizeof(still_chunk_hdr_t)) {
         const still_chunk_hdr_t *h = (const still_chunk_hdr_t *)data;
-        if (h->magic == STILL_CHUNK_MAGIC && s_session_up && !s_usb_busy) {
+        if (h->magic == STILL_CHUNK_MAGIC && s_session_up && !s_usb_busy &&
+            !atomic_load_explicit(&s_rx_ota_mem_paused, memory_order_acquire)) {
             size_t plen = (size_t)len - sizeof(still_chunk_hdr_t);
             portENTER_CRITICAL(&s_rx_mux);
-            if ((int32_t)h->photo_id > s_last_delivered_id) {
+            if (s_reasm && s_photo_buf && (int32_t)h->photo_id > s_last_delivered_id) {
                 s_last_pkt_us = now;
-                still_reasm_on_chunk(&s_reasm, h, data + sizeof(still_chunk_hdr_t), plen, now);
+                still_reasm_on_chunk(s_reasm, h, data + sizeof(still_chunk_hdr_t), plen, now);
             }
             portEXIT_CRITICAL(&s_rx_mux);
             return;
@@ -995,7 +1588,7 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
     if (len >= (int)sizeof(still_ctrl_pkt_t)) {
         const still_ctrl_pkt_t *cp = (const still_ctrl_pkt_t *)data;
         if (cp->magic != STILL_CTRL_MAGIC) return;
-        if (cp->msg_type == STILL_MSG_READY && !s_session_up && info) {
+        if (cp->msg_type == STILL_MSG_READY && info && !s_usb_busy) {
             memcpy(s_tx_mac, info->src_addr, 6);
             memcpy(&s_ready_pkt, cp, sizeof(s_ready_pkt));
             s_got_ready = true;
@@ -1005,6 +1598,9 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
                 memcpy(&s_done_pkt, cp, sizeof(s_done_pkt));
                 s_done_rx_us = now;
                 s_got_done = true;
+            } else if (still_ack_cache_lookup(&s_ack_cache, cp->photo_id, NULL)) {
+                /* TX missed our early PHOTO_ACK (e.g. during trailing RS parity): re-send cached ACK */
+                s_resend_ack = true;
             }
             portEXIT_CRITICAL(&s_rx_mux);
         } else if (cp->msg_type == STILL_MSG_CH_SWITCH && s_session_up) {
@@ -1019,12 +1615,13 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
 }
 
 static void usb_write_all(const void *buf, size_t len) {
-    if (ota_service_tx_active()) {
+    if (ota_service_tx_active() || atomic_load_explicit(&s_still_rx_rcfg_busy, memory_order_acquire)) {
         return;
     }
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
-    while (sent < len && !ota_service_tx_active()) {
+    while (sent < len && !ota_service_tx_active() &&
+           !atomic_load_explicit(&s_still_rx_rcfg_busy, memory_order_acquire)) {
         size_t chunk = len - sent;
         if (chunk > 4096) chunk = 4096;
         int w = usb_serial_jtag_write_bytes((const char *)(p + sent), chunk, pdMS_TO_TICKS(100));
@@ -1035,47 +1632,79 @@ static void usb_write_all(const void *buf, size_t len) {
 
 static void still_rx_task(void *arg) {
     (void)arg;
-    s_photo_buf = malloc(STILL_MAX_PHOTO_BYTES);
-    if (!s_photo_buf) {
-        ESP_LOGE(TAG, "RX OOM allocating %u B photo buffer (free=%lu)",
-                 (unsigned)STILL_MAX_PHOTO_BYTES, (unsigned long)esp_get_free_heap_size());
-        vTaskDelete(NULL);
-        return;
-    }
-    still_reasm_init(&s_reasm, s_photo_buf, STILL_MAX_PHOTO_BYTES);
-
     uint8_t rx_fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, NULL);
-    /* Start CLI/OTA console (silent until host sends commands; pauses binary framing during OTA TX) */
+    /* Allocate large contiguous photo buffer before starting CLI/OTA tasks to avoid heap fragmentation */
+    s_photo_buf = malloc(STILL_MAX_PHOTO_BYTES);
+    s_reasm = calloc(1, sizeof(still_reasm_t));
+    if (s_photo_buf && s_reasm) {
+        still_reasm_init(s_reasm, s_photo_buf, STILL_MAX_PHOTO_BYTES);
+    } else {
+        ESP_LOGE(TAG, "RX OOM allocating %u B photo + %u B reasm (free=%lu, largest=%lu) -> CLI/OTA/RCFG recovery only",
+                 (unsigned)STILL_MAX_PHOTO_BYTES, (unsigned)sizeof(still_reasm_t),
+                 (unsigned long)esp_get_free_heap_size(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        free(s_photo_buf);
+        free(s_reasm);
+        s_photo_buf = NULL;
+        s_reasm = NULL;
+    }
+
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
+
+    /* Always start CLI/OTA/RCFG even on OOM so remote mode switch and wireless OTA stay reachable */
+    (void)rt_cfg_init_auth_from_kconfig(&s_still_rx_rcfg_auth);
+    rt_cfg_console_set_remote_hook(still_rx_remote_cfg_cmd);
     rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, rx_fixed_ch);
     ota_service_cfg_t ota_cfg = {
-        .get_peer_mac = still_rx_ota_get_peer,
-        .get_channel  = still_rx_ota_get_channel,
-        .on_activity  = still_rx_ota_on_activity,
-        .enable_rx    = true,
-        .enable_tx    = true,
+        .get_peer_mac    = still_rx_ota_get_peer,
+        .get_channel     = still_rx_ota_get_channel,
+        .on_activity     = still_rx_ota_on_activity,
+        .before_tx_alloc = still_rx_ota_release_buf,
+        .after_tx_done   = still_rx_ota_restore_buf,
+        .enable_rx       = true,
+        .enable_tx       = true,
     };
     ota_service_start(&ota_cfg);
+
+    if (!s_photo_buf || !s_reasm) {
+        while (1) {
+            still_rx_service_rcfg();
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+
+    while (1) {
     uint16_t rx_scores[CHAN_SELECT_NUM_CANDS] = {0};
     if (rx_fixed_ch == 0U) {
         scan_channel_scores(rx_scores);
     }
+    s_agreed_ch = STILL_RENDEZVOUS_CH;
+    s_session_up = false;
+    s_got_ready = false;
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
     esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
 
     ESP_LOGI(TAG, "RX Controller ready on Ch %d. Waiting for S3 TX READY...", STILL_RENDEZVOUS_CH);
     int64_t last_wait_hb_us = 0;
-    while (!s_got_ready) {
-        if (!ota_service_tx_active()) {
+    while (!s_got_ready || ota_service_is_busy()) {
+        still_rx_service_rcfg();
+        if (!s_got_ready && !ota_service_tx_active() &&
+            !atomic_load_explicit(&s_still_rx_rcfg_busy, memory_order_acquire)) {
             int64_t now_us = esp_timer_get_time();
             if (last_wait_hb_us == 0 || (now_us - last_wait_hb_us) >= 2000000LL) {
-                printf("STILL_RX [WAIT]: listening Ch %u (fixed=%u, peer=%s)\n",
-                       (unsigned)STILL_RENDEZVOUS_CH, (unsigned)rx_fixed_ch, CONFIG_PEER_MAC);
-                fflush(stdout);
+                if (!usb_serial_jtag_is_driver_installed()) {
+                    printf("STILL_RX [WAIT]: listening Ch %u (fixed=%u, peer=%s)\n",
+                           (unsigned)STILL_RENDEZVOUS_CH, (unsigned)rx_fixed_ch, CONFIG_PEER_MAC);
+                    fflush(stdout);
+                }
                 last_wait_hb_us = now_us;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(50));
     }
+
+    (void)rt_cfg_save_last_peer_mac(s_tx_mac);
 
     int rssi = s_last_rssi;
     int nf = (s_last_nf != 0) ? s_last_nf : -95;
@@ -1127,14 +1756,7 @@ static void still_rx_task(void *arg) {
         vTaskDelay(pdMS_TO_TICKS(15));
     }
 
-    /* Switch USB-Serial/JTAG to clean binary framing for receiver.py */
-    esp_log_level_set("*", ESP_LOG_NONE);
-    usb_serial_jtag_driver_config_t ucfg = {
-        .rx_buffer_size = 4096,
-        .tx_buffer_size = 8192,
-    };
-    usb_serial_jtag_driver_install(&ucfg);
-
+    /* Hop radio to agreed operating channel right after START (matches TX 45 ms delay) */
     esp_wifi_set_bandwidth(WIFI_IF_STA, (wifi_bandwidth_t)start.agreed_bw);
     esp_wifi_set_channel(start.primary_ch, (wifi_second_chan_t)start.second_ch);
     if (s_agreed_ch == STILL_RENDEZVOUS_CH) {
@@ -1145,17 +1767,59 @@ static void still_rx_task(void *arg) {
     s_target_pwr = tx_tpc_current(&s_rx_tpc);
     add_or_update_peer(s_tx_mac, start.primary_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
 
+    /* Switch USB-Serial/JTAG to clean binary framing for receiver.py (lean buffers save C6 SRAM) */
+    esp_log_level_set("*", ESP_LOG_NONE);
+    usb_serial_jtag_driver_config_t ucfg = {
+        .rx_buffer_size = 2048,
+        .tx_buffer_size = 4096,
+    };
+    if (!usb_serial_jtag_is_driver_installed()) {
+        (void)usb_serial_jtag_driver_install(&ucfg);
+    }
+
     int64_t session_start_us = esp_timer_get_time();
+    s_last_pkt_us = session_start_us;
+    s_got_ready = false;
     s_session_up = true;
 
     uint32_t total_ok = 0;
     uint32_t total_fail = 0;
+    bool rx_session_aborted = false;
     portENTER_CRITICAL(&s_rx_mux);
     s_last_delivered_id = -1;
     s_got_done = false;
+    s_resend_ack = false;
+    still_ack_cache_init(&s_ack_cache);
     portEXIT_CRITICAL(&s_rx_mux);
 
-    while (!still_session_should_stop(session_start_us, esp_timer_get_time(), (uint16_t)CONFIG_STILL_DURATION_SEC)) {
+    while (ota_service_is_busy() ||
+           !still_session_should_stop(session_start_us, esp_timer_get_time(), (uint16_t)CONFIG_STILL_DURATION_SEC)) {
+        still_rx_service_rcfg();
+        if (ota_service_is_busy()) {
+            vTaskDelay(pdMS_TO_TICKS(25));
+            continue;
+        }
+        if (s_resend_ack) {
+            still_ctrl_pkt_t cached_ack;
+            bool have_cached = false;
+            portENTER_CRITICAL(&s_rx_mux);
+            if (s_resend_ack && s_ack_cache.valid) {
+                cached_ack = s_ack_cache.pkt;
+                have_cached = true;
+            }
+            s_resend_ack = false;
+            portEXIT_CRITICAL(&s_rx_mux);
+            if (have_cached) {
+                for (int rep = 0; rep < 2; rep++) {
+                    esp_err_t aerr = esp_now_send(s_tx_mac, (const uint8_t *)&cached_ack, sizeof(cached_ack));
+                    if (aerr == ESP_ERR_ESPNOW_NO_MEM) {
+                        vTaskDelay(pdMS_TO_TICKS(5));
+                        (void)esp_now_send(s_tx_mac, (const uint8_t *)&cached_ack, sizeof(cached_ack));
+                    }
+                    if (rep == 0) vTaskDelay(pdMS_TO_TICKS(10));
+                }
+            }
+        }
         if (s_pending_sw && !s_usb_busy) {
             s_pending_sw = false;
             s_agreed_ch = s_sw_ch;
@@ -1165,7 +1829,18 @@ static void still_rx_task(void *arg) {
             tx_tpc_apply_reset(&s_rx_tpc, TAG, "RX");
             s_target_pwr = tx_tpc_current(&s_rx_tpc);
         }
+        if (s_got_ready && !s_usb_busy && !ota_service_is_busy()) {
+            /* TX restarted/re-handshaked (sent fresh READY) -> exit current session to re-negotiate */
+            rx_session_aborted = true;
+            break;
+        }
         int64_t now = esp_timer_get_time();
+        /* Idle session watchdog: if TX disappears for > max(2*interval + 15s, 45s), return to Ch 11 */
+        int64_t rx_idle_limit_us = (int64_t)(((CONFIG_STILL_INTERVAL_SEC * 2 + 15) > 45) ? (CONFIG_STILL_INTERVAL_SEC * 2 + 15) : 45) * 1000000LL;
+        if (!ota_service_is_busy() && (now - s_last_pkt_us) > rx_idle_limit_us) {
+            rx_session_aborted = true;
+            break;
+        }
         bool photo_ready = false;
         bool photo_timed_out = false;
 
@@ -1173,10 +1848,10 @@ static void still_rx_task(void *arg) {
         if (s_got_done && (int32_t)s_done_pkt.photo_id <= s_last_delivered_id) {
             s_got_done = false;
         }
-        if (s_reasm.active && (int32_t)s_reasm.photo_id > s_last_delivered_id) {
-            if (s_reasm.completed) {
+        if (s_reasm->active && (int32_t)s_reasm->photo_id > s_last_delivered_id) {
+            if (s_reasm->completed) {
                 photo_ready = true;
-            } else if (s_got_done && (uint32_t)s_done_pkt.photo_id == s_reasm.photo_id &&
+            } else if (s_got_done && (uint32_t)s_done_pkt.photo_id == s_reasm->photo_id &&
                        (now - s_done_rx_us) >= 50000LL) {
                 /* Matching PHOTO_DONE received + 50 ms grace for any straggler chunk */
                 photo_ready = true;
@@ -1193,13 +1868,13 @@ static void still_rx_task(void *arg) {
             s_usb_busy = true;
 
             portENTER_CRITICAL(&s_rx_mux);
-            bool ok = still_reasm_finalize(&s_reasm);
-            uint32_t pid = s_reasm.active ? s_reasm.photo_id : (uint32_t)s_done_pkt.photo_id;
-            uint32_t flen = s_reasm.active ? s_reasm.frame_len : s_done_pkt.frame_len;
-            uint16_t rx_c = s_reasm.active ? s_reasm.received_chunks : 0;
-            uint16_t tot_c = s_reasm.active ? s_reasm.total_chunks : 0;
-            uint16_t fec_r = s_reasm.active ? s_reasm.fec_recovered : 0;
-            uint32_t xfer_ms = s_reasm.active ? (uint32_t)((now - s_reasm.start_us) / 1000LL) : s_done_pkt.elapsed_ms;
+            bool ok = still_reasm_finalize(s_reasm);
+            uint32_t pid = s_reasm->active ? s_reasm->photo_id : (uint32_t)s_done_pkt.photo_id;
+            uint32_t flen = s_reasm->active ? s_reasm->frame_len : s_done_pkt.frame_len;
+            uint16_t rx_c = s_reasm->active ? s_reasm->received_chunks : 0;
+            uint16_t tot_c = s_reasm->active ? s_reasm->total_chunks : 0;
+            uint16_t fec_r = s_reasm->active ? s_reasm->fec_recovered : 0;
+            uint32_t xfer_ms = s_reasm->active ? (uint32_t)((now - s_reasm->start_us) / 1000LL) : s_done_pkt.elapsed_ms;
             s_last_delivered_id = (int32_t)pid;
             if (s_got_done && (uint32_t)s_done_pkt.photo_id <= pid) {
                 s_got_done = false;
@@ -1230,7 +1905,18 @@ static void still_rx_task(void *arg) {
                 .metric_ok     = raw_ok,
                 .metric_fail   = raw_lost,
             };
-            esp_now_send(s_tx_mac, (const uint8_t *)&ack, sizeof(ack));
+            portENTER_CRITICAL(&s_rx_mux);
+            still_ack_cache_store(&s_ack_cache, pid, &ack);
+            s_resend_ack = false;
+            portEXIT_CRITICAL(&s_rx_mux);
+            for (int rep = 0; rep < 2; rep++) {
+                esp_err_t aerr = esp_now_send(s_tx_mac, (const uint8_t *)&ack, sizeof(ack));
+                if (aerr == ESP_ERR_ESPNOW_NO_MEM) {
+                    vTaskDelay(pdMS_TO_TICKS(5));
+                    (void)esp_now_send(s_tx_mac, (const uint8_t *)&ack, sizeof(ack));
+                }
+                if (rep == 0) vTaskDelay(pdMS_TO_TICKS(10));
+            }
 
             still_usb_hdr_t uhdr = {
                 .sync          = STILL_USB_SYNC_MAGIC,
@@ -1248,7 +1934,7 @@ static void still_rx_task(void *arg) {
                 .reserved      = 0,
             };
             usb_write_all(&uhdr, sizeof(uhdr));
-            if (ok) {
+            if (ok && s_photo_buf) {
                 usb_write_all(s_photo_buf, flen);
                 total_ok++;
             } else {
@@ -1256,7 +1942,7 @@ static void still_rx_task(void *arg) {
             }
 
             portENTER_CRITICAL(&s_rx_mux);
-            still_reasm_reset(&s_reasm);
+            still_reasm_reset(s_reasm);
             portEXIT_CRITICAL(&s_rx_mux);
             s_usb_busy = false;
         }
@@ -1264,46 +1950,65 @@ static void still_rx_task(void *arg) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    /* 5 minutes elapsed -> send STILL_MSG_STOP to S3 TX and DONE packet to host */
-    uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - session_start_us) / 1000LL);
-    still_ctrl_pkt_t stop = {
-        .magic       = STILL_CTRL_MAGIC,
-        .msg_type    = STILL_MSG_STOP,
-        .session_id  = session_id,
-        .elapsed_ms  = elapsed_ms,
-        .metric_ok   = (uint16_t)total_ok,
-        .metric_fail = (uint16_t)total_fail,
-    };
-    for (int rep = 0; rep < 5; rep++) {
-        esp_now_send(s_tx_mac, (const uint8_t *)&stop, sizeof(stop));
+    s_session_up = false;
+    if (!rx_session_aborted) {
+        /* Session duration elapsed -> send STILL_MSG_STOP to S3 TX and DONE packet to host */
+        uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - session_start_us) / 1000LL);
+        still_ctrl_pkt_t stop = {
+            .magic       = STILL_CTRL_MAGIC,
+            .msg_type    = STILL_MSG_STOP,
+            .session_id  = session_id,
+            .elapsed_ms  = elapsed_ms,
+            .metric_ok   = (uint16_t)total_ok,
+            .metric_fail = (uint16_t)total_fail,
+        };
+        for (int rep = 0; rep < 5; rep++) {
+            esp_now_send(s_tx_mac, (const uint8_t *)&stop, sizeof(stop));
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+
+        still_usb_hdr_t done_hdr = {
+            .sync          = STILL_USB_SYNC_MAGIC,
+            .type          = STILL_USB_TYPE_DONE,
+            .status        = STILL_STATUS_OK,
+            .channel       = s_agreed_ch,
+            .rssi          = (int8_t)s_last_rssi,
+            .photo_id      = session_id,
+            .frame_len     = 0,
+            .expected_len  = total_ok,
+            .transfer_ms   = elapsed_ms,
+            .fec_recovered = (uint16_t)total_fail,
+            .chunks_rx     = 0,
+            .total_chunks  = 0,
+            .reserved      = 0,
+        };
+        usb_write_all(&done_hdr, sizeof(done_hdr));
+    }
+
+    while (ota_service_is_busy()) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
-    s_session_up = false;
-
-    still_usb_hdr_t done_hdr = {
-        .sync          = STILL_USB_SYNC_MAGIC,
-        .type          = STILL_USB_TYPE_DONE,
-        .status        = STILL_STATUS_OK,
-        .channel       = s_agreed_ch,
-        .rssi          = (int8_t)s_last_rssi,
-        .photo_id      = session_id,
-        .frame_len     = 0,
-        .expected_len  = total_ok,
-        .transfer_ms   = elapsed_ms,
-        .fec_recovered = (uint16_t)total_fail,
-        .chunks_rx     = 0,
-        .total_chunks  = 0,
-        .reserved      = 0,
-    };
-    usb_write_all(&done_hdr, sizeof(done_hdr));
-
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(5000));
+    portENTER_CRITICAL(&s_rx_mux);
+    if (s_reasm && s_photo_buf) {
+        still_reasm_reset(s_reasm);
+    }
+    s_got_done = false;
+    s_resend_ack = false;
+    portEXIT_CRITICAL(&s_rx_mux);
+    s_got_ready = false;
+    s_agreed_ch = STILL_RENDEZVOUS_CH;
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
+    uint8_t idle_peer[6];
+    if (still_rx_ota_get_peer(idle_peer)) {
+        add_or_update_peer(idle_peer, STILL_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 #endif
 
-void app_main(void) {
+void still_app_main(void) {
     ota_mgr_init_boot_health();
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -1327,6 +2032,7 @@ void app_main(void) {
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N));
     ESP_ERROR_CHECK(esp_wifi_start());
 
     wifi_country_t jp_country = {
@@ -1351,14 +2057,21 @@ void app_main(void) {
              my_mac[0], my_mac[1], my_mac[2], my_mac[3], my_mac[4], my_mac[5],
              role_str);
 
+    hw_debug_stats_init();
     ESP_ERROR_CHECK(esp_now_init());
     ota_mgr_confirm_boot_health();
 #ifdef CONFIG_STILL_ROLE_TX
     ESP_ERROR_CHECK(esp_now_register_recv_cb(tx_recv_cb));
     ESP_ERROR_CHECK(esp_now_register_send_cb(tx_send_cb));
-    xTaskCreate(still_tx_task, "still_tx", 8192, NULL, 18, NULL);
+    xTaskCreate(still_tx_task, "still_tx", 8192, NULL, 6, NULL);
 #else
     ESP_ERROR_CHECK(esp_now_register_recv_cb(rx_espnow_cb));
-    xTaskCreate(still_rx_task, "still_rx", 8192, NULL, 18, NULL);
+    xTaskCreate(still_rx_task, "still_rx", 8192, NULL, 6, NULL);
 #endif
 }
+
+#ifndef ESPNOW_UNIFIED_BUILD
+void app_main(void) {
+    still_app_main();
+}
+#endif

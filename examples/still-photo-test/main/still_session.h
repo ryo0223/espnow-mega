@@ -51,6 +51,22 @@ bool     still_reasm_on_chunk(still_reasm_t *r, const still_chunk_hdr_t *hdr,
                               int64_t now_us);
 bool     still_reasm_finalize(still_reasm_t *r);
 
+/* Last-delivered PHOTO_ACK cache so RX can reply to late/retried PHOTO_DONE packets
+ * after early completion on data chunks (e.g., while TX is finishing RS parity). */
+typedef struct {
+    bool             valid;
+    uint32_t         photo_id;
+    still_ctrl_pkt_t pkt;
+} still_ack_cache_t;
+
+void     still_ack_cache_init(still_ack_cache_t *c);
+void     still_ack_cache_store(still_ack_cache_t *c, uint32_t photo_id, const still_ctrl_pkt_t *ack);
+bool     still_ack_cache_lookup(const still_ack_cache_t *c, uint32_t photo_id, still_ctrl_pkt_t *out);
+bool     still_tx_photo_ack_matches(bool got_ack, const still_ctrl_pkt_t *ack, uint32_t photo_id);
+/* True when Still TX must leave the current session and re-handshake on Rendezvous Ch 11. */
+bool     still_tx_rehandshake_needed(bool ota_completed, bool peer_rebooted,
+                                     bool got_ack, float per_pct, uint32_t consec_no_ack);
+
 /* Session scheduling helpers (30s capture interval, 5-min RX stop timer) */
 bool     still_session_should_stop(int64_t start_us, int64_t now_us, uint16_t duration_sec);
 int64_t  still_session_next_capture_us(int64_t start_us, uint32_t photo_idx, uint16_t interval_sec);

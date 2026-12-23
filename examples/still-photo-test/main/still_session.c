@@ -284,6 +284,48 @@ bool still_reasm_finalize(still_reasm_t *r) {
     return r->completed;
 }
 
+void still_ack_cache_init(still_ack_cache_t *c) {
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+}
+
+void still_ack_cache_store(still_ack_cache_t *c, uint32_t photo_id, const still_ctrl_pkt_t *ack) {
+    if (!c || !ack) return;
+    c->valid = true;
+    c->photo_id = photo_id;
+    c->pkt = *ack;
+}
+
+bool still_ack_cache_lookup(const still_ack_cache_t *c, uint32_t photo_id, still_ctrl_pkt_t *out) {
+    if (!c || !c->valid || c->photo_id != photo_id) {
+        return false;
+    }
+    if (out) {
+        *out = c->pkt;
+    }
+    return true;
+}
+
+bool still_tx_photo_ack_matches(bool got_ack, const still_ctrl_pkt_t *ack, uint32_t photo_id) {
+    if (!got_ack || !ack) {
+        return false;
+    }
+    return (ack->magic == STILL_CTRL_MAGIC &&
+            ack->msg_type == (uint8_t)STILL_MSG_PHOTO_ACK &&
+            ack->photo_id == (uint16_t)photo_id);
+}
+
+bool still_tx_rehandshake_needed(bool ota_completed, bool peer_rebooted,
+                                 bool got_ack, float per_pct, uint32_t consec_no_ack) {
+    if (ota_completed || peer_rebooted) {
+        return true;
+    }
+    if (!got_ack && (per_pct >= 90.0f || consec_no_ack >= 2U)) {
+        return true;
+    }
+    return false;
+}
+
 bool still_session_should_stop(int64_t start_us, int64_t now_us, uint16_t duration_sec) {
     if (duration_sec == 0 || now_us < start_us) {
         return false;

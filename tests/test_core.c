@@ -1781,6 +1781,41 @@ static void test_still_session(void) {
     /* 4. Oversized photo (> STILL_MAX_PHOTO_BYTES) rejected cleanly */
     assert(!still_reasm_begin(&r, 9, STILL_MAX_PHOTO_BYTES + 1U, 137, 10, 2, 12000LL));
 
+    /* 5. Early PHOTO_ACK matching & cached ACK lookup for duplicate PHOTO_DONE */
+    still_ack_cache_t ac;
+    still_ack_cache_init(&ac);
+    still_ctrl_pkt_t ack_out;
+    assert(!still_ack_cache_lookup(&ac, 0U, &ack_out));
+
+    still_ctrl_pkt_t ack0;
+    memset(&ack0, 0, sizeof(ack0));
+    ack0.magic         = STILL_CTRL_MAGIC;
+    ack0.msg_type      = STILL_MSG_PHOTO_ACK;
+    ack0.photo_id      = 7U;
+    ack0.status        = STILL_STATUS_OK;
+    ack0.measured_rssi = -42;
+    still_ack_cache_store(&ac, 7U, &ack0);
+
+    assert(still_ack_cache_lookup(&ac, 7U, &ack_out));
+    assert(ack_out.photo_id == 7U && ack_out.measured_rssi == -42 && ack_out.status == STILL_STATUS_OK);
+    assert(!still_ack_cache_lookup(&ac, 6U, &ack_out));
+    assert(!still_ack_cache_lookup(&ac, 8U, &ack_out));
+
+    assert(still_tx_photo_ack_matches(true, &ack_out, 7U));
+    assert(!still_tx_photo_ack_matches(false, &ack_out, 7U));
+    assert(!still_tx_photo_ack_matches(true, &ack_out, 8U));
+    ack_out.msg_type = STILL_MSG_START;
+    assert(!still_tx_photo_ack_matches(true, &ack_out, 7U));
+
+    /* 6. Still TX re-handshake trigger (post-OTA, peer reboot, dead link 100% PER / 2x no-ACK) */
+    assert(still_tx_rehandshake_needed(true,  false, true,  0.0f,   0U));
+    assert(still_tx_rehandshake_needed(false, true,  true,  0.0f,   0U));
+    assert(still_tx_rehandshake_needed(false, false, false, 100.0f, 1U));
+    assert(still_tx_rehandshake_needed(false, false, false, 90.0f,  1U));
+    assert(!still_tx_rehandshake_needed(false, false, false, 0.7f,  1U));
+    assert(still_tx_rehandshake_needed(false, false, false, 0.7f,   2U));
+    assert(!still_tx_rehandshake_needed(false, false, true,  10.0f, 0U));
+
     free(src);
     free(rx_buf);
 }
