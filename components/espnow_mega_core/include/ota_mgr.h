@@ -85,6 +85,8 @@ typedef struct {
     volatile bool          active;
     volatile bool          abort_requested;
     volatile bool          got_ack;
+    bool                   used_ctrl_fallback;
+    bool                   data_rate_fallback;
     espnow_ota_ack_pkt_t   last_ack;
     uint8_t                peer_mac[6];
     uint16_t               chip_id;

@@ -414,3 +414,62 @@ bool espnow_ota_auth_verify(const uint8_t psk[MEGA_AUTH_PSK_LEN],
     }
     return true;
 }
+
+void espnow_ota_ctrl_retry_init(espnow_ota_ctrl_retry_t *r,
+                                int64_t now_us,
+                                int64_t retry_interval_us,
+                                int64_t timeout_us) {
+    if (!r) return;
+    r->start_us            = now_us;
+    r->last_tx_us          = now_us;
+    r->next_tx_us          = now_us;
+    r->retry_interval_us   = (retry_interval_us > 0LL) ? retry_interval_us : 100000LL;
+    r->timeout_us          = (timeout_us > 0LL) ? timeout_us : r->retry_interval_us;
+    r->attempts            = 0U;
+    r->fallback_suppressed = false;
+}
+
+bool espnow_ota_ctrl_retry_expired(const espnow_ota_ctrl_retry_t *r, int64_t now_us) {
+    if (!r) return true;
+    return (now_us - r->start_us) >= r->timeout_us;
+}
+
+bool espnow_ota_ctrl_retry_should_tx(const espnow_ota_ctrl_retry_t *r, int64_t now_us) {
+    if (!r || espnow_ota_ctrl_retry_expired(r, now_us)) return false;
+    if (r->attempts == 0U) return true;
+    return now_us >= r->next_tx_us;
+}
+
+bool espnow_ota_ctrl_retry_should_fallback(const espnow_ota_ctrl_retry_t *r, uint32_t fallback_at) {
+    if (!r || r->fallback_suppressed || fallback_at == 0U) return false;
+    return r->attempts >= fallback_at;
+}
+
+void espnow_ota_ctrl_retry_mark_tx(espnow_ota_ctrl_retry_t *r, int64_t now_us) {
+    if (!r) return;
+    r->last_tx_us = now_us;
+    r->next_tx_us = now_us + r->retry_interval_us;
+    r->attempts++;
+}
+
+void espnow_ota_ctrl_retry_defer(espnow_ota_ctrl_retry_t *r, int64_t now_us, int64_t defer_us) {
+    if (!r) return;
+    int64_t step = (defer_us > r->retry_interval_us) ? defer_us : r->retry_interval_us;
+    int64_t target = now_us + step;
+    if (target > r->next_tx_us) {
+        r->next_tx_us = target;
+    }
+    r->fallback_suppressed = true;
+}
+
+uint32_t espnow_ota_ctrl_retry_wait_ms(const espnow_ota_ctrl_retry_t *r, int64_t now_us) {
+    if (!r) return 0U;
+    int64_t rem_total = r->timeout_us - (now_us - r->start_us);
+    if (rem_total <= 0LL) return 0U;
+    if (r->attempts == 0U) return 0U;
+    int64_t rem_next = r->next_tx_us - now_us;
+    if (rem_next <= 0LL) return 0U;
+    int64_t wait_us = (rem_next < rem_total) ? rem_next : rem_total;
+    uint32_t ms = (uint32_t)((wait_us + 999LL) / 1000LL);
+    return (ms == 0U) ? 1U : ms;
+}

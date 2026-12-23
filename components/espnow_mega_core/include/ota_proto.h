@@ -46,6 +46,14 @@ extern "C" {
 #define ESPNOW_OTA_WIN_MAX        16U         /* Hard upper bound on pipelined window */
 #define ESPNOW_OTA_RX_RING_DEPTH  16U         /* >= WIN_MAX to absorb bursts during flash erase */
 
+/* Control handshake (BEGIN / COMMIT) retry cadence & wall-clock budgets */
+#define ESPNOW_OTA_BEGIN_RETRY_US       600000LL   /* 600 ms cadence -> >=6 retries inside 4 s RX link watchdog */
+#define ESPNOW_OTA_BEGIN_FALLBACK_AT    5U         /* Fall back to 6 Mbps at 3.0 s (>2.8 s dirty erase, <4 s RX watchdog) */
+#define ESPNOW_OTA_BEGIN_ERASE_DEFER_US 4000000LL  /* Defer BEGIN retries when RX confirms pre-erase in progress */
+#define ESPNOW_OTA_BEGIN_TIMEOUT_US     15000000LL /* 15 s total wall-clock budget (dirty flash pre-erase + RF RTT) */
+#define ESPNOW_OTA_COMMIT_RETRY_US      1000000LL  /* 1 s COMMIT retry cadence (covers SHA-256 verification) */
+#define ESPNOW_OTA_COMMIT_TIMEOUT_US    12500000LL /* 12.5 s total COMMIT wall-clock budget */
+
 /* Control-packet authentication flag (stored in reserved[0] / reserved) & trailer size */
 #define ESPNOW_OTA_FLAG_AUTH      0x01U
 #define ESPNOW_OTA_AUTH_TRAILER_LEN MEGA_AUTH_TRAILER_LEN /* 8B nonce + 16B truncated HMAC-SHA256 */
@@ -275,6 +283,34 @@ bool   espnow_ota_auth_verify(const uint8_t psk[MEGA_AUTH_PSK_LEN],
                               const char *domain,
                               const uint8_t *buf, size_t total_len, size_t base_len,
                               uint64_t *nonce_out);
+
+/*
+ * Pure-C wall-clock retry & deadline scheduler for OTA control frames (BEGIN / COMMIT).
+ * Decouples fast retransmission cadence (e.g. 600 ms, keeping peers inside the 4 s RX
+ * link watchdog even if the first frame drops) from the long total erase/verify budget
+ * (15 s), and never discards late ACKs across retry boundaries.
+ */
+typedef struct {
+    int64_t  start_us;
+    int64_t  last_tx_us;
+    int64_t  next_tx_us;
+    int64_t  retry_interval_us;
+    int64_t  timeout_us;
+    uint32_t attempts;
+    bool     fallback_suppressed; /* True once peer confirms receipt (e.g. pre-erase progress ACK) */
+} espnow_ota_ctrl_retry_t;
+
+void     espnow_ota_ctrl_retry_init(espnow_ota_ctrl_retry_t *r,
+                                    int64_t now_us,
+                                    int64_t retry_interval_us,
+                                    int64_t timeout_us);
+bool     espnow_ota_ctrl_retry_expired(const espnow_ota_ctrl_retry_t *r, int64_t now_us);
+bool     espnow_ota_ctrl_retry_should_tx(const espnow_ota_ctrl_retry_t *r, int64_t now_us);
+bool     espnow_ota_ctrl_retry_should_fallback(const espnow_ota_ctrl_retry_t *r, uint32_t fallback_at);
+void     espnow_ota_ctrl_retry_mark_tx(espnow_ota_ctrl_retry_t *r, int64_t now_us);
+/* Defer next retry by `defer_us` and suppress rate fallback when peer acknowledges receipt (erasing). */
+void     espnow_ota_ctrl_retry_defer(espnow_ota_ctrl_retry_t *r, int64_t now_us, int64_t defer_us);
+uint32_t espnow_ota_ctrl_retry_wait_ms(const espnow_ota_ctrl_retry_t *r, int64_t now_us);
 
 /* Typed control-packet auth wrappers. */
 static inline bool espnow_ota_pkt_has_auth(const uint8_t *buf, size_t len, size_t base_len) {

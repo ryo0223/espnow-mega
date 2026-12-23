@@ -33,6 +33,7 @@ typedef struct {
     void    (*on_activity)(void);                /* Optional keepalive hook on OTA RX/TX activity */
     void    (*before_tx_alloc)(void);            /* Optional hook to release app buffers before OTA TX window alloc */
     void    (*after_tx_done)(void);              /* Optional hook to restore app buffers after OTA TX finishes/fails */
+    void    (*restore_peer_rate)(void);          /* Optional hook to restore negotiated data rate after BEGIN ctrl fallback */
     bool     enable_rx;                          /* Enable OTA RX worker task & packet intake */
     bool     enable_tx;                          /* Register rt_cfg console OTA TX/bpush hooks */
 } ota_service_cfg_t;

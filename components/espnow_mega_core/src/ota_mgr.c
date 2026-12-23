@@ -13,6 +13,7 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_app_format.h"
+#include "esp_wifi.h"
 #include "mbedtls/sha256.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -280,7 +281,6 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
                           bool *send_ack_out,
                           bool *reboot_requested_out,
                           bool *coalesce_ok_out) {
-    (void)peer_mac;
     if (send_ack_out) *send_ack_out = false;
     if (reboot_requested_out) *reboot_requested_out = false;
     if (coalesce_ok_out) *coalesce_ok_out = false;
@@ -360,6 +360,27 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
             abort_rx(st, ack_out, verr, 0U);
             if (send_ack_out) *send_ack_out = true;
             return;
+        }
+        /*
+         * Immediately notify TX that BEGIN was received and flash pre-erase is starting
+         * (STATUS_RETRY + ERR_NONE, seq=0), preventing TX retry spam and false 6 Mbps
+         * rate downgrades during a 2-3 s dirty-slot erase.
+         */
+        if (peer_mac && esp_now_is_peer_exist(peer_mac)) {
+            espnow_ota_ack_pkt_t prog = {
+                .magic       = ESPNOW_OTA_MAGIC,
+                .msg_type    = (uint8_t)ESPNOW_OTA_MSG_ACK,
+                .status      = (uint8_t)ESPNOW_OTA_STATUS_RETRY,
+                .err_code    = (uint8_t)ESPNOW_OTA_ERR_NONE,
+                .seq         = 0U,
+                .next_offset = 0U,
+                .rx_free     = ESPNOW_OTA_RX_RING_DEPTH,
+            };
+            uint8_t pwire[sizeof(prog) + ESPNOW_OTA_AUTH_TRAILER_LEN];
+            size_t plen = ota_mgr_sign_ack_nonce(begin_nonce, &prog, pwire, sizeof(pwire));
+            if (plen > 0U) {
+                (void)esp_now_send(peer_mac, pwire, plen);
+            }
         }
         /*
          * Smart 64 KB block pre-erase: skips blocks already erased (0xFF) so post-OTA
@@ -625,11 +646,18 @@ void ota_mgr_tx_on_ack(ota_mgr_tx_state_t *st, const uint8_t *data, int len) {
 
     portENTER_CRITICAL(&s_tx_ack_mux);
     /* Preserve REJECT or RETRY or any advancing next_offset without losing newer progress */
-    bool replace = !st->got_ack ||
-                   ack.status == (uint8_t)ESPNOW_OTA_STATUS_REJECT ||
-                   (st->last_ack.status != (uint8_t)ESPNOW_OTA_STATUS_REJECT &&
-                    (ack.next_offset >= st->last_ack.next_offset ||
-                     ack.status == (uint8_t)ESPNOW_OTA_STATUS_RETRY));
+    bool stale_begin_prog = st->got_ack &&
+                            st->last_ack.status == (uint8_t)ESPNOW_OTA_STATUS_OK &&
+                            st->last_ack.next_offset == 0U &&
+                            ack.status == (uint8_t)ESPNOW_OTA_STATUS_RETRY &&
+                            ack.err_code == (uint8_t)ESPNOW_OTA_ERR_NONE &&
+                            ack.next_offset == 0U;
+    bool replace = !stale_begin_prog &&
+                   (!st->got_ack ||
+                    ack.status == (uint8_t)ESPNOW_OTA_STATUS_REJECT ||
+                    (st->last_ack.status != (uint8_t)ESPNOW_OTA_STATUS_REJECT &&
+                     (ack.next_offset >= st->last_ack.next_offset ||
+                      ack.status == (uint8_t)ESPNOW_OTA_STATUS_RETRY)));
     if (replace) {
         st->last_ack = ack;
         st->got_ack = true;
@@ -663,8 +691,10 @@ static void tx_cleanup_window(ota_mgr_tx_state_t *st) {
 
 static esp_err_t wait_for_ota_ack(ota_mgr_tx_state_t *st, uint32_t expected_seq,
                                   uint32_t timeout_ms, espnow_ota_ack_pkt_t *out) {
-    uint32_t waited = 0U;
-    while (waited < timeout_ms) {
+    int64_t deadline_us = esp_timer_get_time() + ((int64_t)timeout_ms * 1000LL);
+    TickType_t poll_ticks = pdMS_TO_TICKS(2);
+    if (poll_ticks == 0) poll_ticks = 1;
+    while (1) {
         if (st->abort_requested) return ESP_ERR_INVALID_STATE;
         espnow_ota_ack_pkt_t a;
         if (pop_pending_ack(st, &a)) {
@@ -675,10 +705,11 @@ static esp_err_t wait_for_ota_ack(ota_mgr_tx_state_t *st, uint32_t expected_seq,
                 return ESP_OK;
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(1));
-        waited += 1U;
+        if (esp_timer_get_time() >= deadline_us) {
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(poll_ticks);
     }
-    return ESP_ERR_TIMEOUT;
 }
 
 static esp_err_t send_slot_wire(ota_mgr_tx_state_t *st, espnow_ota_tx_slot_t *slot) {
@@ -767,20 +798,59 @@ esp_err_t ota_mgr_tx_begin_ex(ota_mgr_tx_state_t *st,
     }
 
     espnow_ota_ack_pkt_t ack = {0};
-    /* Allow up to 5 s per BEGIN attempt for RX 64 KB block pre-erase (3 attempts = 15 s max) */
-    for (int attempt = 0; attempt < 3 && !st->abort_requested; attempt++) {
-        portENTER_CRITICAL(&s_tx_ack_mux);
-        st->got_ack = false;
-        portEXIT_CRITICAL(&s_tx_ack_mux);
-        esp_err_t serr = esp_now_send(peer_mac, begin_wire, begin_len);
-        if (serr != ESP_OK) {
-            ESP_LOGE(TAG, "OTA BEGIN esp_now_send failed (attempt %d/3): %s",
-                     attempt + 1, esp_err_to_name(serr));
-            st->active = false;
-            tx_cleanup_window(st);
-            return serr;
+    /* Clear stale ACK once before retry loop so a late erase-completion ACK is never discarded */
+    portENTER_CRITICAL(&s_tx_ack_mux);
+    st->got_ack = false;
+    portEXIT_CRITICAL(&s_tx_ack_mux);
+
+    /*
+     * Retransmit BEGIN every 600 ms across a 15 s total wall-clock budget:
+     * - Delivers >=6 retries inside the 4 s RX link watchdog if attempt #1 drops.
+     * - After 2 unanswered sends (1.2 s), falls back to robust 6 Mbps 11g control rate
+     *   so near-field MCS7S distortion or interference cannot starve BEGIN.
+     */
+    espnow_ota_ctrl_retry_t retry;
+    int64_t t_begin0 = esp_timer_get_time();
+    espnow_ota_ctrl_retry_init(&retry, t_begin0, ESPNOW_OTA_BEGIN_RETRY_US, ESPNOW_OTA_BEGIN_TIMEOUT_US);
+    bool ctrl_rate_fallback = false;
+
+    while (!st->abort_requested) {
+        int64_t now_us = esp_timer_get_time();
+        if (espnow_ota_ctrl_retry_expired(&retry, now_us)) {
+            break;
         }
-        if (wait_for_ota_ack(st, 0U, 5000U, &ack) == ESP_OK) {
+        if (espnow_ota_ctrl_retry_should_tx(&retry, now_us)) {
+            if (!ctrl_rate_fallback &&
+                espnow_ota_ctrl_retry_should_fallback(&retry, ESPNOW_OTA_BEGIN_FALLBACK_AT)) {
+                esp_now_rate_config_t rc_ctrl = {
+                    .phymode = WIFI_PHY_MODE_11G,
+                    .rate = WIFI_PHY_RATE_6M,
+                    .ersu = false,
+                    .dcm = false,
+                };
+                esp_err_t rerr = esp_now_set_peer_rate_config(peer_mac, &rc_ctrl);
+                ctrl_rate_fallback = true;
+                st->used_ctrl_fallback = true;
+                ESP_LOGW(TAG, "OTA BEGIN: no ACK after %" PRIu32 " attempts -> 6 Mbps ctrl fallback (%s)",
+                         retry.attempts, esp_err_to_name(rerr));
+            }
+            esp_err_t serr = esp_now_send(peer_mac, begin_wire, begin_len);
+            if (serr == ESP_ERR_ESPNOW_NO_MEM) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            if (serr != ESP_OK) {
+                ESP_LOGE(TAG, "OTA BEGIN esp_now_send failed (attempt %" PRIu32 "): %s",
+                         retry.attempts + 1U, esp_err_to_name(serr));
+                st->active = false;
+                tx_cleanup_window(st);
+                return serr;
+            }
+            espnow_ota_ctrl_retry_mark_tx(&retry, esp_timer_get_time());
+        }
+        uint32_t wait_ms = espnow_ota_ctrl_retry_wait_ms(&retry, esp_timer_get_time());
+        if (wait_ms == 0U) wait_ms = 1U;
+        if (wait_for_ota_ack(st, 0U, wait_ms, &ack) == ESP_OK) {
             if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_REJECT) {
                 ESP_LOGE(TAG, "OTA BEGIN rejected by peer: err=%s",
                          espnow_ota_err_name((espnow_ota_err_t)ack.err_code));
@@ -788,20 +858,32 @@ esp_err_t ota_mgr_tx_begin_ex(ota_mgr_tx_state_t *st,
                 tx_cleanup_window(st);
                 return ESP_ERR_INVALID_STATE;
             }
-            if (ack.rx_free > 0U) {
-                st->rx_free = ack.rx_free;
-                espnow_ota_tx_win_set_rx_free(st->win, ack.rx_free);
+            if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_RETRY &&
+                ack.err_code == (uint8_t)ESPNOW_OTA_ERR_NONE) {
+                /* Peer acknowledged BEGIN and is erasing flash -> hold retries & keep high data rate */
+                espnow_ota_ctrl_retry_defer(&retry, esp_timer_get_time(), ESPNOW_OTA_BEGIN_ERASE_DEFER_US);
+                ESP_LOGI(TAG, "OTA BEGIN: peer pre-erasing flash -> deferring retries (att=%" PRIu32 ")",
+                         retry.attempts);
+            } else if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_OK) {
+                if (ack.rx_free > 0U) {
+                    st->rx_free = ack.rx_free;
+                    espnow_ota_tx_win_set_rx_free(st->win, ack.rx_free);
+                }
+                int64_t elapsed_ms = (esp_timer_get_time() - t_begin0) / 1000LL;
+                ESP_LOGI(TAG, "OTA TX BEGIN ok: size=%" PRIu32 " chunk=%u max_win=%u cwnd=%u rx_free=%u (att=%" PRIu32 " %lldms ctrl_fb=%d)",
+                         st->image_size, (unsigned)st->chunk_size, (unsigned)st->window_size,
+                         (unsigned)st->win->cwnd, (unsigned)st->rx_free,
+                         retry.attempts, (long long)elapsed_ms, (int)ctrl_rate_fallback);
+                return ESP_OK;
             }
-            ESP_LOGI(TAG, "OTA TX BEGIN ok: size=%" PRIu32 " chunk=%u max_win=%u cwnd=%u rx_free=%u",
-                     st->image_size, (unsigned)st->chunk_size, (unsigned)st->window_size,
-                     (unsigned)st->win->cwnd, (unsigned)st->rx_free);
-            return ESP_OK;
         }
     }
-    ESP_LOGE(TAG, "OTA BEGIN timed out");
+    int64_t elapsed_ms = (esp_timer_get_time() - t_begin0) / 1000LL;
+    ESP_LOGE(TAG, "OTA BEGIN timed out (attempts=%" PRIu32 ", %lldms, ctrl_fb=%d)",
+             retry.attempts, (long long)elapsed_ms, (int)ctrl_rate_fallback);
     st->active = false;
     tx_cleanup_window(st);
-    return ESP_ERR_TIMEOUT;
+    return st->abort_requested ? ESP_ERR_INVALID_STATE : ESP_ERR_TIMEOUT;
 }
 
 esp_err_t ota_mgr_tx_begin(ota_mgr_tx_state_t *st,
@@ -875,6 +957,18 @@ esp_err_t ota_mgr_tx_poll(ota_mgr_tx_state_t *st,
         }
         retry_slot->retries++;
         st->retransmits++;
+        if (!got_nack && !st->data_rate_fallback && retry_slot->retries >= 3U) {
+            esp_now_rate_config_t rc_ctrl = {
+                .phymode = WIFI_PHY_MODE_11G,
+                .rate = WIFI_PHY_RATE_6M,
+                .ersu = false,
+                .dcm = false,
+            };
+            (void)esp_now_set_peer_rate_config(st->peer_mac, &rc_ctrl);
+            st->data_rate_fallback = true;
+            ESP_LOGW(TAG, "OTA DATA chunk %" PRIu32 " hit %u RTOs -> 6 Mbps fallback",
+                     retry_slot->seq, (unsigned)retry_slot->retries);
+        }
         ESP_LOGW(TAG, "OTA TX retransmit chunk %" PRIu32 " (%s, cwnd=%u, retry %u/%u)",
                  retry_slot->seq, got_nack ? "NACK" : "RTO",
                  (unsigned)st->win->cwnd, (unsigned)retry_slot->retries, (unsigned)OTA_TX_MAX_RETRIES);
@@ -999,26 +1093,54 @@ esp_err_t ota_mgr_tx_commit(ota_mgr_tx_state_t *st) {
 
     espnow_ota_ack_pkt_t ack = {0};
     uint32_t final_seq = st->next_seq;
-    for (int attempt = 0; attempt < 5; attempt++) {
-        portENTER_CRITICAL(&s_tx_ack_mux);
-        st->got_ack = false;
-        portEXIT_CRITICAL(&s_tx_ack_mux);
-        esp_now_send(st->peer_mac, commit_wire, commit_len);
-        if (wait_for_ota_ack(st, final_seq, 2500U, &ack) == ESP_OK) {
-            st->active = false;
-            tx_cleanup_window(st);
+    portENTER_CRITICAL(&s_tx_ack_mux);
+    st->got_ack = false;
+    portEXIT_CRITICAL(&s_tx_ack_mux);
+
+    espnow_ota_ctrl_retry_t retry;
+    espnow_ota_ctrl_retry_init(&retry, esp_timer_get_time(),
+                               ESPNOW_OTA_COMMIT_RETRY_US, ESPNOW_OTA_COMMIT_TIMEOUT_US);
+    while (!st->abort_requested) {
+        int64_t now_us = esp_timer_get_time();
+        if (espnow_ota_ctrl_retry_expired(&retry, now_us)) {
+            break;
+        }
+        if (espnow_ota_ctrl_retry_should_tx(&retry, now_us)) {
+            esp_err_t serr = esp_now_send(st->peer_mac, commit_wire, commit_len);
+            if (serr == ESP_ERR_ESPNOW_NO_MEM) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            if (serr != ESP_OK) {
+                ESP_LOGE(TAG, "OTA COMMIT esp_now_send failed: %s", esp_err_to_name(serr));
+                st->active = false;
+                tx_cleanup_window(st);
+                return serr;
+            }
+            espnow_ota_ctrl_retry_mark_tx(&retry, esp_timer_get_time());
+        }
+        uint32_t wait_ms = espnow_ota_ctrl_retry_wait_ms(&retry, esp_timer_get_time());
+        if (wait_ms == 0U) wait_ms = 1U;
+        if (wait_for_ota_ack(st, final_seq, wait_ms, &ack) == ESP_OK) {
             if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_OK) {
-                ESP_LOGI(TAG, "OTA COMMIT verified by peer (rtx=%" PRIu32 ")", st->retransmits);
+                st->active = false;
+                tx_cleanup_window(st);
+                ESP_LOGI(TAG, "OTA COMMIT verified by peer (rtx=%" PRIu32 ", att=%" PRIu32 ")",
+                         st->retransmits, retry.attempts);
                 return ESP_OK;
             }
-            ESP_LOGE(TAG, "OTA COMMIT rejected by peer: %s",
-                     espnow_ota_err_name((espnow_ota_err_t)ack.err_code));
-            return ESP_ERR_INVALID_STATE;
+            if (ack.status == (uint8_t)ESPNOW_OTA_STATUS_REJECT) {
+                st->active = false;
+                tx_cleanup_window(st);
+                ESP_LOGE(TAG, "OTA COMMIT rejected by peer: %s",
+                         espnow_ota_err_name((espnow_ota_err_t)ack.err_code));
+                return ESP_ERR_INVALID_STATE;
+            }
         }
     }
     st->active = false;
     tx_cleanup_window(st);
-    return ESP_ERR_TIMEOUT;
+    return st->abort_requested ? ESP_ERR_INVALID_STATE : ESP_ERR_TIMEOUT;
 }
 
 void ota_mgr_tx_abort(ota_mgr_tx_state_t *st) {

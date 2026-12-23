@@ -127,6 +127,14 @@ class SerialTransport:
         self._ser.reset_input_buffer()
         self._rx_buf = bytearray()
 
+    def flush_console(self) -> None:
+        """Send a bare newline to clear any stale partial bytes in the device's CLI line buffer."""
+        self._ser.write(b"\n")
+        self._ser.flush()
+        time.sleep(0.025)
+        self._ser.reset_input_buffer()
+        self._rx_buf.clear()
+
     def write_line(self, line: str) -> None:
         payload = (line.rstrip("\r\n") + "\n").encode("ascii")
         self._ser.write(payload)
@@ -217,7 +225,7 @@ def push_firmware_binary(
     image_bytes: bytes,
     chip_id_override: Optional[int] = None,
     window: int = DEFAULT_WINDOW,
-    begin_timeout_s: float = 18.0,
+    begin_timeout_s: float = 22.0,
     chunk_timeout_s: float = 10.0,
     commit_timeout_s: float = 20.0,
     progress_cb: Optional[Callable[[int, int, int, int], None]] = None,
@@ -231,6 +239,9 @@ def push_firmware_binary(
     target_chip_id = info.chip_id if chip_id_override is None else chip_id_override
     req_win = max(1, min(MAX_WINDOW, int(window)))
 
+    flush_fn = getattr(transport, "flush_console", None)
+    if flush_fn is not None:
+        flush_fn()
     transport.write_line(f"ota bpush {info.size} {target_chip_id} {info.sha256_hex} {req_win}")
     tag, args = _wait_for_host_reply(transport, begin_timeout_s, verbose=verbose)
     if tag == "OTA_HOST_ERR":
@@ -335,7 +346,7 @@ def push_firmware(
     transport,
     image_bytes: bytes,
     chip_id_override: Optional[int] = None,
-    begin_timeout_s: float = 18.0,
+    begin_timeout_s: float = 22.0,
     chunk_timeout_s: float = 8.0,
     commit_timeout_s: float = 20.0,
     progress_cb: Optional[Callable[[int, int, int, int], None]] = None,
@@ -348,6 +359,9 @@ def push_firmware(
     info = inspect_firmware_bytes(image_bytes)
     target_chip_id = info.chip_id if chip_id_override is None else chip_id_override
 
+    flush_fn = getattr(transport, "flush_console", None)
+    if flush_fn is not None:
+        flush_fn()
     transport.write_line(f"ota push {info.size} {target_chip_id} {info.sha256_hex}")
     tag, args = _wait_for_host_reply(transport, begin_timeout_s, verbose=verbose)
     if tag == "OTA_HOST_ERR":

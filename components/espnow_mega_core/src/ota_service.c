@@ -68,10 +68,18 @@ static uint8_t ota_svc_active_channel(void) {
 }
 
 static void ota_svc_ensure_peer(const uint8_t mac[6], uint8_t ch) {
-    if (!mac || esp_now_is_peer_exist(mac)) {
+    if (!mac) return;
+    esp_now_peer_info_t peer = {0};
+    if (esp_now_is_peer_exist(mac)) {
+        if (ch >= 1U && ch <= 13U && esp_now_get_peer(mac, &peer) == ESP_OK && peer.channel != ch) {
+            uint8_t old_ch = peer.channel;
+            peer.channel = ch;
+            esp_err_t merr = esp_now_mod_peer(&peer);
+            ESP_LOGW(OTA_SVC_TAG, "OTA synced peer channel %u -> %u (%s)",
+                     (unsigned)old_ch, (unsigned)ch, esp_err_to_name(merr));
+        }
         return;
     }
-    esp_now_peer_info_t peer = {0};
     memcpy(peer.peer_addr, mac, 6);
     peer.channel = ch;
     peer.ifidx = WIFI_IF_STA;
@@ -92,7 +100,15 @@ static void ota_svc_rx_send_ack(const uint8_t src_mac[6], const espnow_ota_ack_p
     uint8_t wire[sizeof(espnow_ota_ack_pkt_t) + ESPNOW_OTA_AUTH_TRAILER_LEN];
     size_t wlen = ota_mgr_sign_ack_nonce(ack_nonce, ack, wire, sizeof(wire));
     if (wlen > 0U) {
-        (void)esp_now_send(src_mac, wire, wlen);
+        esp_err_t err = ESP_OK;
+        for (int tries = 0; tries < 3; tries++) {
+            err = esp_now_send(src_mac, wire, wlen);
+            if (err == ESP_OK) return;
+            if (err != ESP_ERR_ESPNOW_NO_MEM) break;
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        ESP_LOGW(OTA_SVC_TAG, "OTA RX ACK send failed: %s (status=%u seq=%lu)",
+                 esp_err_to_name(err), (unsigned)ack->status, (unsigned long)ack->seq);
     }
 }
 
@@ -123,8 +139,16 @@ static void ota_svc_rx_worker_task(void *arg) {
             uint64_t prev_nonce = s_ota_rx.auth_nonce;
             atomic_store_explicit(&s_ota_rx_busy, true, memory_order_release);
             if (s_cfg.on_activity) s_cfg.on_activity();
+            bool is_begin = (item.len >= 5U && item.data[4] == (uint8_t)ESPNOW_OTA_MSG_BEGIN);
+            if (is_begin) {
+                ota_svc_ensure_peer(item.src_mac, ota_svc_active_channel());
+            }
             ota_mgr_rx_on_packet(&s_ota_rx, item.src_mac, item.data, (int)item.len,
                                  &ack, &send_ack, &reboot_req, &coalesce_ok);
+            if (is_begin && send_ack && ack.status == (uint8_t)ESPNOW_OTA_STATUS_OK) {
+                /* Bond peer MAC across post-OTA reboot so cross-mode remote_cfg works immediately */
+                (void)rt_cfg_save_last_peer_mac(item.src_mac);
+            }
             if (s_cfg.on_activity) s_cfg.on_activity();
             atomic_store_explicit(&s_ota_rx_busy, false, memory_order_release);
             uint64_t ack_nonce = (s_ota_rx.auth_nonce != 0U) ? s_ota_rx.auth_nonce : prev_nonce;
@@ -195,13 +219,13 @@ static bool ota_svc_resolve_peer(uint8_t out_mac[6]) {
     return true;
 }
 
-static void ota_svc_drain_binary_usb_if_needed(void) {
-#if SOC_USB_SERIAL_JTAG_SUPPORTED
-    if (usb_serial_jtag_is_driver_installed()) {
-        /* Give binary USB RX bridge (Video/Still RX) time to exit its current write chunk */
-        vTaskDelay(pdMS_TO_TICKS(25));
-    }
-#endif
+static void ota_svc_drain_tx_pipeline(void) {
+    /*
+     * Wait for high-priority data/video TX loops and binary USB bridges to observe
+     * ota_service_is_busy() == true and drain in-flight Wi-Fi TX FIFO frames before
+     * transmitting OTA_BEGIN.
+     */
+    vTaskDelay(pdMS_TO_TICKS(30));
 }
 
 static void ota_svc_tx_task(void *arg) {
@@ -212,7 +236,12 @@ static void ota_svc_tx_task(void *arg) {
         vTaskDelete(NULL);
         return;
     }
+    atomic_store_explicit(&s_ota_tx_starting, true, memory_order_release);
+    ota_svc_drain_tx_pipeline();
+    if (s_cfg.before_tx_alloc) s_cfg.before_tx_alloc();
     esp_err_t err = ota_mgr_tx_send_running_image(&s_ota_tx, peer_mac, "espnow-ota");
+    atomic_store_explicit(&s_ota_tx_starting, false, memory_order_release);
+    if (s_cfg.after_tx_done) s_cfg.after_tx_done();
     ESP_LOGI(OTA_SVC_TAG, "OTA TX finished: %s", esp_err_to_name(err));
     vTaskDelete(NULL);
 }
@@ -244,10 +273,14 @@ static esp_err_t ota_svc_push_begin(uint32_t image_size, uint16_t chip_id,
     uint16_t csz = ESPNOW_OTA_B64_CHUNK;
     if (chunk_size_out) *chunk_size_out = csz;
     atomic_store_explicit(&s_ota_tx_starting, true, memory_order_release);
-    ota_svc_drain_binary_usb_if_needed();
+    ota_svc_drain_tx_pipeline();
     if (s_cfg.before_tx_alloc) s_cfg.before_tx_alloc();
     esp_err_t err = ota_mgr_tx_begin(&s_ota_tx, peer_mac, chip_id, image_size, csz, sha256, "host-push");
-    if (err != ESP_OK && s_cfg.after_tx_done) s_cfg.after_tx_done();
+    if (err == ESP_OK && s_ota_tx.used_ctrl_fallback && s_cfg.restore_peer_rate) {
+        s_cfg.restore_peer_rate();
+    } else if (err != ESP_OK && s_cfg.after_tx_done) {
+        s_cfg.after_tx_done();
+    }
     atomic_store_explicit(&s_ota_tx_starting, false, memory_order_release);
     return err;
 }
@@ -276,10 +309,14 @@ static esp_err_t ota_svc_bpush_begin(uint32_t image_size, uint16_t chip_id,
     if (chunk_size_out) *chunk_size_out = csz;
     if (eff_win_out) *eff_win_out = win;
     atomic_store_explicit(&s_ota_tx_starting, true, memory_order_release);
-    ota_svc_drain_binary_usb_if_needed();
+    ota_svc_drain_tx_pipeline();
     if (s_cfg.before_tx_alloc) s_cfg.before_tx_alloc();
     esp_err_t err = ota_mgr_tx_begin_ex(&s_ota_tx, peer_mac, chip_id, image_size, csz, win, sha256, "host-bpush");
-    if (err != ESP_OK && s_cfg.after_tx_done) s_cfg.after_tx_done();
+    if (err == ESP_OK && s_ota_tx.used_ctrl_fallback && s_cfg.restore_peer_rate) {
+        s_cfg.restore_peer_rate();
+    } else if (err != ESP_OK && s_cfg.after_tx_done) {
+        s_cfg.after_tx_done();
+    }
     atomic_store_explicit(&s_ota_tx_starting, false, memory_order_release);
     return err;
 }

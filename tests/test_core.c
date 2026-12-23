@@ -3185,6 +3185,67 @@ static void test_ota_proto(void) {
         assert(espnow_ota_tx_win_on_ack(&aw, off, 0U) == 1U);
     }
     assert(aw.cwnd == 5U);
+
+    /* 9. Control handshake (BEGIN / COMMIT) retry cadence, dirty-erase deferral & fallback:
+     *    - BEGIN retries every 600 ms across a 15 s erase budget -> >=6 attempts land inside
+     *      the 4 s RX link watchdog even if attempt #1 drops (fixes BEGIN_0x107 timeout race).
+     *    - Fallback threshold ESPNOW_OTA_BEGIN_FALLBACK_AT (5) triggers at 3.0 s (>2.8 s dirty
+     *      flash erase on legacy peers, still <4.0 s RX watchdog so 6 Mbps lands at 3.0 s & 3.6 s).
+     *    - Pre-erase progress ACK calls espnow_ota_ctrl_retry_defer(): suppresses 6 Mbps downgrade
+     *      and defers retransmissions by 4 s while peer erases flash. */
+    {
+        espnow_ota_ctrl_retry_t cr;
+        int64_t t0 = 1000000LL;
+        espnow_ota_ctrl_retry_init(&cr, t0, ESPNOW_OTA_BEGIN_RETRY_US, ESPNOW_OTA_BEGIN_TIMEOUT_US);
+        assert(!espnow_ota_ctrl_retry_expired(&cr, t0));
+        assert(espnow_ota_ctrl_retry_should_tx(&cr, t0));
+        assert(!espnow_ota_ctrl_retry_should_fallback(&cr, ESPNOW_OTA_BEGIN_FALLBACK_AT));
+        assert(espnow_ota_ctrl_retry_wait_ms(&cr, t0) == 0U);
+
+        /* Attempt 0 sent at t0 -> next retry in 600 ms */
+        espnow_ota_ctrl_retry_mark_tx(&cr, t0);
+        assert(cr.attempts == 1U);
+        assert(!espnow_ota_ctrl_retry_should_tx(&cr, t0 + 599999LL));
+        assert(espnow_ota_ctrl_retry_wait_ms(&cr, t0 + 200000LL) == 400U);
+        assert(espnow_ota_ctrl_retry_should_tx(&cr, t0 + 600000LL));
+
+        /* Unanswered peer: >=6 attempts inside 4 s watchdog; 6 Mbps fallback triggers at 3.0 s (attempt 5) */
+        int64_t t = t0 + ESPNOW_OTA_BEGIN_RETRY_US;
+        int64_t fallback_at_us = -1LL;
+        while (t < t0 + 4000000LL) {
+            if (espnow_ota_ctrl_retry_should_tx(&cr, t)) {
+                if (fallback_at_us < 0LL &&
+                    espnow_ota_ctrl_retry_should_fallback(&cr, ESPNOW_OTA_BEGIN_FALLBACK_AT)) {
+                    fallback_at_us = t - t0;
+                }
+                espnow_ota_ctrl_retry_mark_tx(&cr, t);
+            }
+            t += 100000LL;
+        }
+        assert(cr.attempts >= 6U);
+        assert(fallback_at_us == 3000000LL); /* 3.0 s: avoids downgrading during 2.4-2.8 s dirty erase */
+
+        /* Pre-erase progress ACK suppresses 6 Mbps fallback and defers retries by 4 s */
+        espnow_ota_ctrl_retry_t er;
+        espnow_ota_ctrl_retry_init(&er, t0, ESPNOW_OTA_BEGIN_RETRY_US, ESPNOW_OTA_BEGIN_TIMEOUT_US);
+        espnow_ota_ctrl_retry_mark_tx(&er, t0);
+        espnow_ota_ctrl_retry_defer(&er, t0 + 20000LL, ESPNOW_OTA_BEGIN_ERASE_DEFER_US);
+        assert(er.fallback_suppressed);
+        assert(!espnow_ota_ctrl_retry_should_tx(&er, t0 + 2500000LL));
+        assert(espnow_ota_ctrl_retry_should_tx(&er, t0 + 4020000LL));
+        er.attempts = 10U;
+        assert(!espnow_ota_ctrl_retry_should_fallback(&er, ESPNOW_OTA_BEGIN_FALLBACK_AT));
+
+        /* Near end of 15 s total budget: wait_ms clamps to remaining total budget (not full 600 ms) */
+        espnow_ota_ctrl_retry_mark_tx(&cr, t0 + 14800000LL);
+        assert(!espnow_ota_ctrl_retry_expired(&cr, t0 + 14850000LL));
+        assert(espnow_ota_ctrl_retry_wait_ms(&cr, t0 + 14850000LL) == 150U);
+
+        /* At/past 15 s total budget: expired, no more transmits, wait_ms == 0 */
+        assert(espnow_ota_ctrl_retry_expired(&cr, t0 + ESPNOW_OTA_BEGIN_TIMEOUT_US));
+        assert(!espnow_ota_ctrl_retry_should_tx(&cr, t0 + ESPNOW_OTA_BEGIN_TIMEOUT_US));
+        assert(espnow_ota_ctrl_retry_wait_ms(&cr, t0 + ESPNOW_OTA_BEGIN_TIMEOUT_US) == 0U);
+    }
 }
 
 static void test_remote_cfg(void) {

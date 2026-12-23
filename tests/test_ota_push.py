@@ -196,6 +196,8 @@ def test_parse_host_response() -> None:
         "OTA_HOST_INFO",
         ("BEGIN", "size=903008", "chip=9", "win=12"),
     )
+    assert ota_push.parse_host_response("OTA_HOST_PONG") == ("OTA_HOST_PONG", ())
+    assert ota_push.parse_host_response("OTA_HOST_ERR BAD_CMD") == ("OTA_HOST_ERR", ("BAD_CMD",))
 
 
 def test_push_firmware_binary_pipelined() -> None:
