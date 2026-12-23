@@ -25,6 +25,7 @@
 #include "hw_debug_stats.h"
 #include "chan_select.h"
 #include "rate_ctrl.h"
+#include "link_obs.h"
 #include "tx_tpc.h"
 #include "rt_cfg.h"
 #include "remote_cfg.h"
@@ -72,17 +73,6 @@ static const uint8_t VID_BCAST_MAC[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
 #endif
 
-static bool parse_mac_str(const char *str, uint8_t out[6]) {
-    unsigned int b[6];
-    if (!str || sscanf(str, "%2x:%2x:%2x:%2x:%2x:%2x",
-                       &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
-        return false;
-    }
-    for (int i = 0; i < 6; i++) {
-        out[i] = (uint8_t)b[i];
-    }
-    return true;
-}
 
 _Static_assert((int)CHAN_SEC_NONE == (int)WIFI_SECOND_CHAN_NONE &&
                (int)CHAN_SEC_ABOVE == (int)WIFI_SECOND_CHAN_ABOVE &&
@@ -328,6 +318,11 @@ static uint8_t      s_vid_rcfg_buf[sizeof(remote_cfg_auth_req_t)];
 static int          s_vid_rcfg_len       = 0;
 static TaskHandle_t s_vid_rcfg_task      = NULL;
 static mega_auth_state_t s_vid_rcfg_auth;
+static volatile bool     s_vid_tx_rcfg_got_ack = false;
+static remote_cfg_ack_t  s_vid_tx_rcfg_last_ack = {0};
+static uint32_t          s_vid_tx_rcfg_seq = 1U;
+static uint64_t          s_vid_tx_rcfg_exp_nonce = 0U;
+static atomic_int        s_vid_tx_rung = -1;
 
 static void vid_tx_on_q_changed(uint8_t new_q) {
     if (!rt_cfg_vid_q_valid(new_q)) return;
@@ -684,6 +679,13 @@ static bool vid_tx_ota_get_peer(uint8_t out_mac[6]) {
     return true;
 }
 
+static void vid_tx_ota_restore_peer_rate(void) {
+    int r = atomic_load_explicit(&s_vid_tx_rung, memory_order_acquire);
+    if (r >= 0 && r < RATE_CTRL_LADDER_LEN) {
+        set_peer_rate_only(C6_RX_MAC, s_phy_ladder[r].mode, s_phy_ladder[r].rate);
+    }
+}
+
 static uint8_t vid_tx_current_channel(void) {
     uint8_t ch = 0U;
     wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
@@ -788,6 +790,19 @@ static void vid_tx_rcfg_worker_task(void *arg) {
             if (!stop_now) {
                 vid_tx_note_idle_activity(esp_timer_get_time());
             }
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_APP_MODE) {
+#ifdef ESPNOW_UNIFIED_BUILD
+            esp_err_t merr = (req.arg0 == REMOTE_CFG_VID_RESET_ARG)
+                ? rt_cfg_clear_app_mode()
+                : rt_cfg_save_app_mode((uint8_t)req.arg0);
+            if (merr == ESP_OK) {
+                will_reboot = true;
+            } else {
+                st = REMOTE_CFG_STATUS_ERR_NVS;
+            }
+#else
+            st = REMOTE_CFG_STATUS_ERR_UNSUP;
+#endif
         } else if (req.op != (uint8_t)REMOTE_CFG_OP_SHOW) {
             st = REMOTE_CFG_STATUS_ERR_UNSUP;
         }
@@ -860,6 +875,104 @@ static void vid_tx_rcfg_worker_task(void *arg) {
     }
 }
 
+static esp_err_t vid_tx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
+    uint32_t seq = s_vid_tx_rcfg_seq++;
+    if (s_vid_tx_rcfg_seq == 0U) s_vid_tx_rcfg_seq = 1U;
+    uint8_t wire[sizeof(remote_cfg_auth_req_t)];
+    size_t wire_len;
+    if (s_vid_rcfg_auth.enabled) {
+        uint64_t nonce = mega_auth_next_nonce(&s_vid_rcfg_auth);
+        s_vid_tx_rcfg_exp_nonce = nonce;
+        wire_len = remote_cfg_encode_auth_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq,
+                                              nonce, s_vid_rcfg_auth.psk);
+    } else {
+        s_vid_tx_rcfg_exp_nonce = 0U;
+        wire_len = remote_cfg_encode_req(wire, sizeof(wire), (remote_cfg_op_t)op, arg0, seq);
+    }
+    if (wire_len == 0U) {
+        rt_cfg_console_reply_ext('E', "Remote cfg: invalid op=%u arg=%u", (unsigned)op, (unsigned)arg0);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    atomic_store_explicit(&s_vid_rcfg_tx_pause, true, memory_order_release);
+    vTaskDelay(pdMS_TO_TICKS(30));
+
+    uint8_t cur_ch = VID_RENDEZVOUS_CH;
+    wifi_second_chan_t cur_sec = WIFI_SECOND_CHAN_NONE;
+    wifi_bandwidth_t cur_bw = WIFI_BW_HT40;
+    if (esp_wifi_get_channel(&cur_ch, &cur_sec) != ESP_OK || cur_ch < 1U || cur_ch > 13U) {
+        cur_ch = VID_RENDEZVOUS_CH;
+        cur_sec = WIFI_SECOND_CHAN_BELOW;
+    }
+    (void)esp_wifi_get_bandwidth(WIFI_IF_STA, &cur_bw);
+    add_or_update_peer(C6_RX_MAC, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+
+    remote_cfg_ack_t ack;
+    memset(&ack, 0, sizeof(ack));
+    bool got = false;
+    int primary_attempts = (cur_ch != VID_RENDEZVOUS_CH) ? 3 : 5;
+    for (int attempt = 0; attempt < primary_attempts && !got; attempt++) {
+        portENTER_CRITICAL(&s_vid_rcfg_mux);
+        s_vid_tx_rcfg_got_ack = false;
+        portEXIT_CRITICAL(&s_vid_rcfg_mux);
+        (void)esp_now_send(C6_RX_MAC, wire, wire_len);
+        for (int w = 0; w < 25; w++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            portENTER_CRITICAL(&s_vid_rcfg_mux);
+            if (s_vid_tx_rcfg_got_ack && s_vid_tx_rcfg_last_ack.seq == seq) {
+                ack = s_vid_tx_rcfg_last_ack;
+                s_vid_tx_rcfg_got_ack = false;
+                got = true;
+            }
+            portEXIT_CRITICAL(&s_vid_rcfg_mux);
+            if (got) break;
+        }
+    }
+
+    if (remote_cfg_should_try_rendezvous(cur_ch, VID_RENDEZVOUS_CH, got)) {
+        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+        esp_wifi_set_channel(VID_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
+        add_or_update_peer(C6_RX_MAC, VID_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+        for (int attempt = 0; attempt < 3 && !got; attempt++) {
+            portENTER_CRITICAL(&s_vid_rcfg_mux);
+            s_vid_tx_rcfg_got_ack = false;
+            portEXIT_CRITICAL(&s_vid_rcfg_mux);
+            (void)esp_now_send(C6_RX_MAC, wire, wire_len);
+            for (int w = 0; w < 25; w++) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                portENTER_CRITICAL(&s_vid_rcfg_mux);
+                if (s_vid_tx_rcfg_got_ack && s_vid_tx_rcfg_last_ack.seq == seq) {
+                    ack = s_vid_tx_rcfg_last_ack;
+                    s_vid_tx_rcfg_got_ack = false;
+                    got = true;
+                }
+                portEXIT_CRITICAL(&s_vid_rcfg_mux);
+                if (got) break;
+            }
+        }
+        esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
+        esp_wifi_set_channel(cur_ch, cur_sec);
+        add_or_update_peer(C6_RX_MAC, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+    }
+
+    atomic_store_explicit(&s_vid_rcfg_tx_pause, false, memory_order_release);
+    if (!got) {
+        rt_cfg_console_reply_ext('W', "Remote cfg '%s' TIMEOUT (no ACK on Ch %u%s)",
+                                 remote_cfg_op_name((remote_cfg_op_t)op), (unsigned)cur_ch,
+                                 (cur_ch != VID_RENDEZVOUS_CH) ? "+ch11" : "");
+        return ESP_ERR_TIMEOUT;
+    }
+    char next_ch_s[8];
+    rt_cfg_console_reply_ext('I', "Remote RX ACK [%s]: status=%s | ch=%u next_ch=%s | reboot=%s | up=%lums",
+                             remote_cfg_op_name((remote_cfg_op_t)ack.op),
+                             remote_cfg_status_name((remote_cfg_status_t)ack.status),
+                             (unsigned)ack.active_ch,
+                             rt_cfg_format_ch(ack.next_fixed_ch, next_ch_s, sizeof(next_ch_s)),
+                             ack.will_reboot ? "yes" : "no",
+                             (unsigned long)ack.uptime_ms);
+    return (ack.status == REMOTE_CFG_STATUS_OK) ? ESP_OK : ESP_FAIL;
+}
+
 static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     if (ota_service_on_rx_frame((info && info->src_addr) ? info->src_addr : C6_RX_MAC, data, len)) {
         return;
@@ -867,6 +980,17 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
     if (len >= (int)sizeof(remote_cfg_req_t)) {
         uint32_t rmagic = 0U;
         memcpy(&rmagic, data, sizeof(rmagic));
+        if (rmagic == REMOTE_CFG_MAGIC && data[5] == (uint8_t)REMOTE_CFG_MSG_ACK &&
+            len >= (int)sizeof(remote_cfg_ack_t)) {
+            remote_cfg_ack_t ack;
+            if (remote_cfg_decode_ack_ex(data, (size_t)len, &s_vid_rcfg_auth, s_vid_tx_rcfg_exp_nonce, &ack)) {
+                portENTER_CRITICAL(&s_vid_rcfg_mux);
+                s_vid_tx_rcfg_last_ack = ack;
+                s_vid_tx_rcfg_got_ack = true;
+                portEXIT_CRITICAL(&s_vid_rcfg_mux);
+            }
+            return;
+        }
         if (rmagic == REMOTE_CFG_MAGIC && data[5] == (uint8_t)REMOTE_CFG_MSG_REQ) {
             portENTER_CRITICAL(&s_vid_rcfg_mux);
             if (!s_vid_rcfg_pending) {
@@ -901,9 +1025,15 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
     }
 }
 
+static bool vid_tx_preempted(void) {
+    return ota_service_is_busy() ||
+           atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire) ||
+           atomic_load_explicit(&s_vid_tx_stopped, memory_order_acquire);
+}
+
 static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
     (void)mac_addr;
-    if (ota_service_is_busy()) {
+    if (ota_service_is_busy() || atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire)) {
         return;
     }
     if (status == ESP_NOW_SEND_SUCCESS) {
@@ -937,8 +1067,8 @@ static uint32_t compute_adaptive_pace_us(int rung, float per_pct) {
 static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
                               int64_t *next_pace_us, uint32_t pace_us, int64_t deadline_us) {
     int64_t now = esp_timer_get_time();
-    if (now > deadline_us) {
-        return false; /* Stale frame: abort immediately */
+    if (now > deadline_us || vid_tx_preempted()) {
+        return false; /* Stale frame or OTA/rcfg preemption: abort immediately */
     }
     if (pace_us > 0 && now < *next_pace_us) {
         int64_t wait_us = *next_pace_us - now;
@@ -947,13 +1077,13 @@ static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
         } else if (wait_us > 20) {
             esp_rom_delay_us((uint32_t)wait_us);
         }
-        if (esp_timer_get_time() > deadline_us) {
-            return false; /* Re-check deadline immediately after pacing wait */
+        if (esp_timer_get_time() > deadline_us || vid_tx_preempted()) {
+            return false; /* Re-check deadline/OTA immediately after pacing wait */
         }
     }
 
     while (atomic_load_explicit(&s_inflight, memory_order_acquire) >= high_wm) {
-        if (esp_timer_get_time() > deadline_us) {
+        if (esp_timer_get_time() > deadline_us || vid_tx_preempted()) {
             return false;
         }
         atomic_store_explicit(&s_waiting, true, memory_order_release);
@@ -964,8 +1094,8 @@ static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
     }
 
     while (1) {
-        if (esp_timer_get_time() > deadline_us) {
-            return false; /* Final deadline check right before air enqueue */
+        if (esp_timer_get_time() > deadline_us || vid_tx_preempted()) {
+            return false; /* Final deadline/OTA check right before air enqueue */
         }
 
         atomic_fetch_add_explicit(&s_inflight, 1, memory_order_acq_rel);
@@ -1001,9 +1131,13 @@ static void camera_tx_task(void *arg) {
              rt_cfg_format_ch(fixed_ch, ch_s, sizeof(ch_s)),
              ch_from_nvs ? "nvs" : "kconfig", CONFIG_FIXED_CHANNEL);
 
-    bool peer_ok = parse_mac_str(CONFIG_PEER_MAC, C6_RX_MAC);
+    char peer_mac_s[18] = "";
+    bool peer_from_nvs = false;
+    bool peer_ok = rt_cfg_load_peer_mac(CONFIG_PEER_MAC, C6_RX_MAC, peer_mac_s, &peer_from_nvs);
     if (!peer_ok) {
-        ESP_LOGE(TAG, "Invalid CONFIG_PEER_MAC '%s' (expected AA:BB:CC:DD:EE:FF)", CONFIG_PEER_MAC);
+        ESP_LOGE(TAG, "Invalid peer MAC (nvs/kconfig '%s', expected AA:BB:CC:DD:EE:FF)", CONFIG_PEER_MAC);
+    } else if (peer_from_nvs) {
+        ESP_LOGI(TAG, "Video TX peer MAC loaded from NVS: %s", peer_mac_s);
     }
 
     /* Start console and OTA service BEFORE camera init so serial/RF recovery stays reachable */
@@ -1037,15 +1171,17 @@ static void camera_tx_task(void *arg) {
     vid_tx_init_idle_sleep();
     async_log_start();
     ota_service_cfg_t ota_cfg = {
-        .get_peer_mac = peer_ok ? vid_tx_ota_get_peer : NULL,
-        .get_channel  = NULL,
-        .on_activity  = NULL,
-        .enable_rx    = true,
-        .enable_tx    = peer_ok,
+        .get_peer_mac      = peer_ok ? vid_tx_ota_get_peer : NULL,
+        .get_channel       = NULL,
+        .on_activity       = NULL,
+        .restore_peer_rate = peer_ok ? vid_tx_ota_restore_peer_rate : NULL,
+        .enable_rx         = true,
+        .enable_tx         = peer_ok,
     };
     ota_service_start(&ota_cfg);
     if (peer_ok && !s_vid_rcfg_task) {
         (void)rt_cfg_init_auth_from_kconfig(&s_vid_rcfg_auth);
+        rt_cfg_console_set_remote_hook(vid_tx_remote_cfg_cmd);
         BaseType_t rc_rcfg = xTaskCreate(vid_tx_rcfg_worker_task, "vid_rcfg", 4096, NULL, 4, &s_vid_rcfg_task);
         if (rc_rcfg != pdPASS) {
             s_vid_rcfg_task = NULL;
@@ -1166,9 +1302,13 @@ static void camera_tx_task(void *arg) {
         s_tx_got_ack = false;
         ESP_LOGI(TAG, "Camera TX: Sending HELLO to C6 RX on Ch %d...", VID_RENDEZVOUS_CH);
         unsigned hello_ticks = 0U;
-        while (!s_tx_got_ack) {
-            esp_now_send(C6_RX_MAC, (const uint8_t *)&hello, sizeof(hello));
-            vTaskDelay(pdMS_TO_TICKS(150));
+        while (!s_tx_got_ack || ota_service_is_busy() ||
+               atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire)) {
+            if (!s_tx_got_ack && !ota_service_is_busy() &&
+                !atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire)) {
+                esp_now_send(C6_RX_MAC, (const uint8_t *)&hello, sizeof(hello));
+            }
+            vTaskDelay(pdMS_TO_TICKS(ota_service_is_busy() ? 50 : 150));
             if ((++hello_ticks % 7U) == 0U) {
                 vid_tx_check_idle_sleep(true);
             }
@@ -1208,6 +1348,7 @@ static void camera_tx_task(void *arg) {
             tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
         }
         tx_pwr = tx_tpc_current(&tx_tpc);
+        atomic_store_explicit(&s_vid_tx_rung, rc.rung, memory_order_release);
         add_or_update_peer(C6_RX_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #if CONFIG_VIDEO_TX_BROADCAST
         add_or_update_peer(VID_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
@@ -1250,6 +1391,7 @@ static void camera_tx_task(void *arg) {
         uint32_t epoch_rx_fec_rec = 0;
         uint32_t epoch_rx_c_ok = 0;
         uint32_t epoch_rx_c_lost = 0;
+        uint64_t epoch_tx_air_us = 0ULL;
 #if CONFIG_VIDEO_TX_TIMING_DIAG
         /* Test-only cap/tx bottleneck diagnostics (removal: grep VIDEO_TX_TIMING_DIAG) */
         int64_t cap_us_sum = 0, cap_us_max = 0, tx_us_sum = 0, tx_us_max = 0;
@@ -1257,11 +1399,13 @@ static void camera_tx_task(void *arg) {
 #endif
         int64_t last_log = esp_timer_get_time();
         int64_t next_pace_us = last_log;
+        bool ota_or_rcfg_paused = false;
 
         while (1) {
             if (ota_service_is_busy() ||
                 atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire) ||
                 atomic_load_explicit(&s_vid_tx_stopped, memory_order_acquire)) {
+                ota_or_rcfg_paused = true;
                 atomic_store_explicit(&s_inflight, 0, memory_order_release);
                 vTaskDelay(pdMS_TO_TICKS(50));
                 int64_t ota_now = esp_timer_get_time();
@@ -1271,6 +1415,10 @@ static void camera_tx_task(void *arg) {
                     vid_tx_check_idle_sleep(true);
                 }
                 continue;
+            }
+            if (ota_or_rcfg_paused) {
+                ota_or_rcfg_paused = false;
+                set_peer_rate_only(C6_RX_MAC, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
             }
             int pending_q = atomic_exchange_explicit(&s_vid_pending_q, -1, memory_order_acq_rel);
             if (pending_q >= (int)RT_CFG_VID_Q_MIN && pending_q <= (int)RT_CFG_VID_Q_MAX) {
@@ -1424,13 +1572,18 @@ static void camera_tx_task(void *arg) {
 
                 frame_id++;
                 if (aborted) {
-                    stale_drops++;
+                    if (!vid_tx_preempted()) {
+                        stale_drops++;
+                    }
                 } else {
                     frames_sent++;
                     bytes_sent += fb->len;
                 }
-#if CONFIG_VIDEO_TX_TIMING_DIAG
                 int64_t t_tx_us = esp_timer_get_time() - frame_start_us;
+                if (t_tx_us > 0LL) {
+                    epoch_tx_air_us += (uint64_t)t_tx_us;
+                }
+#if CONFIG_VIDEO_TX_TIMING_DIAG
                 tx_us_sum += t_tx_us;
                 if (t_tx_us > tx_us_max) tx_us_max = t_tx_us;
                 tx_cnt++;
@@ -1502,10 +1655,21 @@ static void camera_tx_task(void *arg) {
                 }
 #endif
 
-                /* Unified shared rate_ctrl_step (500ms epoch); skip goodput checks on non-saturated epochs */
+                /* Unified shared rate_ctrl_step_ex + link_obs CCA/RETRY hints (500ms epoch) */
                 int prev_rung = rc.rung;
                 float rc_gp_mbps = (ok >= 150U || per_pct >= 2.0f) ? (float)mbps : 0.0f;
-                rate_ctrl_action_t act = rate_ctrl_step(&rc, eff_snr, per_pct, rc_gp_mbps, 0, 0, 0);
+                uint32_t hw_rty = 0U, hw_cnt = 0U;
+                hw_debug_stats_peek_tx_retry(&hw_rty, &hw_cnt);
+                uint64_t air_dt_us = (rc_gp_mbps > 0.0f) ? epoch_tx_air_us : 0ULL;
+                epoch_tx_air_us = 0ULL;
+                link_obs_t obs = link_obs_compute(prev_rung, ok, fail, air_dt_us, per_pct,
+                                                  0U, 0U, 0U, hw_rty, hw_cnt);
+                int cap_snr_equiv = rate_ctrl_equiv_max_pwr_snr(eff_snr, tx_pwr, tx_tpc.max_pwr_qdbm);
+                rate_ctrl_note_retry_regime(&rc, obs.regime == LINK_OBS_RETRY);
+                rate_ctrl_note_cca_regime(&rc, obs.regime == LINK_OBS_CCA);
+                rate_ctrl_note_tpc_probing(&rc, tx_tpc_is_probing(&tx_tpc));
+                rate_ctrl_action_t act = rate_ctrl_step_ex(&rc, eff_snr, per_pct, rc_gp_mbps,
+                                                           0, 0, 0, cap_snr_equiv);
                 if (act != RATE_ACT_HOLD) {
                     if (act == RATE_ACT_SLOW_UP || act == RATE_ACT_BW_UP) {
                         pre_probe_olla_cdb = olla_cdb;
@@ -1537,11 +1701,13 @@ static void camera_tx_task(void *arg) {
                         esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
                         esp_wifi_set_channel(cur_ch, cur_sec);
                     }
+                    atomic_store_explicit(&s_vid_tx_rung, rc.rung, memory_order_release);
                     set_peer_rate_only(C6_RX_MAC, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #if CONFIG_VIDEO_TX_BROADCAST
                     set_peer_rate_only(VID_BCAST_MAC, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #endif
                 }
+                tx_tpc_note_cca_regime(&tx_tpc, obs.regime == LINK_OBS_CCA);
                 tx_tpc_apply_rate_step(&tx_tpc, prev_rung, rc.rung, eff_snr, per_pct, TAG, "TX");
                 tx_pwr = tx_tpc_current(&tx_tpc);
 
@@ -1577,7 +1743,8 @@ static void camera_tx_task(void *arg) {
                     cur_sec = next_wsec;
                     esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
                     esp_wifi_set_channel(cur_ch, cur_sec);
-                    add_or_update_peer(C6_RX_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+                    atomic_store_explicit(&s_vid_tx_rung, rc.rung, memory_order_release);
+        add_or_update_peer(C6_RX_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #if CONFIG_VIDEO_TX_BROADCAST
                     add_or_update_peer(VID_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #endif
@@ -1909,11 +2076,14 @@ static uint16_t compute_reasm_p95(int64_t now_us) {
 }
 
 static bool vid_rx_ota_get_peer(uint8_t out_mac[6]) {
-    if (s_rx_linked) {
-        memcpy(out_mac, s_peer_mac, 6);
-        return true;
-    }
-    return parse_mac_str(CONFIG_PEER_MAC, out_mac);
+    uint8_t cfg_mac[6] = {0};
+    uint8_t bonded_mac[6] = {0};
+    bool from_nvs = false;
+    bool has_cfg = rt_cfg_load_peer_mac(CONFIG_PEER_MAC, cfg_mac, NULL, &from_nvs);
+    bool has_bonded = rt_cfg_load_last_peer_mac(bonded_mac, NULL);
+    return remote_cfg_resolve_rx_peer_ex(cfg_mac, has_cfg, from_nvs,
+                                         s_peer_mac, s_rx_linked,
+                                         bonded_mac, has_bonded, out_mac);
 }
 
 static uint8_t vid_rx_ota_get_channel(void) {
@@ -1931,6 +2101,10 @@ static uint32_t          s_rx_rcfg_seq      = 1U;
 static atomic_bool       s_rx_rcfg_busy     = false;
 static mega_auth_state_t s_rx_rcfg_auth;
 static uint64_t          s_rx_rcfg_exp_nonce = 0U;
+static volatile bool     s_rx_rcfg_req_pending = false;
+static uint8_t           s_rx_rcfg_req_src[6];
+static uint8_t           s_rx_rcfg_req_buf[sizeof(remote_cfg_auth_req_t)];
+static int               s_rx_rcfg_req_len = 0;
 
 static esp_err_t vid_rx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
     uint8_t dst_mac[6];
@@ -2045,19 +2219,41 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
         s_last_rx_us = now;
         return;
     }
-    if (len >= (int)sizeof(remote_cfg_ack_t)) {
+    if (len >= (int)sizeof(remote_cfg_req_t)) {
         uint32_t rmagic = 0U;
         memcpy(&rmagic, data, sizeof(rmagic));
-        if (rmagic == REMOTE_CFG_MAGIC && data[5] == (uint8_t)REMOTE_CFG_MSG_ACK) {
-            remote_cfg_ack_t ack;
-            if (remote_cfg_decode_ack_ex(data, (size_t)len, &s_rx_rcfg_auth, s_rx_rcfg_exp_nonce, &ack)) {
+        if (rmagic == REMOTE_CFG_MAGIC) {
+            if (data[5] == (uint8_t)REMOTE_CFG_MSG_ACK && len >= (int)sizeof(remote_cfg_ack_t)) {
+                remote_cfg_ack_t ack;
+                if (remote_cfg_decode_ack_ex(data, (size_t)len, &s_rx_rcfg_auth, s_rx_rcfg_exp_nonce, &ack)) {
+                    portENTER_CRITICAL(&s_rx_rcfg_mux);
+                    s_rx_rcfg_last_ack = ack;
+                    s_rx_rcfg_got_ack = true;
+                    portEXIT_CRITICAL(&s_rx_rcfg_mux);
+                    s_last_rx_us = now;
+                }
+                return;
+            }
+            if (data[5] == (uint8_t)REMOTE_CFG_MSG_REQ) {
                 portENTER_CRITICAL(&s_rx_rcfg_mux);
-                s_rx_rcfg_last_ack = ack;
-                s_rx_rcfg_got_ack = true;
+                if (!s_rx_rcfg_req_pending) {
+                    if (info && info->src_addr) {
+                        memcpy(s_rx_rcfg_req_src, info->src_addr, 6);
+                    } else {
+                        memset(s_rx_rcfg_req_src, 0, 6);
+                    }
+                    size_t copy_len = ((size_t)len > sizeof(s_rx_rcfg_req_buf)) ? sizeof(s_rx_rcfg_req_buf) : (size_t)len;
+                    memcpy(s_rx_rcfg_req_buf, data, copy_len);
+                    s_rx_rcfg_req_len = (int)copy_len;
+                    s_rx_rcfg_req_pending = true;
+                }
                 portEXIT_CRITICAL(&s_rx_rcfg_mux);
                 s_last_rx_us = now;
+                if (s_rx_ctrl_task) {
+                    xTaskNotifyGive(s_rx_ctrl_task);
+                }
+                return;
             }
-            return;
         }
     }
 
@@ -2475,11 +2671,92 @@ static void rx_ctrl_task(void *arg) {
                                    (s_agreed_ch == VID_RENDEZVOUS_CH), TAG, "RX");
             s_target_pwr = tx_tpc_current(&s_rx_tpc);
             s_rx_linked = true;
+            (void)rt_cfg_save_last_peer_mac(s_peer_mac);
             s_last_rx_us = esp_timer_get_time();
             last_fb_us = s_last_rx_us;
             portENTER_CRITICAL(&s_rx_fb_trig_mux);
             rx_fb_trig_init(&s_rx_fb_trig, 1U, last_fb_us);
             portEXIT_CRITICAL(&s_rx_fb_trig_mux);
+        }
+
+        if (s_rx_rcfg_req_pending) {
+            uint8_t rsrc[6];
+            uint8_t rbuf[sizeof(remote_cfg_auth_req_t)];
+            int rlen = 0;
+            bool has_r = false;
+            portENTER_CRITICAL(&s_rx_rcfg_mux);
+            if (s_rx_rcfg_req_pending) {
+                memcpy(rsrc, s_rx_rcfg_req_src, 6);
+                memcpy(rbuf, s_rx_rcfg_req_buf, sizeof(rbuf));
+                rlen = s_rx_rcfg_req_len;
+                s_rx_rcfg_req_pending = false;
+                has_r = true;
+            }
+            portEXIT_CRITICAL(&s_rx_rcfg_mux);
+            if (has_r) {
+                remote_cfg_req_t req;
+                uint64_t req_nonce = 0U;
+                uint8_t allowed_mac[6];
+                bool has_allowed = vid_rx_ota_get_peer(allowed_mac);
+                if (remote_cfg_decode_req_ex(rbuf, (size_t)rlen, &s_rx_rcfg_auth, &req, &req_nonce) &&
+                    remote_cfg_peer_mac_allowed(rsrc, allowed_mac, has_allowed)) {
+                    remote_cfg_status_t rst = REMOTE_CFG_STATUS_OK;
+                    bool will_reboot = false;
+                    if (req.op == (uint8_t)REMOTE_CFG_OP_SET_CHAN) {
+                        if (rt_cfg_save_fixed_ch((uint8_t)req.arg0) == ESP_OK) {
+                            will_reboot = true;
+                        } else {
+                            rst = REMOTE_CFG_STATUS_ERR_NVS;
+                        }
+                    } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_APP_MODE) {
+#ifdef ESPNOW_UNIFIED_BUILD
+                        esp_err_t merr = (req.arg0 == REMOTE_CFG_VID_RESET_ARG)
+                            ? rt_cfg_clear_app_mode()
+                            : rt_cfg_save_app_mode((uint8_t)req.arg0);
+                        if (merr == ESP_OK) {
+                            will_reboot = true;
+                        } else {
+                            rst = REMOTE_CFG_STATUS_ERR_NVS;
+                        }
+#else
+                        rst = REMOTE_CFG_STATUS_ERR_UNSUP;
+#endif
+                    } else if (req.op == (uint8_t)REMOTE_CFG_OP_REBOOT) {
+                        will_reboot = true;
+                    } else if (req.op != (uint8_t)REMOTE_CFG_OP_SHOW) {
+                        rst = REMOTE_CFG_STATUS_ERR_UNSUP;
+                    }
+                    bool ch_nvs = false;
+                    uint8_t next_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, &ch_nvs);
+                    remote_cfg_ack_t rack;
+                    memset(&rack, 0, sizeof(rack));
+                    rack.op            = req.op;
+                    rack.status        = (uint8_t)rst;
+                    rack.seq           = req.seq;
+                    rack.active_ch     = vid_rx_ota_get_channel();
+                    rack.next_fixed_ch = next_ch;
+                    rack.active_role   = (uint8_t)RT_CFG_ROLE_RX;
+                    rack.next_role     = (uint8_t)RT_CFG_ROLE_RX;
+                    rack.will_reboot   = will_reboot ? 1U : 0U;
+                    rack.flags         = (uint8_t)((ch_nvs ? REMOTE_CFG_FLAG_CH_NVS : 0U) |
+                                                   (has_allowed ? REMOTE_CFG_FLAG_PEER_SET : 0U));
+                    if (has_allowed) memcpy(rack.peer_mac, allowed_mac, 6);
+                    rack.uptime_ms     = (uint32_t)(esp_timer_get_time() / 1000LL);
+                    uint8_t awire[sizeof(remote_cfg_auth_ack_t)];
+                    size_t alen = (s_rx_rcfg_auth.enabled && req_nonce != 0U)
+                        ? remote_cfg_encode_auth_ack(awire, sizeof(awire), &rack, req_nonce, s_rx_rcfg_auth.psk)
+                        : remote_cfg_encode_ack(awire, sizeof(awire), &rack);
+                    if (alen > 0U) {
+                        add_or_update_peer(rsrc, vid_rx_ota_get_channel(), WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+                        (void)esp_now_send(rsrc, awire, alen);
+                        vTaskDelay(pdMS_TO_TICKS(25));
+                    }
+                    if (will_reboot && rst == REMOTE_CFG_STATUS_OK) {
+                        vTaskDelay(pdMS_TO_TICKS(250));
+                        esp_restart();
+                    }
+                }
+            }
         }
 
         if (s_rx_pending_sw && s_rx_linked) {
@@ -2570,7 +2847,7 @@ static void rx_ctrl_task(void *arg) {
 }
 #endif
 
-void app_main(void) {
+void video_app_main(void) {
 #if defined(CONFIG_VIDEO_FLASH_REC)
     ota_mgr_set_preerase_enabled(false);
 #endif
@@ -2582,7 +2859,7 @@ void app_main(void) {
     /* Boot health confirmation is deferred until init_xiao_s3_camera() succeeds in camera_tx_task() */
     ESP_ERROR_CHECK(esp_now_register_recv_cb(tx_recv_cb));
     ESP_ERROR_CHECK(esp_now_register_send_cb(tx_send_cb));
-    BaseType_t rc_cam = xTaskCreatePinnedToCore(camera_tx_task, "cam_tx", 8192, NULL, 18, NULL, 1);
+    BaseType_t rc_cam = xTaskCreatePinnedToCore(camera_tx_task, "cam_tx", 8192, NULL, 10, NULL, 1);
     if (rc_cam != pdPASS) {
         ESP_LOGE(TAG, "FATAL: cam_tx task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
                  (int)rc_cam, (unsigned long)esp_get_free_heap_size(),
@@ -2647,3 +2924,9 @@ void app_main(void) {
     }
 #endif
 }
+
+#ifndef ESPNOW_UNIFIED_BUILD
+void app_main(void) {
+    video_app_main();
+}
+#endif
