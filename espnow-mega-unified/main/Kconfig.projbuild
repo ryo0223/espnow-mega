@@ -1,0 +1,297 @@
+menu "ESP-NOW Mega Unified Firmware"
+
+    choice UNIFIED_DEFAULT_MODE
+        prompt "Default operating mode (overridable at runtime via NVS 'mode <bench|video|still>')"
+        default UNIFIED_DEFAULT_MODE_BENCH
+        config UNIFIED_DEFAULT_MODE_BENCH
+            bool "P2P Throughput Benchmark (fast_espnow)"
+        config UNIFIED_DEFAULT_MODE_VIDEO
+            bool "Live MJPEG Video Stream (espnow-live-video)"
+        config UNIFIED_DEFAULT_MODE_STILL
+            bool "Periodic Still Photo Transfer (still-photo-test)"
+    endchoice
+
+    config PEER_MAC
+        string "Peer Wi-Fi MAC address (AA:BB:CC:DD:EE:FF, overridable via NVS 'peer')"
+        default "02:00:00:00:00:01"
+        help
+            Default target peer MAC address shared across Bench, Video, and Still modes.
+            Can be overridden at runtime via the serial console ('peer <MAC>' + 'reboot').
+
+    config FIXED_CHANNEL
+        int "Fixed operating Wi-Fi channel (0=auto scan, 1..13=JP fixed)"
+        range 0 13
+        default 0
+        help
+            0 = auto scan across JP Ch 1/6/11/12/13; 1..13 = pin fixed channel.
+            Overridable at runtime via NVS ('chan <1..13|auto|reset>' + 'reboot').
+
+    config XIAO_C6_RF_SWITCH
+        bool "Enable Seeed XIAO ESP32-C6 external u.FL RF switch (GPIO3=0, GPIO14=1)"
+        default n
+        help
+            Enable only on Seeed XIAO ESP32-C6 boards when using an approved external u.FL antenna.
+
+    menu "Bench Module (esp32-p2p-bench)"
+        choice BENCH_ROLE
+            prompt "Bench Node Role (overridable via NVS 'role <tx|rx>')"
+            default BENCH_ROLE_STA if IDF_TARGET_ESP32S3
+            default BENCH_ROLE_AP
+            config BENCH_ROLE_AP
+                bool "Receiver (RX / SoftAP)"
+            config BENCH_ROLE_STA
+                bool "Transmitter (TX / STA)"
+        endchoice
+
+        choice BENCH_MODE
+            prompt "Bench Transport Mode"
+            default BENCH_MODE_ESPNOW
+            config BENCH_MODE_UDP
+                bool "UDP (lwIP)"
+            config BENCH_MODE_RAW_L2
+                bool "Raw L2 (802.11 Data Frames)"
+            config BENCH_MODE_ESPNOW
+                bool "High-Rate ESP-NOW (No SoftAP)"
+        endchoice
+
+        config BENCH_CHAN_RETREAT
+            bool "Enable runtime channel retreat under sustained interference"
+            default y
+
+        config BENCH_TX_BROADCAST
+            bool "Use ESP-NOW broadcast (no-ACK) for data frames (A/B test mode)"
+            default n
+
+        config BENCH_MAX_RUNG
+            int "Adaptive rate-control max rung cap (0..12, 12=no cap)"
+            range 0 12
+            default 12
+
+        config BENCH_RETRY_COUNTER_ZERO
+            bool "Disable MAC retransmission via esp_wifi_internal_set_retry_counter(0,0)"
+            default n
+
+        config BENCH_BCAST_HIGH_WM
+            int "Broadcast TX inflight high watermark (2..64)"
+            depends on BENCH_TX_BROADCAST
+            range 2 64
+            default 4
+
+        config BENCH_BCAST_PACE_US
+            int "Broadcast TX base inter-packet pacing in us (0=off)"
+            depends on BENCH_TX_BROADCAST
+            range 0 1000
+            default 220
+
+        config BENCH_HW_STATS_DEBUG
+            bool "Enable ESP32-C6 Wi-Fi HW TX/RX debug statistics"
+            depends on IDF_TARGET_ESP32C6
+            select ESPNOW_MEGA_HW_STATS_DEBUG
+            default n
+
+        config BENCH_RTT_PROBE
+            bool "Enable out-of-band Control RTT probe"
+            default y
+
+        config BENCH_MAX_TX_POWER_QDBM
+            int "Maximum Wi-Fi TX power ceiling in 0.25 dBm units (40..78)"
+            range 40 78
+            default 78
+
+        config BENCH_FEC_K
+            int "Stream FEC block size K"
+            range 4 12
+            default 8
+
+        config BENCH_FEC_M
+            int "Stream FEC max parity packets M (0=off, 1..4=Cauchy RS)"
+            range 0 4
+            default 2
+
+        config BENCH_FEC_ADAPTIVE
+            bool "Enable adaptive FEC"
+            default y
+
+        config BENCH_FEC_INTERLEAVE
+            int "Stream FEC inter-block interleave depth (D, 1..2)"
+            range 1 2
+            default 2
+
+        config BENCH_FIXED_RUNG
+            int "Pin fixed MCS/BW rung (-1=adaptive, 0..12)"
+            range -1 12
+            default -1
+
+        config BENCH_TX_MTU
+            int "Maximum ESP-NOW TX frame size in bytes (256..1470)"
+            range 256 1470
+            default 1470
+
+        config BENCH_SLEEP_WAKE_GPIO
+            int "Deep-sleep active-low wakeup GPIO (-1=timer only)"
+            range -1 48
+            default 0 if IDF_TARGET_ESP32S3
+            default -1
+
+        config BENCH_USB_IGNORE_DTR_RTS_RESET
+            bool "Ignore USB-Serial-JTAG DTR/RTS auto-reset while firmware runs (volatile)"
+            default n
+    endmenu
+
+    menu "Video Module (espnow-live-video)"
+        choice VIDEO_ROLE
+            prompt "Video Device Role"
+            default VIDEO_ROLE_TX if IDF_TARGET_ESP32S3
+            default VIDEO_ROLE_RX
+            config VIDEO_ROLE_TX
+                bool "Camera TX (ESP32-S3 Sense)"
+            config VIDEO_ROLE_RX
+                bool "USB Video RX Bridge (ESP32-C6)"
+        endchoice
+
+        config VIDEO_CHAN_RETREAT
+            bool "Enable runtime channel retreat under sustained interference"
+            default y
+
+        config VIDEO_FEC_K
+            int "Intra-frame FEC data chunks per block (K)"
+            range 4 12
+            default 8
+
+        config VIDEO_FEC_M
+            int "Intra-frame FEC max parity chunks per block (M, 0..4)"
+            range 0 4
+            default 4
+
+        config VIDEO_FEC_ADAPTIVE
+            bool "Enable adaptive FEC"
+            default y
+
+        config VIDEO_FEC_INTERLEAVE
+            int "Intra-frame FEC inter-block interleave depth (D, 1..2)"
+            range 1 2
+            default 2
+
+        config VIDEO_TX_BROADCAST
+            bool "Use ESP-NOW broadcast (no-ACK) for video data+FEC chunks"
+            default n
+
+        config VIDEO_TX_PACING_ADAPTIVE
+            bool "Enable adaptive TX packet pacing"
+            default y
+
+        config VIDEO_DYNAMIC_QUALITY
+            bool "Enable dynamic resolution and JPEG quality adaptation"
+            default y
+
+        config VIDEO_FRAME_DEADLINE_MS
+            int "TX stale-frame abort deadline (ms)"
+            range 40 500
+            default 120
+
+        config VIDEO_FLASH_REC
+            bool "Enable RX flash burst recording (experimental)"
+            depends on VIDEO_ROLE_RX
+            default n
+
+        config VIDEO_TX_TIMING_DIAG
+            bool "Enable TX per-frame cap/tx timing diagnostics"
+            depends on VIDEO_ROLE_TX
+            default n
+
+        config VIDEO_RX_NULL_SINK
+            bool "Enable RX Null-Sink mode (skip USB JPEG output)"
+            depends on VIDEO_ROLE_RX
+            default n
+
+        config VIDEO_HW_STATS_DEBUG
+            bool "Enable ESP32-C6 Wi-Fi HW TX/RX debug statistics"
+            depends on IDF_TARGET_ESP32C6
+            select ESPNOW_MEGA_HW_STATS_DEBUG
+            default n
+    endmenu
+
+    menu "Still Photo Module (examples/still-photo-test)"
+        choice STILL_ROLE
+            prompt "Still Device Role"
+            default STILL_ROLE_TX if IDF_TARGET_ESP32S3
+            default STILL_ROLE_RX
+            config STILL_ROLE_TX
+                bool "Camera TX (ESP32-S3 Sense OV3660)"
+            config STILL_ROLE_RX
+                bool "USB RX Controller (ESP32-C6)"
+        endchoice
+
+        config STILL_CHAN_RETREAT
+            bool "Enable runtime channel retreat under sustained interference"
+            default y
+
+        config STILL_INTERVAL_SEC
+            int "Photo capture interval in seconds"
+            range 5 300
+            default 30
+
+        config STILL_DURATION_SEC
+            int "Total test session duration in seconds"
+            range 30 3600
+            default 300
+
+        config STILL_JPEG_QUALITY
+            int "OV3660 QXGA JPEG quality (8..30)"
+            range 8 30
+            default 14
+
+        config STILL_FEC_K
+            int "Intra-photo FEC block size K"
+            range 4 12
+            default 8
+
+        config STILL_FEC_M
+            int "Intra-photo FEC max parity chunks M (0..4)"
+            range 0 4
+            default 4
+
+        config STILL_FEC_ADAPTIVE
+            bool "Adaptive FEC"
+            default y
+
+        config STILL_FEC_INTERLEAVE
+            int "Intra-photo FEC inter-block interleave depth (D, 1..2)"
+            range 1 2
+            default 2
+
+        config STILL_TX_BROADCAST
+            bool "Use ESP-NOW broadcast (no-ACK) for photo data+FEC chunks"
+            default n
+
+        config STILL_TX_PACING_ADAPTIVE
+            bool "Adaptive TX pacing"
+            default y
+
+        config STILL_PHOTO_DEADLINE_MS
+            int "Per-photo TX transfer timeout in milliseconds"
+            range 2000 25000
+            default 10000
+
+        config STILL_WB_MODE
+            int "OV3660 White Balance Mode (0..4)"
+            range 0 4
+            default 0
+
+        config STILL_SATURATION
+            int "OV3660 CMX Saturation (-4..4)"
+            range -4 4
+            default 4
+
+        config STILL_CONTRAST
+            int "OV3660 Contrast (-3..3)"
+            range -3 3
+            default 3
+
+        config STILL_AE_LEVEL
+            int "OV3660 Auto-Exposure Level (-5..5)"
+            range -5 5
+            default 0
+    endmenu
+
+endmenu
