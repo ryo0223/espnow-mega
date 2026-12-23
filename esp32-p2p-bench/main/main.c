@@ -330,7 +330,7 @@ static void stats_task(void *arg) {
 }
 #endif
 
-void app_main(void) {
+void bench_app_main(void) {
 #if SOC_USB_SERIAL_JTAG_SUPPORTED && CONFIG_BENCH_USB_IGNORE_DTR_RTS_RESET
     /* Volatile register (not eFuse): block host USB DTR/RTS reset/download glitches */
     USB_SERIAL_JTAG.chip_rst.usb_uart_chip_rst_dis = 1;
@@ -384,7 +384,7 @@ void app_main(void) {
         bool peer_from_nvs = false;
         bool has_peer = rt_cfg_load_peer_mac(CONFIG_PEER_MAC, rx_peer_mac, rx_peer_str, &peer_from_nvs);
         if (has_peer) {
-            fast_espnow_set_configured_peer(rx_peer_mac);
+            fast_espnow_set_configured_peer_ex(rx_peer_mac, peer_from_nvs);
         }
         ESP_LOGI(TAG, "Role: Self-Negotiating ESP-NOW v2.0 RX (peer=%s, src=%s; role_src=%s)",
                  has_peer ? rx_peer_str : "(none)",
@@ -396,3 +396,9 @@ void app_main(void) {
     }
 #endif
 }
+
+#ifndef ESPNOW_UNIFIED_BUILD
+void app_main(void) {
+    bench_app_main();
+}
+#endif

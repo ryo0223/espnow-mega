@@ -88,6 +88,7 @@ typedef struct __attribute__((packed)) {
 
 /* Set configured peer MAC for remote config validation/commands (used on RX before start_rx). */
 void fast_espnow_set_configured_peer(const uint8_t peer_mac[6]);
+void fast_espnow_set_configured_peer_ex(const uint8_t peer_mac[6], bool from_nvs);
 
 /* Start the self-negotiating RX node (listens on rendezvous ch, negotiates, receives & sends feedback) */
 void fast_espnow_start_rx(void);
