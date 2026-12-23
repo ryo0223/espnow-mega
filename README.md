@@ -76,6 +76,7 @@ See [`components/espnow_mega_core/README.md`](components/espnow_mega_core/README
 | [`esp32-p2p-bench/`](esp32-p2p-bench/) | P2P throughput, latency, and OTA benchmark firmware |
 | [`espnow-live-video/`](espnow-live-video/) | Zero-AP camera TX (XIAO ESP32-S3 Sense) + USB RX bridge (XIAO ESP32-C6) + [`viewer.py`](espnow-live-video/viewer.py) |
 | [`examples/still-photo-test/`](examples/still-photo-test/) | Periodic `2048×1536` (QXGA) still-photo transfer demo + [`receiver.py`](examples/still-photo-test/receiver.py) |
+| [`espnow-mega-unified/`](espnow-mega-unified/) | Bench + live-video + still-photo in one firmware, NVS-persisted mode switching (`mode bench\|video\|still`, `remote mode ...`) |
 | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | Wire formats, FEC, rate control, remote config, and telemetry specification |
 | [`BENCHMARKS.md`](BENCHMARKS.md) | Full verified benchmark tables and historical progression |
 | [`tools/`](tools/) | `ota_push.py` (pipelined binary wireless OTA), `serial_safe.py` (DTR/RTS-safe open), `video_flash_dump.py` |
@@ -205,6 +206,17 @@ Standards implemented directly and concepts that inspired parts of `espnow-mega`
 - **Outer Loop Link Adaptation (OLLA):** ACK/PER-driven link-adaptation concepts (`rate_ctrl`).
 - **Gilbert-Elliott model** (Gilbert 1960 / Elliott 1963): Two-state burst-loss telemetry.
 - **Cauchy Reed-Solomon erasure coding over `GF(2^8)`:** Systematic `RS(K, M)` block FEC (`fec_rs2`, `bench_fec`).
+
+## Changelog
+
+### v0.1.0 (2026-12-23)
+- **Unified firmware** (`espnow-mega-unified/`): bench, live-video, and still-photo in one image (~941 KB, about 48% of the 1.92 MB OTA slot), switchable at runtime with `mode bench|video|still` or `remote mode ...`, persisted in NVS — no reflash per mode. Hardware-verified: wireless OTA, all mode switches, 720p video at ~30 fps, still photo 187.9 KB in 81 ms (19.00 Mbps, PER 0%).
+
+### v0.0.5 (2026-12-23)
+- **Rate control**: CCA-regime-aware soft-cap handling — interference bursts no longer lock the link below MCS7 for tens of seconds; TPC decoupled from CCA.
+- **OTA**: BEGIN/COMMIT handshake survives a saturated TX queue (600 ms BEGIN retry, pre-erase progress ACK, wall-clock deadlines, lost-ACK recovery, peer-rate restore).
+- **Remote/console**: app-mode switching op, peer resolution (explicit → linked → last bonded, placeholder MAC treated as unset), `last_peer` bonding across reboots, robust console (`ota ping`, fast `BAD_CMD`).
+- **Still photo**: ACK timing race fixed (cached/resent ACKs by `photo_id`), post-OTA/dead-link re-handshake with rendezvous fallback.
 
 ## License
 
