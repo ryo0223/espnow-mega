@@ -45,6 +45,8 @@
 #define RATE_CAP_PROMOTE_RATIO        0.92f
 #define RATE_CAP_PROMOTE_GOOD_EPOCHS  3U
 #define RATE_CAP_PROBE_MAX_BAD_EPOCHS 3U
+#define RATE_CAP_UNDO_MAX_RATIO       1.05f /* If stepping down gains <= 5% and lower rung is also depressed, undo false strike */
+#define RATE_CAP_UNDO_BREATHER_EPOCHS 4U    /* 2 s breather after counterfactual strike rollback */
 #define RATE_HT20_ROBUST_BASE_RUNG    4     /* HT20 MCS4L (16-QAM 3/4): base rung below HT40 MCS4L (8) */
 
 /*
@@ -182,6 +184,9 @@ void rate_ctrl_trigger_fast_ramp(rate_ctrl_state_t *st) {
     st->cap_probe_good_epochs = 0;
     st->cap_probe_bad_epochs = 0;
     st->retry_regime_hint = false;
+    st->cca_regime_hint = false;
+    st->tpc_probing_hint = false;
+    st->cap_undo_valid = false;
     memset(st->probe_cooldown, 0, sizeof(st->probe_cooldown));
     memset(st->probe_fail_cnt, 0, sizeof(st->probe_fail_cnt));
     memset(st->down_probe_cooldown, 0, sizeof(st->down_probe_cooldown));
@@ -207,6 +212,39 @@ static int cap_base_rung(const rate_ctrl_state_t *st) {
 void rate_ctrl_note_retry_regime(rate_ctrl_state_t *st, bool retry_regime) {
     if (!st) return;
     st->retry_regime_hint = retry_regime;
+}
+
+void rate_ctrl_note_cca_regime(rate_ctrl_state_t *st, bool cca_regime) {
+    if (!st) return;
+    st->cca_regime_hint = cca_regime;
+}
+
+void rate_ctrl_note_tpc_probing(rate_ctrl_state_t *st, bool tpc_probing) {
+    if (!st) return;
+    st->tpc_probing_hint = tpc_probing;
+}
+
+static void save_cap_undo(rate_ctrl_state_t *st, int failed_rung, float failed_gp_mbps) {
+    if (failed_rung <= 0 || failed_rung >= RATE_CTRL_LADDER_LEN ||
+        failed_gp_mbps <= RATE_GP_MIN_REF_MBPS) {
+        st->cap_undo_valid = false;
+        return;
+    }
+    if (st->allow_ht40 && failed_rung < RATE_CTRL_FIRST_HT40_RUNG) {
+        st->cap_undo_valid = false;
+        return;
+    }
+    st->cap_undo_valid          = true;
+    st->cap_undo_rung           = (uint8_t)failed_rung;
+    st->cap_undo_fail_cnt       = st->cap_fail_cnt[failed_rung];
+    st->cap_undo_probe_fail_cnt = st->probe_fail_cnt[failed_rung];
+    st->cap_undo_probe_cooldown = st->probe_cooldown[failed_rung];
+    st->cap_undo_backoff_stage  = st->cap_backoff_stage;
+    st->cap_undo_soft_cap_rung  = (int8_t)st->soft_cap_rung;
+    st->cap_undo_probe_timer    = st->cap_probe_timer;
+    st->cap_undo_snr_db         = st->cap_snr_db;
+    st->cap_undo_gp_mbps        = st->cap_gp_mbps;
+    st->cap_undo_failed_gp_mbps = failed_gp_mbps;
 }
 
 int rate_ctrl_equiv_max_pwr_snr(int snr_db, int8_t tx_pwr_qdbm, int8_t max_pwr_qdbm) {
@@ -324,7 +362,11 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
         st->fast_ramp_epochs--;
     }
     bool retry_hint = st->retry_regime_hint;
+    bool cca_hint = st->cca_regime_hint;
+    bool tpc_probing = st->tpc_probing_hint;
     st->retry_regime_hint = false;
+    st->cca_regime_hint = false;
+    st->tpc_probing_hint = false;
     st->just_stepped_up = false;
     st->just_probed_down = false;
     st->last_was_probe_revert = false;
@@ -396,6 +438,44 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
     bool robust_ht20_cca = (!prev_ht40) && (!rate_ctrl_rung_is_64qam(prev)) &&
                            (per_pct < RATE_GP_REV_RTT_MIN_PER_PCT) &&
                            (eff_snr_db >= (g_rate_ladder_meta[prev].min_snr_db + 6));
+    bool cca_contention  = cca_hint && (per_pct < RATE_UP_MAX_PER_PCT) && !any_down;
+
+    /*
+     * Counterfactual 1-epoch verification of the last low-PER soft-cap strike:
+     * If stepping down hi -> lo failed to improve goodput (> +5%) and lo itself is
+     * depressed under low PER (external CCA/interference burst hitting the channel),
+     * roll back the false cap strike and backoff escalation while keeping a short breather.
+     */
+    bool rolled_back_cap_strike = false;
+    if (st->cap_undo_valid) {
+        st->cap_undo_valid = false;
+        if (!any_down && per_pct < RATE_UP_MAX_PER_PCT && goodput_mbps > RATE_GP_MIN_REF_MBPS) {
+            bool lo_fresh = (st->rung_ewma_mbps[prev] > RATE_GP_MIN_REF_MBPS) &&
+                            (st->rung_ewma_age[prev] <= RATE_EWMA_MAX_AGE_EPOCHS);
+            bool lo_depressed = cca_contention ||
+                                (lo_fresh ? (goodput_mbps < st->rung_ewma_mbps[prev] * RATE_GP_REV_RATIO)
+                                          : (goodput_mbps < rate_ctrl_nominal_mbps(prev) * RATE_DOWN_PROBE_EFF_RATIO));
+            if (lo_depressed && goodput_mbps <= st->cap_undo_failed_gp_mbps * RATE_CAP_UNDO_MAX_RATIO) {
+                int fr = (int)st->cap_undo_rung;
+                st->soft_cap_rung          = (int)st->cap_undo_soft_cap_rung;
+                st->cap_backoff_stage      = st->cap_undo_backoff_stage;
+                st->cap_probe_timer        = st->cap_undo_probe_timer;
+                st->cap_snr_db             = st->cap_undo_snr_db;
+                st->cap_gp_mbps            = st->cap_undo_gp_mbps;
+                st->cap_snr_improve_epochs = 0U;
+                st->cap_gp_recover_epochs  = 0U;
+                if (fr > 0 && fr < RATE_CTRL_LADDER_LEN) {
+                    st->cap_fail_cnt[fr]   = st->cap_undo_fail_cnt;
+                    st->probe_fail_cnt[fr] = st->cap_undo_probe_fail_cnt;
+                    st->probe_cooldown[fr] = (st->cap_undo_probe_cooldown > RATE_CAP_UNDO_BREATHER_EPOCHS)
+                                                 ? st->cap_undo_probe_cooldown
+                                                 : (uint8_t)RATE_CAP_UNDO_BREATHER_EPOCHS;
+                }
+                st->probe_tax_debt_mbps = 0.0f;
+                rolled_back_cap_strike = true;
+            }
+        }
+    }
 
     /* Best fresh EWMA goodput among lower rungs (0 if none recently measured) */
     float lower_ref = 0.0f;
@@ -426,6 +506,31 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
         if ((any_down || gp_regress) && prev > 0) {
             int next = (st->pre_probe_rung >= 0 && st->pre_probe_rung < prev)
                            ? st->pre_probe_rung : (prev - 1);
+            if (!any_down && (cca_contention || tpc_probing)) {
+                /*
+                 * External CCA burst or experimental TX power-backoff probe confounded
+                 * this up-probe: revert cleanly (allowing tx_tpc to abort its power probe)
+                 * without burning a soft-cap strike, cooldown escalation, or probe tax.
+                 */
+                st->cap_probe_active = false;
+                st->cap_probe_good_epochs = 0U;
+                st->cap_probe_bad_epochs = 0U;
+                if (cca_contention && st->probe_cooldown[prev] < RATE_CAP_UNDO_BREATHER_EPOCHS) {
+                    st->probe_cooldown[prev] = (uint8_t)RATE_CAP_UNDO_BREATHER_EPOCHS;
+                }
+                st->rung = next;
+                st->clean_epochs = 0;
+                st->gp_rev_epochs = 0;
+                st->down_probe_epochs = 0;
+                st->holdoff_epochs = RATE_PROBE_REVERT_HOLDOFF;
+                st->fast_ramp_epochs = 0U;
+                st->last_was_probe_revert = true;
+                return (prev_ht40 && !g_rate_ladder_meta[next].is_ht40)
+                           ? RATE_ACT_BW_DOWN : RATE_ACT_FAST_DOWN;
+            }
+            if (!any_down && goodput_mbps > RATE_GP_MIN_REF_MBPS) {
+                save_cap_undo(st, prev, goodput_mbps);
+            }
             if (goodput_mbps > 0.0f) {
                 debit_probe_tax(st, probe_ref, goodput_mbps);
             }
@@ -570,13 +675,17 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
      */
     bool rtt_elevated = rtt_valid && (per_pct >= RATE_GP_REV_RTT_MIN_PER_PCT) &&
                         (ctrl_rtt_p95_us > ctrl_rtt_ref_us * RATE_GP_REV_RTT_MULT);
-    if (prev > 0 && !robust_ht20_cca && goodput_mbps > 0.0f && lower_ref > RATE_GP_MIN_REF_MBPS) {
+    if (cca_contention || rolled_back_cap_strike) {
+        /* External CCA burst: do not fire goodput-reversal and do not contaminate EWMA */
+        st->gp_rev_epochs = 0U;
+    } else if (prev > 0 && !robust_ht20_cca && goodput_mbps > 0.0f && lower_ref > RATE_GP_MIN_REF_MBPS) {
         bool gp_rev = (goodput_mbps < lower_ref * RATE_GP_REV_RATIO) ||
                       (rtt_elevated && (goodput_mbps < lower_ref * RATE_GP_REV_RTT_RATIO));
         if (gp_rev) {
             st->gp_rev_epochs++;
             if (st->gp_rev_epochs >= RATE_GP_REV_EPOCHS_REQ) {
                 int next = step_down_target(prev);
+                save_cap_undo(st, prev, goodput_mbps);
                 if (st->probe_fail_cnt[prev] < RATE_PROBE_MAX_FAIL_CNT) {
                     st->probe_fail_cnt[prev]++;
                 }
@@ -606,6 +715,10 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
      * (tolerating normal +-8% epoch jitter while rejecting real HW-retry stalls).
      */
     if (st->cap_probe_active) {
+        if (cca_contention) {
+            /* Pause soft-cap re-probe evaluation during external CCA medium sharing */
+            return RATE_ACT_HOLD;
+        }
         int base_r = cap_base_rung(st);
         float cap_ref = (base_r >= 0 && base_r < RATE_CTRL_LADDER_LEN)
                             ? st->rung_ewma_mbps[base_r] : 0.0f;
@@ -629,6 +742,9 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
             st->cap_probe_bad_epochs++;
             if (st->cap_probe_bad_epochs >= RATE_CAP_PROBE_MAX_BAD_EPOCHS && prev > 0) {
                 int next = (base_r >= 0 && base_r < prev) ? base_r : (prev - 1);
+                if (goodput_mbps > RATE_GP_MIN_REF_MBPS) {
+                    save_cap_undo(st, prev, goodput_mbps);
+                }
                 record_rung_cap_failure(st, prev, cap_snr_db);
                 st->rung = next;
                 st->clean_epochs = 0;
@@ -662,7 +778,8 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
      * is actually worse (e.g. external CCA contention), the next epoch reverts up
      * and applies exponential backoff + probe tax accounting.
      */
-    if (prev > 0 && !robust_ht20_cca && goodput_mbps > 0.0f && st->down_probe_cooldown[prev] == 0U) {
+    if (prev > 0 && !robust_ht20_cca && !cca_contention && !tpc_probing &&
+        goodput_mbps > 0.0f && st->down_probe_cooldown[prev] == 0U) {
         int dr = step_down_target(prev);
         bool dr_fresh = (st->rung_ewma_mbps[dr] > RATE_GP_MIN_REF_MBPS) &&
                         (st->rung_ewma_age[dr] <= RATE_EWMA_MAX_AGE_EPOCHS);
@@ -728,7 +845,7 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
                          (st->rung_ewma_mbps[prev] <= RATE_GP_MIN_REF_MBPS) ||
                          (goodput_mbps >= st->rung_ewma_mbps[prev] * RATE_PROBE_GP_REGRESS_RATIO);
         int req_clean = in_fast_ramp ? RATE_FAST_RAMP_CLEAN_EPOCHS : RATE_UP_CLEAN_EPOCHS;
-        if (cooldown_ok && per_pct < RATE_UP_MAX_PER_PCT && snr_ok && !retry_hint) {
+        if (cooldown_ok && per_pct < RATE_UP_MAX_PER_PCT && snr_ok && !retry_hint && !cca_hint) {
             if (st->clean_epochs < req_clean) {
                 st->clean_epochs++;
             }

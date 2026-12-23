@@ -366,10 +366,18 @@ int8_t tx_tpc_sync_target(tx_tpc_state_t *st, int8_t target_pwr_qdbm,
     return recompute_follower_pwr(st, changed);
 }
 
+void tx_tpc_note_cca_regime(tx_tpc_state_t *st, bool cca_regime) {
+    if (!st) return;
+    st->cca_regime_hint = cca_regime;
+}
+
 int8_t tx_tpc_on_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
                            int eff_snr_db, float per_pct, bool *changed) {
     if (changed) *changed = false;
     if (!st) return TX_TPC_DEFAULT_MAX_QDBM;
+
+    bool cca_hint = st->cca_regime_hint;
+    st->cca_regime_hint = false;
 
     bool prev_64 = rate_ctrl_rung_is_64qam(prev_rung);
     bool new_64  = rate_ctrl_rung_is_64qam(new_rung);
@@ -423,7 +431,7 @@ int8_t tx_tpc_on_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
             st->qam64_state = TX_TPC_64QAM_ARMED;
         }
     } else if (st->qam64_state == TX_TPC_64QAM_IDLE) {
-        if (prev_64 && stepped_down &&
+        if (prev_64 && stepped_down && !cca_hint &&
             st->qam64_cooldown == 0U &&
             st->cur_pwr_qdbm > lvl1_pwr &&
             per_pct < TX_TPC_64QAM_MAX_PER_PCT &&
@@ -456,7 +464,7 @@ int8_t tx_tpc_on_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
                 st->qam64_state = (st->qam64_level > 0U) ? TX_TPC_64QAM_LOCKED : TX_TPC_64QAM_IDLE;
             }
         } else if (st->qam64_level == 1U &&
-                   prev_64 && stepped_down &&
+                   prev_64 && stepped_down && !cca_hint &&
                    prev_rung < st->qam64_stage1_rung &&
                    st->cur_pwr_qdbm > lvl1_pwr &&
                    per_pct < TX_TPC_64QAM_MAX_PER_PCT &&
@@ -490,7 +498,7 @@ int8_t tx_tpc_on_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
         } else {
             st->qam64_low_snr_cnt = 0U;
             if (st->qam64_level == 1U &&
-                prev_64 && stepped_down &&
+                prev_64 && stepped_down && !cca_hint &&
                 st->qam64_cooldown == 0U &&
                 per_pct < TX_TPC_64QAM_MAX_PER_PCT) {
                 if (prev_rung < st->qam64_stage1_rung &&
@@ -544,6 +552,7 @@ int8_t tx_tpc_reset(tx_tpc_state_t *st, bool *changed) {
     st->fail_rssi_dbm = -127;
     st->base_mbps = 0.0f;
     st->rssi_valid = false;
+    st->cca_regime_hint = false;
     if (changed) *changed = (st->cur_pwr_qdbm != prev_pwr);
     return st->cur_pwr_qdbm;
 }

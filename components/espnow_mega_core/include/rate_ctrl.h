@@ -62,6 +62,20 @@ typedef struct {
     uint8_t  cap_probe_good_epochs;                 /* Consecutive qualifying epochs during cap re-probe */
     uint8_t  cap_probe_bad_epochs;                  /* Consecutive non-qualifying epochs during cap re-probe */
     bool     retry_regime_hint;                     /* One-shot link_obs LINK_OBS_RETRY hint for next step */
+    bool     cca_regime_hint;                       /* One-shot link_obs LINK_OBS_CCA hint for next step */
+    bool     tpc_probing_hint;                      /* One-shot tx_tpc_is_probing hint for next step */
+    /* Counterfactual snapshot of the last low-PER soft-cap strike for 1-epoch external-burst rollback */
+    bool     cap_undo_valid;
+    uint8_t  cap_undo_rung;
+    uint8_t  cap_undo_fail_cnt;
+    uint8_t  cap_undo_probe_fail_cnt;
+    uint8_t  cap_undo_probe_cooldown;
+    uint8_t  cap_undo_backoff_stage;
+    int8_t   cap_undo_soft_cap_rung;
+    uint16_t cap_undo_probe_timer;
+    int      cap_undo_snr_db;
+    float    cap_undo_gp_mbps;
+    float    cap_undo_failed_gp_mbps;
 } rate_ctrl_state_t;
 
 extern const rate_ctrl_rung_meta_t g_rate_ladder_meta[RATE_CTRL_LADDER_LEN];
@@ -103,6 +117,20 @@ int      rate_ctrl_equiv_max_pwr_snr(int snr_db, int8_t tx_pwr_qdbm, int8_t max_
  * a reversible 1-epoch down-probe subject to down_probe_cooldown and probe_tax budget.
  */
 void     rate_ctrl_note_retry_regime(rate_ctrl_state_t *st, bool retry_regime);
+
+/*
+ * Optional one-shot hint from link_obs: set true when the current epoch was classified
+ * as LINK_OBS_CCA (external CSMA/CA medium sharing: inflated airtime + elevated RTT p50).
+ * Suppresses goodput-reversal/down-probe/soft-cap strikes on any rung while PER < 2%.
+ */
+void     rate_ctrl_note_cca_regime(rate_ctrl_state_t *st, bool cca_regime);
+
+/*
+ * Optional one-shot hint from tx_tpc: set true when the epoch just completed ran under
+ * an experimental TX power-backoff probe (`tx_tpc_is_probing`). Prevents a confounded
+ * power-cut regression during an up-probe from burning a soft-cap strike or cooldown.
+ */
+void     rate_ctrl_note_tpc_probing(rate_ctrl_state_t *st, bool tpc_probing);
 
 /*
  * Evaluate one 500 ms epoch with LGI-first ladder, fast startup ramp, fast-down /

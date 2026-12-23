@@ -126,6 +126,7 @@ typedef struct {
     int8_t               cur_rung;          /* Latest active TX rate rung */
     bool                 is_64qam;       /* Active TX modulation is 64-QAM (MCS5..7) */
     bool                 reduced;        /* True when cur_pwr_qdbm < max_pwr_qdbm */
+    bool                 cca_regime_hint; /* One-shot LINK_OBS_CCA hint for next tx_tpc_on_rate_step */
     bool          hw_applied;
 } tx_tpc_state_t;
 
@@ -168,6 +169,13 @@ int8_t tx_tpc_sync_target(tx_tpc_state_t *st, int8_t target_pwr_qdbm,
  * Observes (prev_rung -> new_rung, eff_snr_db, per_pct) and probes/locks a relative
  * -4.0 dB PA backoff only when 64-QAM regresses despite ample thermal SNR margin.
  */
+/*
+ * Optional one-shot hint from link_obs: set true when the current epoch was classified
+ * as LINK_OBS_CCA so external medium-sharing step-downs do not falsely arm 64-QAM
+ * PA-EVM power-backoff probes. Consumed by the next tx_tpc_on_rate_step().
+ */
+void   tx_tpc_note_cca_regime(tx_tpc_state_t *st, bool cca_regime);
+
 int8_t tx_tpc_on_rate_step(tx_tpc_state_t *st, int prev_rung, int new_rung,
                            int eff_snr_db, float per_pct, bool *changed);
 

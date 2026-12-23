@@ -1089,6 +1089,101 @@ static void test_rate_ctrl(void) {
         assert(h20p.rung == 4 && h20p.just_stepped_up);
         assert(rate_ctrl_step(&h20p, 52, 0.0f, 5.13f, 0, 0, ref4) == RATE_ACT_HOLD);
         assert(h20p.rung == 4 && !h20p.last_was_probe_revert && h20p.probe_cooldown[4] == 0);
+
+        /* (I) Rung-agnostic LINK_OBS_CCA protection:
+         *     - Under CCA (PER < 2%), HT40 64-QAM rungs skip gp_rev, down_probe, and EWMA poisoning,
+         *       and pause cap_probe_active evaluation without burning cap_probe_bad_epochs.
+         *     - Hard PER collapse (>= 10%) still triggers FAST_DOWN even if cca_regime is set. */
+        {
+            rate_ctrl_state_t cca_any;
+            rate_ctrl_init(&cca_any, 11, true); /* HT40 MCS7L */
+            cca_any.fast_ramp_epochs = 0;
+            cca_any.rung_ewma_mbps[10] = 32.0f;
+            cca_any.rung_ewma_age[10] = 5;
+            cca_any.rung_ewma_mbps[11] = 34.0f;
+            cca_any.rung_ewma_age[11] = 1;
+            for (int i = 0; i < 4; i++) {
+                rate_ctrl_note_cca_regime(&cca_any, true);
+                assert(rate_ctrl_step(&cca_any, 52, 0.2f, 12.0f, 18000, 28, ref11) == RATE_ACT_HOLD);
+                assert(cca_any.rung == 11 && cca_any.gp_rev_epochs == 0 && cca_any.down_probe_epochs == 0);
+                assert(cca_any.rung_ewma_mbps[11] > 33.9f); /* CCA dip must not poison EWMA */
+            }
+            /* Pause cap_probe_active under CCA, then promote cleanly once CCA clears */
+            cca_any.soft_cap_rung = 10;
+            cca_any.cap_probe_active = true;
+            cca_any.cap_probe_good_epochs = 1;
+            cca_any.cap_probe_bad_epochs = 0;
+            for (int i = 0; i < 4; i++) {
+                rate_ctrl_note_cca_regime(&cca_any, true);
+                assert(rate_ctrl_step(&cca_any, 52, 0.2f, 15.0f, 18000, 28, ref11) == RATE_ACT_HOLD);
+                assert(cca_any.cap_probe_active && cca_any.cap_probe_good_epochs == 1 && cca_any.cap_probe_bad_epochs == 0);
+            }
+            for (int i = 0; i < 2; i++) {
+                rate_ctrl_note_cca_regime(&cca_any, false);
+                assert(rate_ctrl_step(&cca_any, 52, 0.1f, 33.0f, 4000, 28, ref11) == RATE_ACT_HOLD);
+            }
+            assert(!cca_any.cap_probe_active && cca_any.soft_cap_rung == 11 && cca_any.rung == 11);
+            /* Hard PER >= 10% still triggers immediate FAST_DOWN even if CCA flag is set */
+            rate_ctrl_note_cca_regime(&cca_any, true);
+            assert(rate_ctrl_step(&cca_any, 52, 15.0f, 12.0f, 18000, 28, ref11) == RATE_ACT_FAST_DOWN);
+            assert(cca_any.rung == 10);
+        }
+
+        /* (J) Counterfactual soft-cap strike rollback (works even without RTT/CCA hints):
+         *     - (J1) External burst hits cap re-probe on MCS7L (20 -> 22M) and continues onto MCS6L (17.3M):
+         *       stepping down did not improve goodput and MCS6L is depressed -> roll back backoff escalation
+         *       (no 30 s lockout!), keep 2 s breather, and re-probe MCS7L cleanly once burst clears.
+         *     - (J2) Permanent interference where lower rung is NOT depressed relative to its own EWMA:
+         *       strike remains confirmed (no oscillation). */
+        {
+            rate_ctrl_state_t cb;
+            rate_ctrl_init(&cb, 10, true); /* HT40 MCS6L */
+            cb.fast_ramp_epochs = 0;
+            cb.rung_ewma_mbps[10] = 32.0f;
+            cb.soft_cap_rung = 10;
+            cb.cap_probe_timer = 0;
+            cb.cap_backoff_stage = 0;
+            for (int i = 0; i < 3; i++) {
+                assert(rate_ctrl_step(&cb, 52, 0.1f, 32.0f, 4000, 28, ref10) == RATE_ACT_HOLD);
+            }
+            assert(rate_ctrl_step(&cb, 52, 0.1f, 32.0f, 4000, 28, ref10) == RATE_ACT_SLOW_UP);
+            assert(cb.rung == 11 && cb.cap_probe_active);
+            assert(rate_ctrl_step(&cb, 52, 0.1f, 33.0f, 4000, 28, ref11) == RATE_ACT_HOLD);
+            assert(cb.cap_probe_good_epochs == 1);
+            /* Burst hits without CCA hint: 20M then 22M triggers gp_rev -> FAST_DOWN + stage 1 (60 ep) */
+            assert(rate_ctrl_step(&cb, 52, 0.2f, 20.0f, 28000, 30, ref11) == RATE_ACT_HOLD);
+            assert(rate_ctrl_step(&cb, 52, 0.1f, 22.0f, 28000, 30, ref11) == RATE_ACT_FAST_DOWN);
+            assert(cb.rung == 10 && cb.cap_backoff_stage == 1 && cb.cap_probe_timer == 60 && cb.cap_undo_valid);
+            /* Immediate next epoch on MCS6L is ALSO depressed (17.3M <= 1.05*22M and < 0.80*32M) -> rollback! */
+            assert(rate_ctrl_step(&cb, 52, 0.0f, 17.3f, 28000, 29, ref10) == RATE_ACT_HOLD);
+            assert(cb.cap_backoff_stage == 0 && cb.cap_probe_timer == 0 && !cb.cap_undo_valid);
+            assert(cb.probe_cooldown[11] == 4 && cb.rung_ewma_mbps[10] > 31.5f);
+            /* Burst clears -> re-probes MCS7L within 7 clean epochs (3.5 s), not 60 epochs (30 s)! */
+            bool reprobed = false;
+            for (int i = 0; i < 8; i++) {
+                rate_ctrl_action_t a = rate_ctrl_step(&cb, 52, 0.1f, 32.0f, 4000, 28, ref10);
+                if (a == RATE_ACT_SLOW_UP && cb.rung == 11) {
+                    reprobed = true;
+                    break;
+                }
+            }
+            assert(reprobed && cb.rung == 11 && cb.cap_probe_active);
+
+            /* (J2) Permanent cap: lo EWMA=20M (> 0.5*nom(8)=12.68M), hi fails at 16.5M (< 0.85*20M),
+             *      lo holds 17.2M (<= 1.05*16.5M, but >= 0.80*20M -> not depressed) -> strike confirmed */
+            rate_ctrl_state_t perm;
+            rate_ctrl_init(&perm, 9, true);
+            perm.fast_ramp_epochs = 0;
+            perm.rung_ewma_mbps[9] = 20.0f;
+            for (int i = 0; i < 3; i++) {
+                assert(rate_ctrl_step(&perm, 52, 0.1f, 20.0f, 4000, 28, ref9) == RATE_ACT_HOLD);
+            }
+            assert(rate_ctrl_step(&perm, 52, 0.1f, 20.0f, 4000, 28, ref9) == RATE_ACT_SLOW_UP);
+            assert(rate_ctrl_step(&perm, 52, 0.2f, 16.5f, 4000, 28, ref10) == RATE_ACT_FAST_DOWN);
+            assert(perm.rung == 9 && perm.cap_fail_cnt[10] == 1 && perm.cap_undo_valid);
+            assert(rate_ctrl_step(&perm, 52, 0.1f, 17.2f, 4000, 28, ref9) == RATE_ACT_HOLD);
+            assert(perm.cap_fail_cnt[10] == 1 && !perm.cap_undo_valid);
+        }
     }
 }
 
@@ -2624,6 +2719,66 @@ static void test_tx_tpc(void) {
         }
         assert(stepped_down && sm_rc.rung == 4);
     }
+
+    /* 14. Orthogonal decoupling of tx_tpc 64-QAM probes & rate_ctrl soft-cap strikes:
+     *     - CCA step-down (tx_tpc_note_cca_regime(true)) must NOT arm 64-QAM PA backoff.
+     *     - When tx_tpc IS probing reduced power during a rate_ctrl up-probe (bench-20261223 L79-L84),
+     *       a confounded regression aborts the TPC probe (30-ep cooldown) WITHOUT burning a
+     *       rate_ctrl soft-cap strike or cooldown, so rate_ctrl cleanly re-probes at full 19.5 dBm. */
+    {
+        tx_tpc_state_t ctpc;
+        rate_ctrl_state_t crc;
+        uint32_t ref10 = rate_ctrl_ctrl_rtt_ref_us(10);
+        uint32_t ref11 = rate_ctrl_ctrl_rtt_ref_us(11);
+        tx_tpc_init(&ctpc, 78, true);
+        rate_ctrl_init(&crc, 10, true); /* HT40 MCS6L */
+        crc.fast_ramp_epochs = 0;
+
+        /* CCA step-down must NOT arm 64-QAM PA backoff */
+        tx_tpc_note_cca_regime(&ctpc, true);
+        assert(tx_tpc_on_rate_step(&ctpc, 11, 10, 52, 0.0f, &changed) == 78 && !changed);
+        assert(ctpc.qam64_state == TX_TPC_64QAM_IDLE);
+
+        /* Non-CCA step-down arms Stage 1 for rung >= 11; simulate 1 prior strike on rung 11 */
+        assert(tx_tpc_on_rate_step(&ctpc, 11, 10, 52, 0.0f, &changed) == 78 && !changed);
+        assert(ctpc.qam64_state == TX_TPC_64QAM_ARMED && ctpc.qam64_stage1_rung == 11);
+        crc.cap_fail_cnt[11] = 1;
+        crc.rung_ewma_mbps[10] = 31.0f;
+
+        /* 4 clean epochs on MCS6L -> SLOW_UP to MCS7L; TPC simultaneously enters PROBING at 15.5 dBm */
+        for (int i = 0; i < 3; i++) {
+            rate_ctrl_note_tpc_probing(&crc, tx_tpc_is_probing(&ctpc));
+            assert(rate_ctrl_step(&crc, 52, 0.0f, 31.0f, 4100, 24, ref10) == RATE_ACT_HOLD);
+            tx_tpc_on_rate_step(&ctpc, 10, 10, 52, 0.0f, &changed);
+        }
+        rate_ctrl_note_tpc_probing(&crc, tx_tpc_is_probing(&ctpc));
+        assert(rate_ctrl_step(&crc, 52, 0.0f, 31.0f, 4100, 24, ref10) == RATE_ACT_SLOW_UP);
+        assert(crc.rung == 11);
+        assert(tx_tpc_on_rate_step(&ctpc, 10, 11, 52, 0.0f, &changed) == 62 && changed && tx_tpc_is_probing(&ctpc));
+
+        /* Confounded 15.5 dBm probe dips to 22.97M: reverts cleanly WITHOUT soft-cap strike or lockout */
+        rate_ctrl_note_tpc_probing(&crc, tx_tpc_is_probing(&ctpc));
+        assert(rate_ctrl_step(&crc, 52, 0.2f, 22.97f, 18181, 23, ref11) == RATE_ACT_FAST_DOWN);
+        assert(crc.rung == 10 && crc.last_was_probe_revert);
+        assert(crc.cap_fail_cnt[11] == 1 && crc.soft_cap_rung == 12 &&
+               crc.cap_probe_timer == 0 && crc.probe_cooldown[11] == 0);
+        assert(tx_tpc_on_rate_step(&ctpc, 11, 10, 52, 0.2f, &changed) == 78 && changed &&
+               !tx_tpc_is_probing(&ctpc) && ctpc.qam64_cooldown == 30);
+
+        /* 1 holdoff + 4 clean epochs at full 19.5 dBm -> re-probes MCS7L unconfounded and holds! */
+        for (int i = 0; i < 4; i++) {
+            rate_ctrl_note_tpc_probing(&crc, tx_tpc_is_probing(&ctpc));
+            assert(rate_ctrl_step(&crc, 52, 0.0f, 31.0f, 4100, 24, ref10) == RATE_ACT_HOLD);
+            tx_tpc_on_rate_step(&ctpc, 10, 10, 52, 0.0f, &changed);
+        }
+        rate_ctrl_note_tpc_probing(&crc, tx_tpc_is_probing(&ctpc));
+        assert(rate_ctrl_step(&crc, 52, 0.0f, 31.0f, 4100, 24, ref10) == RATE_ACT_SLOW_UP);
+        assert(crc.rung == 11);
+        assert(tx_tpc_on_rate_step(&ctpc, 10, 11, 52, 0.0f, &changed) == 78 && !changed && !tx_tpc_is_probing(&ctpc));
+        rate_ctrl_note_tpc_probing(&crc, tx_tpc_is_probing(&ctpc));
+        assert(rate_ctrl_step(&crc, 52, 0.1f, 33.4f, 4100, 24, ref11) == RATE_ACT_HOLD);
+        assert(crc.rung == 11 && crc.cap_fail_cnt[11] == 0 && crc.soft_cap_rung == 12);
+    }
 }
 
 static void test_link_obs(void) {
@@ -2653,6 +2808,11 @@ static void test_link_obs(void) {
     o = link_obs_compute(9, 400, 0, 500000ULL, 0.0f, 0, 0, 0, 120, 400);
     assert(o.has_hw_retry && o.hw_retry_pct > 29.0f && o.hw_retry_pct < 31.0f);
     assert(o.regime == LINK_OBS_RETRY);
+
+    /* 4b. Inflated airtime with verified low HW TX retry % (<15%) -> external CCA without RTT probe */
+    o = link_obs_compute(9, 400, 0, 500000ULL, 0.0f, 0, 0, 0, 8, 400);
+    assert(o.has_hw_retry && o.hw_retry_pct < 3.0f);
+    assert(o.regime == LINK_OBS_CCA);
 
     /* 5. Inflated airtime without RTT or HW retry disambiguation -> INFL */
     o = link_obs_compute(9, 400, 0, 500000ULL, 0.0f, 0, 0, 0, 0, 0);

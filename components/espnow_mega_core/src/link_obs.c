@@ -49,6 +49,9 @@ link_obs_t link_obs_compute(int rung,
         } else if ((out.has_hw_retry && out.hw_retry_pct >= LINK_OBS_HW_RETRY_PCT_THRESH) ||
                    (rtt_valid && ctrl_rtt_p50_us <= ctrl_rtt_ref_us)) {
             out.regime = LINK_OBS_RETRY;
+        } else if (out.has_hw_retry && out.hw_retry_pct < LINK_OBS_HW_RETRY_PCT_THRESH) {
+            /* Airtime inflated >=1.5x with verified low HW TX retry % -> external CSMA/CA CCA deferral */
+            out.regime = LINK_OBS_CCA;
         } else {
             out.regime = LINK_OBS_INFLATED;
         }
