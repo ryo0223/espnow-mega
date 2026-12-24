@@ -3,7 +3,7 @@ CC        ?= cc
 CFLAGS    ?= -O2 -Wall -Wextra -std=c11 -I../../components/espnow_mega_core/include
 SAN_FLAGS ?= -O1 -g -Wall -Wextra -std=c11 -fno-omit-frame-pointer -fsanitize=address,undefined -I../../components/espnow_mega_core/include
 
-CORE_SRCS  = pi_rx_core.c ../../components/espnow_mega_core/src/fec_rs2.c
+CORE_SRCS  = pi_rx_core.c ../../components/espnow_mega_core/src/fec_rs2.c ../../components/espnow_mega_core/src/mega_vec_c.c
 ELECT_SRCS = pi_rx_elect.c
 
 .PHONY: all test test-san clean

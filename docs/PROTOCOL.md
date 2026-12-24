@@ -116,7 +116,7 @@ Header size: **24 bytes** (`VID_CHUNK_PAYLOAD_MAX = 1470 - 24 = 1446` bytes).
 | 20 | 1 | `uint8` | `fec_k` | Data packets per FEC block (`4..12`, default `8`, `0` = FEC off; RX enforces `<= 16`) |
 | 21 | 1 | `uint8` | `fec_m` | Parity packets per FEC block (`0..4`) |
 | 22 | 1 | `uint8` | `flags` | `bit0`: `VID_FLAG_PARITY`, `bit1`: `VID_FLAG_PARITY_P1` (legacy `RS(K,2)`), `bit2`: `VID_FLAG_RS4` (Cauchy `RS(K,M)`, `pidx = chunk_idx & 0x3`) |
-| 23 | 1 | `uint8` | `reserved` | Reserved for future `hop_count/ttl` or crypto flags (`0`) |
+| 23 | 1 | `uint8` | `reserved` | Low 8-bit broadcast group tag (`BCAST group_id & 0xFF`; `0` = legacy/untagged) in open-loop multi-RX mode, else `0` |
 
 ### 4.1 Systematic GF(2^8) Cauchy RS(K, M) Block FEC (`M <= 4`, Interleave `D = 2`)
 
@@ -379,3 +379,111 @@ Max payload per packet: `MOQ_NOW_MAX_PAYLOAD = 1470 - 28 = 1442` bytes (`98.1%` 
 - **Catalog payload (`moq_now_catalog_t`, 166 bytes, magic `0x4D434154` `"MCAT"`):** Periodically broadcast on Track `0` (`MOQ_TRACK_CATALOG`) so late-joining receivers discover active tracks, codecs, priorities, and FEC parameters (`moq_now_track_desc_t`) without any upstream handshake (0-RTT).
 - **Late-join synchronization:** Tracks configured with `require_key_sync = true` automatically drop orphan delta/P-frame objects until the first `KEY_OBJ` arrives.
 - **TX scheduling & RX reassembly:** `moq_now_tx_t` (`13,760 B`, including an `11,536 B` shared parity cache) performs per-packet priority preemption (zero inter-track head-of-line blocking), TTL auto-purge, and `replace_older_on_track`, reusing `fec_rs2` (accelerated by `mega_vec`) and `vid_pacing`. `moq_now_rx_t` (`4,600 B`, caller-provided per-track buffers) performs metadata-only resets and Cauchy RS + `D=2` burst erasure recovery (recovering up to `2*M` consecutive burst drops, including short-tail zero-pad recovery).
+
+## 13. Open-Loop Multi-Receiver Broadcast (`BCST` / `BSTS` + `FVI2` Group Tag)
+
+Implemented in `components/espnow_mega_core/include/bcast_beacon.h` / `src/bcast_beacon.c` and `bcast_adapt.h` / `bcast_adapt.c` (pure C, host-tested in `tests/test_core.c`); used by `espnow-live-video` under `CONFIG_VIDEO_BCAST_MULTI_RX` (TX 1 → passive RX N). Data chunks are regular `FVI2` packets sent to `FF:FF:FF:FF:FF:FF` with `FVI2.reserved` carrying the low 8 bits of the 16-bit group ID (`0` = legacy/untagged). Passive receivers transmit no RF feedback; an optional single designated leader RX may send unicast `FEEDBACK` (now including `rx_max_loss_run`) to drive TX adaptation.
+
+### 13.1 Broadcast Beacon (`BCST`, 28 bytes / 52 bytes signed, 1 Hz)
+
+| Offset | Size | Type | Field | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| 0 | 4 | `uint32` | `magic` | `0x42435354` (`"BCST"`) |
+| 4 | 1 | `uint8` | `version` | `1` (plain) or `2` (authenticated) |
+| 5 | 1 | `uint8` | `flags` | `bit0` `LEADER_FB` (leader feedback active), `bit1` `HT40`, `bit2` `AUTH` |
+| 6 | 2 | `uint16` | `group_id` | Broadcast group (`1..65535`; RX filter `0` = any) |
+| 8 | 2 | `uint16` | `stream_id` | Stream hint (`0` any, `1` video, `2` still, `3` bench) |
+| 10 | 1 | `uint8` | `channel` | Primary Wi-Fi channel (`1..13` JP) |
+| 11 | 1 | `uint8` | `second_ch` | `chan_sec_t` (`0` none, `1` above, `2` below) |
+| 12 | 1 | `uint8` | `bw` | `1` = HT20, `2` = HT40 |
+| 13 | 1 | `uint8` | `rung` | Active rate ladder index (`0..12`) |
+| 14 | 1 | `uint8` | `fec_k` | FEC data chunks per block (`0` off, `4..16`) |
+| 15 | 1 | `uint8` | `fec_m` | FEC parity chunks per block (`0..4`) |
+| 16 | 1 | `uint8` | `fec_d` | FEC interleave depth (`1..2`) |
+| 17 | 1 | `uint8` | `reserved` | `0` |
+| 18 | 2 | `uint16` | `pace_us` | Current broadcast inter-packet pacing (µs) |
+| 20 | 4 | `uint32` | `seq` | Monotonic beacon sequence number |
+| 24 | 4 | `uint32` | `crc32` | IEEE 802.3 CRC-32 over preceding 24 bytes |
+
+- **v2 authentication:** 24-byte `mega_auth` trailer appended (52 B total): 8-byte monotonic LE `nonce` + 16-byte truncated HMAC-SHA256 tag over domain `"BCST-BCN\0" || beacon || nonce`. Verified with `mega_auth` anti-replay; v1 plain beacons are rejected when `auth->required`.
+- **Group filtering:** RX accepts `bcast_group_chunk_matches(chunk_tag, filter)`, where `chunk_tag == (group_id & 0xFF)` and filter `0` is wildcard. RX also caches up to 4 TX MACs whose beacons advertise a non-matching group/stream.
+- **HT20 cap:** With `CONFIG_VIDEO_BCAST_FORCE_HT20=y`, TX caps at rung 7 (`HT20 MCS7L`) and advertises `bw = HT20` so HT20-only receivers (ESP32-C3) decode all frames.
+
+### 13.2 RX Stats Packet (`BSTS`, 52 bytes / 76 bytes signed)
+
+| Offset | Size | Type | Field | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| 0 | 4 | `uint32` | `magic` | `0x42535453` (`"BSTS"`) |
+| 4 | 1 | `uint8` | `version` | `1` plain or `2` signed |
+| 5 | 1 | `uint8` | `flags` | `bit0` null-sink, `bit1` passive, `bit2` auth |
+| 6 | 2 | `uint16` | `group_id` | Broadcast group |
+| 8 | 2 | `uint16` | `stream_id` | Stream ID |
+| 10 | 1 | `uint8` | `channel` | Active channel |
+| 11 | 1 | `int8` | `rssi_dbm` | Latest RSSI (dBm) |
+| 12 | 2 | `uint16` | `fps_x10` | Recent FPS × 10 |
+| 14 | 2 | `uint16` | `reasm_avg_ms` | Mean reassembly latency (ms) |
+| 16 | 2 | `uint16` | `reasm_p95_ms` | Rolling 2 s p95 reassembly latency (ms) |
+| 18 | 2 | `uint16` | `reasm_max_ms` | Max reassembly latency (ms) |
+| 20 | 4 | `uint32` | `join_ms` | Listen-start to first frame (`0xFFFFFFFF` if unjoined) |
+| 24 | 4 | `uint32` | `frames_ok` | Cumulative complete frames decoded |
+| 28 | 4 | `uint32` | `frames_drop` | Cumulative incomplete frames dropped |
+| 32 | 4 | `uint32` | `chunks_ok` | Cumulative on-air data chunks received |
+| 36 | 4 | `uint32` | `chunks_lost` | Cumulative missing data chunks |
+| 40 | 4 | `uint32` | `fec_recovered` | Cumulative FEC-recovered chunks |
+| 44 | 4 | `uint32` | `uptime_s` | Receiver uptime (s) |
+| 48 | 4 | `uint32` | `crc32` | IEEE 802.3 CRC-32 over preceding 48 bytes |
+
+- **v2 authentication:** 24-byte trailer (`8`-byte nonce + `16`-byte HMAC-SHA256 tag over `"BCST-STS\0" || stats || nonce`), 76 B total.
+- **Transmission policy:** Off by default (`CONFIG_VIDEO_BCAST_STATS_TX_SEC=0`) so passive RX stays strictly RF-silent; when enabled, TX at ≤1 Hz and TX logs `BCAST_PEER_STATS`. `CONFIG_VIDEO_BCAST_STATS_NVS` snapshots stats to NVS (`mega_cfg/bcast_st`) for post-test console dump `bstats`.
+
+### 13.3 Adaptive Broadcast FEC / Pacing (`bcast_adapt`)
+
+Leader-feedback driven, weakest-RX aware, ~1 s windows; actuation cheapest first:
+
+1. **FEC M** (`2 -> 3 -> 4`): step up when expected losses/block `>= 70%` of `M` (or residual drops `> 0`); step down when `< 30%` of `M` sustained with `0` residual drops after hysteresis (`min_dwell = 3` windows).
+2. **Pace** (`220 -> 400 -> 700 µs`): widen only on bursty loss (`max_loss_run >= 2`), capped so frame spread stays `<= 30,000 µs` (inside the `33.3 ms` 30 FPS budget).
+3. **MCS downshift signal:** only when `M == 4`, pace is at max, and residual drops persist.
+4. **Leaderless fallback:** after 4 windows without feedback, decay to `RS(8,2) D=2 / 220 µs`; while a leader is active TX holds max TX power (TPC does not follow a strong leader).
+
+## 14. Macro-Diversity RX LAN Protocol (`DIV1` / `DVHB` v2)
+
+Implemented in `tools/pi-rx/` (see [`tools/pi-rx/README.md`](../tools/pi-rx/README.md)); zero TX changes and zero extra RF airtime. Each RX node forwards raw ESP-NOW payloads over UDP multicast (`DIV1`) to an elected aggregator hub that merges chunks before Cauchy RS decode.
+
+### 14.1 `DIV1` Chunk-Forward Envelope (20 bytes, UDP `239.255.57.1:5700` default)
+
+| Offset | Size | Type | Field | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| 0 | 4 | `uint32` | `magic` | `0x44495631` (`"DIV1"`) |
+| 4 | 1 | `uint8` | `version` | `1` |
+| 5 | 1 | `uint8` | `rx_node_id` | Source RX node index (`0..7`) |
+| 6 | 1 | `uint8` | `channel` | Capture channel |
+| 7 | 1 | `int8` | `rssi_dbm` | Measured RSSI (dBm; `0` unavailable) |
+| 8 | 6 | `uint8[6]` | `src_mac` | TX source MAC |
+| 14 | 2 | `uint16` | `payload_len` | Length of raw ESP-NOW payload immediately following |
+| 16 | 4 | `uint32` | `rx_ts_ms` | RX node monotonic timestamp (ms) |
+
+Aggregator uses a 2-frame sliding window (`PI_RX_FRAME_SLOTS = 2`) to absorb LAN/USB skew, deduplicates per-node chunks, merges unique data/parity from up to 8 nodes for `fec_rs2_decode`, gates output monotonically, and auto-resyncs after TX reboot. `rx_udp_forwarder.py` sends `DIV1` + `DIV_HB` v2 from a monitor-mode RX host.
+
+### 14.2 `DVHB` v2 Election Heartbeat (28 bytes, UDP `239.255.57.1:5701` default)
+
+| Offset | Size | Type | Field | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| 0 | 4 | `uint32` | `magic` | `0x44564842` (`"DVHB"`) |
+| 4 | 1 | `uint8` | `version` | `2` |
+| 5 | 1 | `uint8` | `node_id` | Sender node ID (`0..7`) |
+| 6 | 1 | `uint8` | `agg_prio` | `0` forward-only, `1..255` election priority (tie-break: lowest `node_id`) |
+| 7 | 1 | `uint8` | `role` | `0` forward, `1` backup, `2` warm VICE, `3` MASTER |
+| 8 | 1 | `uint8` | `flags` | `bit0` RF_TX_CAP, `bit1` NON_PREEMPT, `bit2` HANDOFF |
+| 9 | 1 | `int8` | `rx_rssi_dbm` | Latest/EMA RF RSSI (dBm) |
+| 10 | 2 | `uint16` | `rx_loss_x10` | Recent chunk loss % × 10 (`0..1000`) |
+| 12 | 1 | `uint8` | `master_id` | Known MASTER (`0xFF` if none) |
+| 13 | 1 | `uint8` | `vice_id` | MASTER-designated warm VICE (`0xFF` if none) |
+| 14 | 1 | `uint8` | `rf_leader_id` | MASTER-designated RF feedback leader (`0xFF` if none) |
+| 15 | 1 | `uint8` | `reserved` | `0` |
+| 16 | 4 | `uint32` | `epoch` | Monotonic master election epoch |
+| 20 | 4 | `uint32` | `seq` | Per-sender monotonic sequence number |
+| 24 | 4 | `uint32` | `instance_id` | Non-zero 32-bit per-process boot token (duplicate-ID / reboot detection) |
+
+- **Timing:** MASTER emits every `100 ms`; non-masters send presence/RF health at `1 Hz`; warm VICE promotes after `300 ms` (`3` missed heartbeats) or immediately on `HANDOFF`; backups use strictly monotonic skew (`350 ms + (255 - prio)*8 + node_id`) and are gated by a `50 ms` guard; peers expire after `3 s`.
+- **Policy:** zero quorum (`N = 1..8`), sticky non-preemptive by default (`--preemptive` override), dynamic `DIV1` multicast subscription only on MASTER/VICE (`IP_MULTICAST_ALL=0`), and one `--rf-tx-cap` node elected as RF feedback leader with `+2.0%` loss hysteresis.
+- **Security note:** `DVHB`/`DIV1` are unauthenticated and intended for a trusted local LAN segment.

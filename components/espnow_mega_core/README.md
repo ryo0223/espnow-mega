@@ -1,13 +1,13 @@
 # espnow_mega_core
 
-Core link-control, reliability, SIMD FEC, MoQ-Now Lite broadcast transport, authentication, and wireless OTA modules for high-throughput ESP-NOW v2.0 links on ESP-IDF.
+Core link-control, reliability, SIMD FEC, MoQ-Now Lite / open-loop broadcast transport, authentication, and wireless OTA modules for high-throughput ESP-NOW v2.0 links on ESP-IDF.
 
 Most modules are pure C with no ESP-IDF dependency and can be compiled and unit-tested directly on a host toolchain.
 
 ## Tested Targets & Requirements
 
 - **ESP-IDF:** `>= 5.4`
-- **Hardware-verified targets:** `esp32s3`, `esp32c6`
+- **Targets:** `esp32s3`, `esp32c6`, `esp32c3` (hardware-verified on `esp32s3`, `esp32c6`; ESP32-C3 is HT20-only and supported as a passive broadcast / null-sink RX)
 - **License:** Apache-2.0
 
 ## Layout
@@ -32,6 +32,8 @@ components/espnow_mega_core/
 | `fec_rs2.h` | Pure C | Cauchy Reed-Solomon `RS(K, M)` over `GF(2^8)`, accelerated transparently by `mega_vec` |
 | `bench_fec.h` | Pure C | Streaming interleaved `RS(K, M)` TX/RX framing helper with metadata-only reset |
 | `moq_now.h` | Pure C | MoQ-Now Lite: zero-heap IP-less Track/Group/Object/Priority/TTL/Catalog broadcast transport with 0-RTT late join, priority preemption, and `fec_rs2` + `vid_pacing` reuse |
+| `bcast_beacon.h` | Pure C | Open-loop multi-receiver broadcast: 1 Hz `"BCST"` v1/v2 beacon (28 B / 52 B signed, domain `BCST-BCN`), IEEE CRC-32, group/stream filter with `FVI2.reserved` group tag, and `"BSTS"` v1/v2 RX stats (52 B / 76 B signed, domain `BCST-STS`) |
+| `bcast_adapt.h` | Pure C | Leader-feedback adaptive broadcast FEC/pace controller (FEC `M` `2 -> 4`, bursty-loss pace `220/400/700 µs` within the `33.3 ms` frame budget, MCS-down signal, leaderless decay) |
 | `vid_pacing.h` | Pure C | Adaptive TX inter-packet pacing |
 | `link_obs.h` | Pure C | Epoch airtime-inflation classifier (CLEAN / RETRY / CCA) and dynamic RTT probe cadence |
 | `rx_fb_trig.h` | Pure C | Periodic + burst-triggered rate-limited RX feedback helper |
@@ -62,6 +64,7 @@ All options live under **Component config → ESP-NOW Mega Core**:
 
 - **SIMD FEC (`mega_vec`) & A/B metrics (`simd_ab_metrics`):** `fec_rs2` automatically dispatches `GF(2^8)` vector operations through `mega_vec` (`esp32s3_pie` on ESP32-S3 unless `CONFIG_ESPNOW_MEGA_SIMD_FORCE_C=y`; `c_opt` on ESP32-C6 and host builds). To measure CPU % in `SIMD_AB` telemetry, enable `CONFIG_FREERTOS_USE_TRACE_FACILITY=y` and `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y` (pre-configured in `espnow-mega-unified/sdkconfig.defaults`).
 - **MoQ-Now Lite (`moq_now`):** Pure-C, zero-heap TX priority scheduler (`moq_now_tx_t`, `13,760 B` including shared parity cache) and multi-track RX reassembler (`moq_now_rx_t`, `4,600 B`, caller-provided per-track object buffers). Supports up to 8 tracks, 28 B `"MQ"` header (`1,442 B` max payload), Track 0 `"MCAT"` catalog carousel, 0-RTT late join (`require_key_sync=true`), per-packet priority preemption, TTL expiry, and Cauchy RS + `D=2` burst interleave via `fec_rs2`.
+- **Open-loop broadcast (`bcast_beacon` / `bcast_adapt`):** 1 Hz `"BCST"` beacon (`bcast_beacon_encode` / `decode`, v2 signed via `encode_auth` / `decode_ex` with domain `BCST-BCN` and `mega_auth` anti-replay) advertises group/stream, channel/BW, rung, FEC, and pacing; RX filters `FVI2` chunks via `bcast_group_chunk_tag()` / `bcast_chunk_group_matches()`. Optional `"BSTS"` RX stats packets (`bcast_rx_stats_*`, domain `BCST-STS`) feed TX logs, and `bcast_adapt_update()` adapts FEC `M` and pace from leader feedback. HT20-only receivers require forcing TX to HT20 (`VIDEO_BCAST_FORCE_HT20`). Linux macro-diversity aggregation/election lives in `tools/pi-rx/` (`DIV1` 20 B UDP envelope, `DVHB` v2 28 B heartbeats).
 - **Immediate deep sleep (`sleep now` / `remote sleep now`):** `REMOTE_CFG_OP_SLEEP_NOW` (`12`) and local `sleep now [<10..3600>]` resolve sleep duration via `idle_sleep_resolve_now_sec()` (explicit arg → NVS `sleep` timeout → default `15 s`) without overwriting NVS. Applications pause TX (and call `esp_camera_deinit()` on Video TX), send ACK + 150 ms wait on remote trigger, then call `idle_sleep_enter_now()`.
 - **Rate-control regime hints:** `link_obs` classifies each 500 ms epoch; pass `rate_ctrl_note_cca_regime()`, `rate_ctrl_note_retry_regime()`, and `rate_ctrl_note_tpc_probing()` before `rate_ctrl_step_ex()` to suppress false soft-cap/goodput-reversal strikes under external CCA bursts or experimental TX power-backoff.
 - **Peer resolution & bonding:** `remote_cfg_resolve_rx_peer_ex()` resolves the RX `remote_cfg`/OTA peer as explicit NVS or non-placeholder Kconfig → linked peer → bonded `mega_cfg/last_peer` (the Kconfig placeholder `02:00:00:00:00:01` is treated as unset); persist `last_peer` with `rt_cfg_save_last_peer_mac()` on link negotiation and accepted OTA `BEGIN`.

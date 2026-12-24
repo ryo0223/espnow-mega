@@ -1,5 +1,5 @@
-version: "0.1.0"
-description: "ESP-NOW v2.0 link-control primitives: rate adaptation, airtime channel selection, Cauchy RS FEC, TPC, HMAC-SHA256 control auth, and pipelined dual-partition wireless OTA."
+version: "0.2.0"
+description: "ESP-NOW v2.0 link-control primitives: rate adaptation, airtime channel selection, SIMD Cauchy RS FEC, MoQ-Now Lite and open-loop broadcast/multi-RX transport, TPC, HMAC-SHA256 control auth, and pipelined dual-partition wireless OTA."
 license: "Apache-2.0"
 url: "https://github.com/ryo0223/espnow-mega"
 repository: "https://github.com/ryo0223/espnow-mega.git"
@@ -14,6 +14,9 @@ tags:
   - esp-now
   - wifi
   - fec
+  - simd
+  - broadcast
+  - moq
   - ota
   - link-adaptation
 dependencies:

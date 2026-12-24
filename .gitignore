@@ -13,6 +13,7 @@ test_core_san
 **/dependencies.lock
 **/sdkconfig
 **/sdkconfig.*
+**/sdkconfig-*
 !**/sdkconfig.defaults
 !**/sdkconfig.defaults.*
 **/sdkconfig.defaults.s3
