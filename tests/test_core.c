@@ -4768,6 +4768,8 @@ int main(void) {
     test_fec_rs4_cauchy(4, 33);
     test_fec_adapt();
     test_still_session_rs4_interleaved();
+    extern void test_moq_now_all(void);
+    test_moq_now_all();
     printf("ALL CORE UNIT TESTS PASSED (RS(K,2) & Cauchy RS(K,4) FEC, adaptive FEC, D=2 burst interleaving, pacing, PER-driven MCS/BW, near-range immunity, non-draining probe isolation, legacy RX, fixed channel)\n");
     return 0;
 }

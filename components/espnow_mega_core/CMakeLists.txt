@@ -18,6 +18,7 @@ set(MEGA_CORE_SRCS
     "src/async_log.c"
     "src/rx_fb_trig.c"
     "src/simd_ab_metrics.c"
+    "src/moq_now.c"
 )
 
 set(MEGA_VEC_ARCH_DEFS "")
