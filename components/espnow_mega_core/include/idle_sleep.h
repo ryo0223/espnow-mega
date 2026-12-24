@@ -92,6 +92,8 @@ typedef struct {
 /* Pure-C helpers (host-testable) */
 bool     idle_sleep_timeout_valid(uint32_t sec);
 uint16_t idle_sleep_resolve_timeout(uint16_t kconfig_default, bool has_nvs_val, uint16_t nvs_val);
+/* Resolve duration (s) for immediate `sleep now`: explicit > saved NVS > IDLE_SLEEP_WAKE_PERIOD_S (15s). */
+uint32_t idle_sleep_resolve_now_sec(uint16_t explicit_sec, uint16_t saved_timeout_s);
 void     idle_sleep_init(idle_sleep_state_t *st, const idle_sleep_cfg_t *cfg,
                          bool woke_by_timer, int64_t now_us);
 void     idle_sleep_set_timeout(idle_sleep_state_t *st, uint16_t timeout_s, int64_t now_us);

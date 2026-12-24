@@ -465,6 +465,37 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
             out.type = RT_CFG_CMD_SLEEP_SHOW;
             return out;
         }
+        if (ntok == 2 && ascii_strieq(tok[1], "now")) {
+            out.type = RT_CFG_CMD_SLEEP_NOW;
+            out.sleep_sec = 0U;
+            return out;
+        }
+        if (ntok == 3 && ascii_strieq(tok[1], "now")) {
+            const char *ns = tok[2];
+            if (*ns == '\0') {
+                out.type = RT_CFG_CMD_INVALID;
+                return out;
+            }
+            uint32_t nval = 0U;
+            for (; *ns != '\0'; ns++) {
+                if (!isdigit((unsigned char)*ns)) {
+                    out.type = RT_CFG_CMD_INVALID;
+                    return out;
+                }
+                nval = nval * 10U + (uint32_t)(*ns - '0');
+                if (nval > IDLE_SLEEP_TIMEOUT_MAX_S) {
+                    out.type = RT_CFG_CMD_INVALID;
+                    return out;
+                }
+            }
+            if (nval < IDLE_SLEEP_TIMEOUT_MIN_S || !idle_sleep_timeout_valid(nval)) {
+                out.type = RT_CFG_CMD_INVALID;
+                return out;
+            }
+            out.type = RT_CFG_CMD_SLEEP_NOW;
+            out.sleep_sec = (uint16_t)nval;
+            return out;
+        }
         if (ntok == 3 && ascii_strieq(tok[1], "usb")) {
             if (ascii_strieq(tok[2], "on")) {
                 out.type = RT_CFG_CMD_SLEEP_USB;
@@ -587,7 +618,38 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
             out.type = RT_CFG_CMD_INVALID;
             return out;
         }
+        if (ntok == 4 && ascii_strieq(tok[1], "sleep") && ascii_strieq(tok[2], "now")) {
+            const char *ns = tok[3];
+            if (*ns == '\0') {
+                out.type = RT_CFG_CMD_INVALID;
+                return out;
+            }
+            uint32_t nval = 0U;
+            for (; *ns != '\0'; ns++) {
+                if (!isdigit((unsigned char)*ns)) {
+                    out.type = RT_CFG_CMD_INVALID;
+                    return out;
+                }
+                nval = nval * 10U + (uint32_t)(*ns - '0');
+                if (nval > IDLE_SLEEP_TIMEOUT_MAX_S) {
+                    out.type = RT_CFG_CMD_INVALID;
+                    return out;
+                }
+            }
+            if (nval < IDLE_SLEEP_TIMEOUT_MIN_S || !idle_sleep_timeout_valid(nval)) {
+                out.type = RT_CFG_CMD_INVALID;
+                return out;
+            }
+            out.type = RT_CFG_CMD_REMOTE_SLEEP_NOW;
+            out.sleep_sec = (uint16_t)nval;
+            return out;
+        }
         if (ntok == 3 && ascii_strieq(tok[1], "sleep")) {
+            if (ascii_strieq(tok[2], "now")) {
+                out.type = RT_CFG_CMD_REMOTE_SLEEP_NOW;
+                out.sleep_sec = 0U;
+                return out;
+            }
             if (ascii_strieq(tok[2], "off")) {
                 out.type = RT_CFG_CMD_REMOTE_SLEEP;
                 out.sleep_sec = 0U;
@@ -936,6 +998,7 @@ static rt_cfg_ota_bpush_commit_cb_t s_ota_bpush_commit_cb = NULL;
 static rt_cfg_remote_cb_t           s_remote_cb = NULL;
 static rt_cfg_sleep_cb_t            s_sleep_cb = NULL;
 static rt_cfg_sleep_usb_cb_t        s_sleep_usb_cb = NULL;
+static rt_cfg_sleep_now_cb_t        s_sleep_now_cb = NULL;
 static rt_cfg_custom_cmd_cb_t       s_custom_cmd_cb = NULL;
 static bool                         s_vid_cfg_enabled = false;
 static bool                         s_vid_cfg_is_tx = false;
@@ -1483,6 +1546,10 @@ void rt_cfg_console_set_sleep_usb_hook(rt_cfg_sleep_usb_cb_t cb) {
     s_sleep_usb_cb = cb;
 }
 
+void rt_cfg_console_set_sleep_now_hook(rt_cfg_sleep_now_cb_t cb) {
+    s_sleep_now_cb = cb;
+}
+
 void rt_cfg_console_reply_ext(char level, const char *fmt, ...) {
     char buf[384];
     int hdr = snprintf(buf, sizeof(buf), "%c (%lu) %s: ",
@@ -1935,6 +2002,28 @@ static void rt_cfg_handle_line(const char *line) {
             return;
         }
 
+        case RT_CFG_CMD_SLEEP_NOW: {
+            uint16_t saved = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, NULL);
+            uint32_t sec = idle_sleep_resolve_now_sec(cmd.sleep_sec, saved);
+            rt_cfg_console_reply('I', "Entering immediate deep sleep for %lus (wake: timer + RST/BOOT)...",
+                                 (unsigned long)sec);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            if (s_sleep_now_cb) {
+                s_sleep_now_cb(sec);
+            } else {
+                idle_sleep_enter_deep_sleep(sec, -1);
+            }
+            return;
+        }
+
+        case RT_CFG_CMD_REMOTE_SLEEP_NOW:
+            if (s_remote_cb) {
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SLEEP_NOW, cmd.sleep_sec);
+            } else {
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
+            }
+            return;
+
         case RT_CFG_CMD_SLEEP_CLR: {
             esp_err_t err = rt_cfg_clear_idle_sleep();
             if (err == ESP_OK) {
@@ -2236,16 +2325,16 @@ static void rt_cfg_handle_line(const char *line) {
 
         case RT_CFG_CMD_HELP:
             if (s_bench_cfg_enabled) {
-                rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'remote <show|chan|role|mode|sleep|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'sleep <now [sec]|10..3600|off|usb on|off|reset>' | 'remote <show|chan|role|mode|sleep [now]|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
                                      s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             } else if (s_vid_cfg_enabled && s_vid_cfg_is_tx) {
-                rt_cfg_console_reply('I', "Commands: 'vid [show|reset]' | 'res <1080p|720p|vga|reset>' | 'q <4..63|reset>' | 'fb <1..6|reset>' | 'fps <5..60|auto|reset>' | 'sleep <10..3600|off|usb on|off|reset>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                rt_cfg_console_reply('I', "Commands: 'vid [show|reset]' | 'res <1080p|720p|vga|reset>' | 'q <4..63|reset>' | 'fb <1..6|reset>' | 'fps <5..60|auto|reset>' | 'sleep <now [sec]|10..3600|off|usb on|off|reset>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
                                      s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             } else if (s_vid_cfg_enabled) {
-                rt_cfg_console_reply('I', "Commands: 'remote <show|mode|stop|start|res <1080p|720p|vga|reset>|q <4..63|reset>|fb <1..6|reset>|fps <5..60|auto|reset>|sleep <10..3600|off>|chan <1..13|auto>|reboot>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                rt_cfg_console_reply('I', "Commands: 'remote <show|mode|stop|start|res <1080p|720p|vga|reset>|q <4..63|reset>|fb <1..6|reset>|fps <5..60|auto|reset>|sleep <now [sec]|10..3600|off>|chan <1..13|auto>|reboot>' | 'sleep now [sec]' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
                                      s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             } else {
-                rt_cfg_console_reply('I', "Commands: 'chan' (show) | 'chan <1..13>' (fixed JP) | 'chan auto' (scan) | 'chan reset' (kconfig default) | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'sleep <now [sec]|10..3600|off|reset>' | 'remote <show|chan|mode|sleep now|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
                                      s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             }
             return;

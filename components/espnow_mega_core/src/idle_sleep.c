@@ -18,6 +18,16 @@ uint16_t idle_sleep_resolve_timeout(uint16_t kconfig_default, bool has_nvs_val, 
     return IDLE_SLEEP_TIMEOUT_DEFAULT_S;
 }
 
+uint32_t idle_sleep_resolve_now_sec(uint16_t explicit_sec, uint16_t saved_timeout_s) {
+    if (explicit_sec >= IDLE_SLEEP_TIMEOUT_MIN_S && explicit_sec <= IDLE_SLEEP_TIMEOUT_MAX_S) {
+        return (uint32_t)explicit_sec;
+    }
+    if (saved_timeout_s >= IDLE_SLEEP_TIMEOUT_MIN_S && saved_timeout_s <= IDLE_SLEEP_TIMEOUT_MAX_S) {
+        return (uint32_t)saved_timeout_s;
+    }
+    return (uint32_t)IDLE_SLEEP_WAKE_PERIOD_S;
+}
+
 void idle_sleep_init(idle_sleep_state_t *st, const idle_sleep_cfg_t *cfg,
                      bool woke_by_timer, int64_t now_us) {
     if (!st) return;

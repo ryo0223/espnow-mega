@@ -50,6 +50,7 @@ typedef enum {
     REMOTE_CFG_OP_SET_VID_FPS = 9,  /* arg0: 0=auto, 5..60=target fps, 0xFFFF=reset */
     REMOTE_CFG_OP_SET_TX_RUN  = 10, /* arg0: 0=stop/pause TX, 1=start/resume TX */
     REMOTE_CFG_OP_SET_APP_MODE = 11, /* arg0: 0=bench, 1=video, 2=still, 0xFFFF=reset */
+    REMOTE_CFG_OP_SLEEP_NOW    = 12, /* arg0: 0=saved/default, 10..3600=immediate deep sleep (s) after ACK */
 } remote_cfg_op_t;
 
 #define REMOTE_CFG_VID_RESET_ARG 0xFFFFU

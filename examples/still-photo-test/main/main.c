@@ -48,6 +48,7 @@
 #include "tx_tpc.h"
 #include "rt_cfg.h"
 #include "remote_cfg.h"
+#include "idle_sleep.h"
 
 #ifdef CONFIG_STILL_ROLE_TX
 #include "esp_camera.h"
@@ -369,6 +370,8 @@ static void still_tx_service_rcfg(void) {
     }
     remote_cfg_status_t st = REMOTE_CFG_STATUS_OK;
     bool will_reboot = false;
+    bool will_sleep_now = false;
+    uint16_t sleep_now_arg = 0U;
     if (req.op == (uint8_t)REMOTE_CFG_OP_SET_CHAN) {
         if (rt_cfg_save_fixed_ch((uint8_t)req.arg0) == ESP_OK) {
             will_reboot = true;
@@ -390,6 +393,9 @@ static void still_tx_service_rcfg(void) {
 #endif
     } else if (req.op == (uint8_t)REMOTE_CFG_OP_REBOOT) {
         will_reboot = true;
+    } else if (req.op == (uint8_t)REMOTE_CFG_OP_SLEEP_NOW) {
+        will_sleep_now = true;
+        sleep_now_arg = req.arg0;
     } else if (req.op != (uint8_t)REMOTE_CFG_OP_SHOW) {
         st = REMOTE_CFG_STATUS_ERR_UNSUP;
     }
@@ -424,6 +430,13 @@ static void still_tx_service_rcfg(void) {
         ESP_LOGI(TAG, "Still TX remote cfg: rebooting to apply...");
         vTaskDelay(pdMS_TO_TICKS(250));
         esp_restart();
+    }
+    if (will_sleep_now && st == REMOTE_CFG_STATUS_OK) {
+        uint16_t saved_s = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, NULL);
+        uint32_t sec = idle_sleep_resolve_now_sec(sleep_now_arg, saved_s);
+        ESP_LOGI(TAG, "Still TX remote cfg: entering immediate deep sleep for %lus after ACK...", (unsigned long)sec);
+        vTaskDelay(pdMS_TO_TICKS(150));
+        idle_sleep_enter_deep_sleep(sec, -1);
     }
 }
 
@@ -1402,6 +1415,8 @@ static void still_rx_service_rcfg(void) {
     }
     remote_cfg_status_t st = REMOTE_CFG_STATUS_OK;
     bool will_reboot = false;
+    bool will_sleep_now = false;
+    uint16_t sleep_now_arg = 0U;
     if (req.op == (uint8_t)REMOTE_CFG_OP_SET_CHAN) {
         if (rt_cfg_save_fixed_ch((uint8_t)req.arg0) == ESP_OK) {
             will_reboot = true;
@@ -1423,6 +1438,9 @@ static void still_rx_service_rcfg(void) {
 #endif
     } else if (req.op == (uint8_t)REMOTE_CFG_OP_REBOOT) {
         will_reboot = true;
+    } else if (req.op == (uint8_t)REMOTE_CFG_OP_SLEEP_NOW) {
+        will_sleep_now = true;
+        sleep_now_arg = req.arg0;
     } else if (req.op != (uint8_t)REMOTE_CFG_OP_SHOW) {
         st = REMOTE_CFG_STATUS_ERR_UNSUP;
     }
@@ -1456,6 +1474,12 @@ static void still_rx_service_rcfg(void) {
     if (will_reboot && st == REMOTE_CFG_STATUS_OK) {
         vTaskDelay(pdMS_TO_TICKS(250));
         esp_restart();
+    }
+    if (will_sleep_now && st == REMOTE_CFG_STATUS_OK) {
+        uint16_t saved_s = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, NULL);
+        uint32_t sec = idle_sleep_resolve_now_sec(sleep_now_arg, saved_s);
+        vTaskDelay(pdMS_TO_TICKS(150));
+        idle_sleep_enter_deep_sleep(sec, -1);
     }
 }
 

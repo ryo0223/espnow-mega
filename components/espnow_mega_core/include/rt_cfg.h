@@ -122,6 +122,8 @@ typedef enum {
     RT_CFG_CMD_APP_MODE_CLR    = 48, /* "mode reset", "mode default" */
     RT_CFG_CMD_REMOTE_APP_MODE = 49, /* "remote mode <bench|video|still|reset|default>" */
     RT_CFG_CMD_OTA_PING        = 50, /* "ota ping" -> "OTA_HOST_PONG" */
+    RT_CFG_CMD_SLEEP_NOW       = 51, /* "sleep now [10..3600]" */
+    RT_CFG_CMD_REMOTE_SLEEP_NOW = 52, /* "remote sleep now [10..3600]" */
 } rt_cfg_cmd_type_t;
 
 typedef struct {
@@ -242,6 +244,8 @@ typedef void (*rt_cfg_sleep_cb_t)(uint16_t timeout_s);
 void rt_cfg_console_set_sleep_hook(rt_cfg_sleep_cb_t cb);
 typedef void (*rt_cfg_sleep_usb_cb_t)(bool inhibit);
 void rt_cfg_console_set_sleep_usb_hook(rt_cfg_sleep_usb_cb_t cb);
+typedef void (*rt_cfg_sleep_now_cb_t)(uint32_t sleep_sec);
+void rt_cfg_console_set_sleep_now_hook(rt_cfg_sleep_now_cb_t cb);
 /* Video TX NVS persistence (resolution, JPEG quality, fb_count). */
 uint8_t   rt_cfg_load_vid_res(uint8_t default_res, bool *from_nvs_out);
 esp_err_t rt_cfg_save_vid_res(uint8_t res);
