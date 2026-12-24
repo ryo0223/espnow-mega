@@ -144,3 +144,18 @@ const char *vid_adapt_tier_name(vid_res_tier_t tier) {
         default:           return "unknown";
     }
 }
+
+double vid_adapt_compute_tx_fps(uint32_t frames_sent, double dt_sec) {
+    return (dt_sec > 0.0) ? ((double)frames_sent / dt_sec) : 0.0;
+}
+
+bool vid_adapt_is_link_saturated(float per_pct, uint32_t stale_drops) {
+    return (stale_drops > 0U || per_pct >= 2.0f);
+}
+
+float vid_adapt_rate_ctrl_goodput_mbps(double mbps, float per_pct, uint32_t stale_drops) {
+    if (mbps <= 0.0) {
+        return 0.0f;
+    }
+    return vid_adapt_is_link_saturated(per_pct, stale_drops) ? (float)mbps : 0.0f;
+}

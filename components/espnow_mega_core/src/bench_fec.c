@@ -228,12 +228,19 @@ bool bench_fec_rx_on_pkt(bench_fec_rx_t *rx,
             finalize_rx_slot(oldest_slot, ev);
             slot = oldest_slot;
         }
-        memset(slot, 0, sizeof(*slot));
+        /* Clear slot metadata only (~32 B) instead of ~29 KB payload arrays:
+         * every present chunk is written via memcpy() and every missing chunk is
+         * overwritten/zeroed by fec_rs_decode() before use. */
         slot->active = true;
+        slot->completed = false;
         slot->block_id = hdr.block_id;
         slot->k = hdr.k;
         slot->m = hdr.m;
         slot->payload_len = (uint16_t)payload_len;
+        slot->rx_data_cnt = 0U;
+        slot->rx_parity_cnt = 0U;
+        memset(slot->present, 0, sizeof(slot->present));
+        memset(slot->parity_present, 0, sizeof(slot->parity_present));
     }
 
     if (slot->completed) {
@@ -244,6 +251,9 @@ bool bench_fec_rx_on_pkt(bench_fec_rx_t *rx,
     if (hdr.pkt_idx < slot->k) {
         if (!slot->present[hdr.pkt_idx]) {
             memcpy(slot->data[hdr.pkt_idx], payload, payload_len);
+            if (payload_len < slot->payload_len) {
+                memset(slot->data[hdr.pkt_idx] + payload_len, 0, slot->payload_len - payload_len);
+            }
             slot->present[hdr.pkt_idx] = true;
             slot->rx_data_cnt++;
             ev->data_pkts_delivered++;
@@ -253,6 +263,9 @@ bool bench_fec_rx_on_pkt(bench_fec_rx_t *rx,
         uint8_t pidx = (uint8_t)(hdr.pkt_idx - slot->k);
         if (pidx < slot->m && !slot->parity_present[pidx]) {
             memcpy(slot->parity[pidx], payload, payload_len);
+            if (payload_len < slot->payload_len) {
+                memset(slot->parity[pidx] + payload_len, 0, slot->payload_len - payload_len);
+            }
             slot->parity_present[pidx] = true;
             slot->rx_parity_cnt++;
         }

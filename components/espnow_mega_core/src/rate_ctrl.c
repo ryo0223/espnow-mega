@@ -824,19 +824,23 @@ rate_ctrl_action_t rate_ctrl_step_ex(rate_ctrl_state_t *st,
         int next = prev + 1;
         bool is_ht40_shortcut = false;
         /*
-         * When HT40 is allowed and we are at HT20 MCS4L..MCS7L (rungs 4..7),
-         * shortcut directly to HT40 MCS4L (rung 8, 81M 16-QAM 3/4) without being
-         * blocked by per-rung probe cooldown or SNR hysteresis margin.
+         * When HT40 is allowed, SNR meets HT40 MCS4L's threshold (+hysteresis), and we
+         * are at HT20 MCS4L..MCS7L (rungs 4..7), shortcut directly to HT40 MCS4L
+         * (rung 8, 81M 16-QAM 3/4) without being blocked by per-rung probe cooldown or tax.
+         * Below rung 8's SNR threshold, stay on normal HT20 step-up so low-SNR links do not
+         * jump straight into HT40 MCS4L.
          */
+        const int ht40_min_snr = g_rate_ladder_meta[RATE_CTRL_FIRST_HT40_RUNG].min_snr_db +
+                                 RATE_HYST_SNR_MARGIN_DB;
         if (st->allow_ht40 &&
             prev >= RATE_HT20_ROBUST_BASE_RUNG &&
             prev <= RATE_CTRL_MAX_HT20_RUNG &&
-            RATE_CTRL_FIRST_HT40_RUNG <= eff_max_rung) {
+            RATE_CTRL_FIRST_HT40_RUNG <= eff_max_rung &&
+            eff_snr_db >= ht40_min_snr) {
             next = RATE_CTRL_FIRST_HT40_RUNG;
             is_ht40_shortcut = true;
         }
-        bool snr_ok = is_ht40_shortcut ||
-                      (eff_snr_db >= (g_rate_ladder_meta[next].min_snr_db + RATE_HYST_SNR_MARGIN_DB));
+        bool snr_ok = (eff_snr_db >= (g_rate_ladder_meta[next].min_snr_db + RATE_HYST_SNR_MARGIN_DB));
         bool cooldown_ok = is_ht40_shortcut || (st->probe_cooldown[next] == 0);
         bool tax_ok = is_ht40_shortcut || in_fast_ramp || (st->probe_tax_debt_mbps <= 0.0f);
         /* Defer up-probe launch if current rung is itself dipping (< 85% of own EWMA) */

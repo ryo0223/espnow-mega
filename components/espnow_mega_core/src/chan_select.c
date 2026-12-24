@@ -39,6 +39,16 @@ chan_sec_t chan_select_ht40_secondary(uint8_t primary_ch, bool use_ht40) {
     return (primary_ch <= 7U) ? CHAN_SEC_ABOVE : CHAN_SEC_BELOW;
 }
 
+chan_sec_t chan_select_rx_listen_sec(uint8_t primary_ch, bool agreed_ht40, chan_sec_t agreed_sec) {
+    if (!chan_select_is_valid_jp(primary_ch)) {
+        return CHAN_SEC_NONE;
+    }
+    if (agreed_ht40 && (agreed_sec == CHAN_SEC_ABOVE || agreed_sec == CHAN_SEC_BELOW)) {
+        return agreed_sec;
+    }
+    return chan_select_ht40_secondary(primary_ch, true);
+}
+
 chan_select_result_t chan_select_resolve(uint8_t rx_fixed_ch,
                                          uint8_t tx_fixed_ch,
                                          const uint16_t tx_scores[CHAN_SELECT_NUM_CANDS],

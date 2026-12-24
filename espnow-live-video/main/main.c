@@ -34,6 +34,7 @@
 #include "ota_mgr.h"
 #include "ota_service.h"
 #include "rx_fb_trig.h"
+#include "simd_ab_metrics.h"
 #include "vid_flash_rec.h" /* Optional (CONFIG_VIDEO_FLASH_REC=n by default); removal guide in vid_flash_rec.h */
 
 #if CONFIG_VIDEO_ROLE_TX
@@ -365,6 +366,13 @@ static void vid_tx_on_sleep_usb_changed(bool inhibit) {
     portEXIT_CRITICAL(&s_vid_idle_sleep_mux);
 }
 
+static void vid_tx_sleep_now_cb(uint32_t sleep_sec) {
+    atomic_store_explicit(&s_vid_rcfg_tx_pause, true, memory_order_release);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    (void)esp_camera_deinit();
+    idle_sleep_enter_deep_sleep(sleep_sec, -1);
+}
+
 static void vid_tx_init_idle_sleep(void) {
     bool from_nvs = false;
     uint16_t timeout_s = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, &from_nvs);
@@ -383,6 +391,7 @@ static void vid_tx_init_idle_sleep(void) {
     portEXIT_CRITICAL(&s_vid_idle_sleep_mux);
     rt_cfg_console_set_sleep_hook(vid_tx_on_sleep_cfg_changed);
     rt_cfg_console_set_sleep_usb_hook(vid_tx_on_sleep_usb_changed);
+    rt_cfg_console_set_sleep_now_hook(vid_tx_sleep_now_cb);
     if (timeout_s > 0U) {
         ESP_LOGI(TAG, "Video TX idle deep sleep: timeout=%us (src=%s, wake=%s, listen=%us/usb=%us, sleep=%us, usb_inhibit=%s)",
                  (unsigned)timeout_s, from_nvs ? "nvs" : "default",
@@ -733,6 +742,8 @@ static void vid_tx_rcfg_worker_task(void *arg) {
 
         remote_cfg_status_t st = REMOTE_CFG_STATUS_OK;
         bool will_reboot = false;
+        bool will_sleep_now = false;
+        uint16_t sleep_now_arg = 0U;
 
         vid_tx_note_idle_activity(esp_timer_get_time());
 
@@ -744,6 +755,9 @@ static void vid_tx_rcfg_worker_task(void *arg) {
             }
         } else if (req.op == (uint8_t)REMOTE_CFG_OP_REBOOT) {
             will_reboot = true;
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_SLEEP_NOW) {
+            will_sleep_now = true;
+            sleep_now_arg = req.arg0;
         } else if (req.op == (uint8_t)REMOTE_CFG_OP_SET_VID_RES) {
             esp_err_t err = (req.arg0 == REMOTE_CFG_VID_RESET_ARG)
                 ? rt_cfg_clear_vid_res()
@@ -862,7 +876,7 @@ static void vid_tx_rcfg_worker_task(void *arg) {
             add_or_update_peer(src_mac, vid_tx_current_channel(), WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
             esp_now_send(src_mac, ack_wire, ack_len);
             vTaskDelay(pdMS_TO_TICKS(25));
-            if (!will_reboot) {
+            if (!will_reboot && !will_sleep_now) {
                 atomic_store_explicit(&s_vid_rcfg_tx_pause, false, memory_order_release);
             }
         }
@@ -871,6 +885,12 @@ static void vid_tx_rcfg_worker_task(void *arg) {
             ESP_LOGI(TAG, "Video TX remote cfg: rebooting now to apply changes...");
             vTaskDelay(pdMS_TO_TICKS(250));
             esp_restart();
+        }
+        if (will_sleep_now && st == REMOTE_CFG_STATUS_OK) {
+            uint32_t sec = idle_sleep_resolve_now_sec(sleep_now_arg, sleep_sec);
+            ESP_LOGI(TAG, "Video TX remote cfg: entering immediate deep sleep for %lus after ACK...", (unsigned long)sec);
+            vTaskDelay(pdMS_TO_TICKS(150));
+            vid_tx_sleep_now_cb(sec);
         }
     }
 }
@@ -1170,6 +1190,7 @@ static void camera_tx_task(void *arg) {
     rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, fixed_ch);
     vid_tx_init_idle_sleep();
     async_log_start();
+    simd_ab_metrics_init();
     ota_service_cfg_t ota_cfg = {
         .get_peer_mac      = peer_ok ? vid_tx_ota_get_peer : NULL,
         .get_channel       = NULL,
@@ -1317,7 +1338,8 @@ static void camera_tx_task(void *arg) {
 
         /* 3. Apply negotiated link config */
         vid_ctrl_pkt_t ack = s_tx_ack;
-        bool allow_ht40 = (ack.agreed_bw == WIFI_BW_HT40);
+        /* Both S3 TX and C6 RX support HT40; allow runtime HT20->HT40 upgrade even if initial SNR < 32 dB */
+        bool allow_ht40 = true;
         rate_ctrl_state_t rc;
         rate_ctrl_init(&rc, ack.agreed_rung, allow_ht40);
         tx_tpc_state_t tx_tpc;
@@ -1332,6 +1354,7 @@ static void camera_tx_task(void *arg) {
             ESP_LOGW(TAG, "Camera TX requested fixed Ch %u, RX selected Ch %u -> following RX Ch %u",
                      (unsigned)fixed_ch, ack.primary_ch, ack.primary_ch);
         }
+        simd_ab_metrics_reset_session();
         ESP_LOGI(TAG, "LINK UP! Ch %u (%s, sec=%u) | Rate=%s | TX=%.1fdBm | RX_RSSI=%ddBm",
                  ack.primary_ch, g_rate_ladder_meta[rc.rung].is_ht40 ? "HT40" : "HT20",
                  (unsigned)ack.second_ch, g_rate_ladder_meta[rc.rung].name, tx_pwr / 4.0f, ack.measured_rssi);
@@ -1648,6 +1671,7 @@ static void camera_tx_task(void *arg) {
                 uint16_t rx_p95_ms = s_tx_fb.rx_reasm_p95_ms;
                 double dt_sec = (double)(now - last_log) / 1e6;
                 double mbps = dt_sec > 0.0 ? ((double)bytes_sent * 8.0) / (dt_sec * 1e6) : 0.0;
+                double tx_fps = vid_adapt_compute_tx_fps(frames_sent, dt_sec);
 #if CONFIG_VIDEO_TX_BROADCAST
                 if (per_pct > 0.0f) {
                     double keep = 1.0 - ((double)per_pct / 100.0);
@@ -1657,10 +1681,12 @@ static void camera_tx_task(void *arg) {
 
                 /* Unified shared rate_ctrl_step_ex + link_obs CCA/RETRY hints (500ms epoch) */
                 int prev_rung = rc.rung;
-                float rc_gp_mbps = (ok >= 150U || per_pct >= 2.0f) ? (float)mbps : 0.0f;
+                float rc_gp_mbps = vid_adapt_rate_ctrl_goodput_mbps(mbps, per_pct, stale_drops);
                 uint32_t hw_rty = 0U, hw_cnt = 0U;
                 hw_debug_stats_peek_tx_retry(&hw_rty, &hw_cnt);
-                uint64_t air_dt_us = (rc_gp_mbps > 0.0f) ? epoch_tx_air_us : 0ULL;
+                /* Pass active frame-TX airtime unconditionally so link_obs retains CLEAN/RETRY/CCA telemetry
+                 * even when app-limited video suppresses rate_ctrl goodput down-probes (rc_gp_mbps == 0). */
+                uint64_t air_dt_us = epoch_tx_air_us;
                 epoch_tx_air_us = 0ULL;
                 link_obs_t obs = link_obs_compute(prev_rung, ok, fail, air_dt_us, per_pct,
                                                   0U, 0U, 0U, hw_rty, hw_cnt);
@@ -1722,7 +1748,7 @@ static void camera_tx_task(void *arg) {
                     .ctrl_rtt_p50_us   = 0U,
                     .ctrl_rtt_ref_us   = 0U,
                     .ctrl_rtt_samples  = 0U,
-                    .saturated         = (ok >= 150U || stale_drops > 0U || per_pct >= 2.0f),
+                    .saturated         = vid_adapt_is_link_saturated(per_pct, stale_drops),
                 };
                 if (chan_retreat_update_metrics(&ch_retreat, &vrm, &next_ch, &next_sec)) {
                     wifi_second_chan_t next_wsec = (cur_bw == WIFI_BW_HT40)
@@ -1788,11 +1814,11 @@ static void camera_tx_task(void *arg) {
 #if CONFIG_VIDEO_TX_TIMING_DIAG
                 float cap_avg_ms = cap_cnt ? ((float)cap_us_sum / ((float)cap_cnt * 1000.0f)) : 0.0f;
                 float tx_avg_ms  = tx_cnt  ? ((float)tx_us_sum  / ((float)tx_cnt  * 1000.0f)) : 0.0f;
-                async_log_info(TAG, "CAM TX [%s Ch%u %s Q%d RS(%u,%u)D%u]: %lu FPS (stale=%lu, f=%.1f/%.1fKB) | %.2f Mbps | PER=%.1f%% | pwr=%.1fdBm | rx_fps=%.1f fec=%lu reasm_p95=%ums | cap=%.1f/%.1fms tx=%.1f/%.1fms",
+                async_log_info(TAG, "CAM TX [%s Ch%u %s Q%d RS(%u,%u)D%u]: %.1f FPS (stale=%lu, f=%.1f/%.1fKB) | %.2f Mbps | PER=%.1f%% | pwr=%.1fdBm | rx_fps=%.1f fec=%lu reasm_p95=%ums | cap=%.1f/%.1fms tx=%.1f/%.1fms",
                                g_rate_ladder_meta[prev_rung].name, cur_ch,
                          vid_adapt_tier_name(vid_st.tier), vid_st.jpeg_quality,
                          (unsigned)fec_st.fec_k, (unsigned)fec_st.fec_m, (unsigned)fec_st.interleave,
-                         (unsigned long)frames_sent, (unsigned long)stale_drops,
+                         tx_fps, (unsigned long)stale_drops,
                          avg_frame_bytes / 1024.0f, max_frame_bytes / 1024.0f,
                          mbps, per_pct, tx_pwr / 4.0f,
                          s_tx_fb.rx_fps_x10 / 10.0f, (unsigned long)epoch_rx_fec_rec,
@@ -1816,16 +1842,20 @@ static void camera_tx_task(void *arg) {
                 cap_us_sum = 0; cap_us_max = 0; cap_cnt = 0;
                 tx_us_sum = 0;  tx_us_max = 0;  tx_cnt = 0;
 #else
-                async_log_info(TAG, "CAM TX [%s Ch%u %s Q%d RS(%u,%u)D%u]: %lu FPS (stale=%lu, f=%.1f/%.1fKB) | %.2f Mbps | PER=%.1f%% | pwr=%.1fdBm | rx_fps=%.1f fec=%lu reasm_p95=%ums",
+                async_log_info(TAG, "CAM TX [%s Ch%u %s Q%d RS(%u,%u)D%u]: %.1f FPS (stale=%lu, f=%.1f/%.1fKB) | %.2f Mbps | PER=%.1f%% | pwr=%.1fdBm | rx_fps=%.1f fec=%lu reasm_p95=%ums",
                                g_rate_ladder_meta[prev_rung].name, cur_ch,
                          vid_adapt_tier_name(vid_st.tier), vid_st.jpeg_quality,
                          (unsigned)fec_st.fec_k, (unsigned)fec_st.fec_m, (unsigned)fec_st.interleave,
-                         (unsigned long)frames_sent, (unsigned long)stale_drops,
+                         tx_fps, (unsigned long)stale_drops,
                          avg_frame_bytes / 1024.0f, max_frame_bytes / 1024.0f,
                          mbps, per_pct, tx_pwr / 4.0f,
                          s_tx_fb.rx_fps_x10 / 10.0f, (unsigned long)epoch_rx_fec_rec,
                          (unsigned)rx_p95_ms);
 #endif
+                static uint32_t s_vid_tx_ab_cnt = 0;
+                if ((++s_vid_tx_ab_cnt & 1U) == 0U) {
+                    simd_ab_metrics_log_async(TAG, "VID_TX", mbps);
+                }
                 frames_sent = 0;
                 stale_drops = 0;
                 bytes_sent = 0;
@@ -2503,6 +2533,7 @@ static void usb_video_tx_task(void *arg) {
     };
     ota_service_start(&ota_cfg);
     vid_flash_rec_init(s_usb_task, s_rx_ctrl_task);
+    simd_ab_metrics_init();
 
     int64_t last_wait_hb_us = 0;
 #if CONFIG_VIDEO_RX_NULL_SINK
@@ -2585,6 +2616,10 @@ static void usb_video_tx_task(void *arg) {
                     size_t wlen = ((size_t)n < sizeof(line)) ? (size_t)n : (sizeof(line) - 1U);
                     usb_serial_jtag_write_bytes(line, wlen, pdMS_TO_TICKS(50));
                 }
+                static uint32_t s_vid_rx_ab_cnt = 0;
+                if ((++s_vid_rx_ab_cnt & 1U) == 0U) {
+                    simd_ab_metrics_write_usb("VID_RX", mbps);
+                }
                 ns_last_us    = now_us;
                 ns_last_ok    = ok_now;
                 ns_last_drop  = dr_now;
@@ -2647,6 +2682,7 @@ static void rx_ctrl_task(void *arg) {
     while (1) {
         if (s_rx_pending_hop) {
             s_rx_pending_hop = false;
+            simd_ab_metrics_reset_session();
             add_or_update_peer(s_peer_mac, VID_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
             vid_ctrl_pkt_t ack = {
                 .magic         = VID_CTRL_MAGIC,
@@ -2663,8 +2699,11 @@ static void rx_ctrl_task(void *arg) {
             esp_now_send(s_peer_mac, (const uint8_t *)&ack, sizeof(ack));
             vTaskDelay(pdMS_TO_TICKS(35));
 
-            esp_wifi_set_bandwidth(WIFI_IF_STA, (wifi_bandwidth_t)s_agreed_bw);
-            esp_wifi_set_channel(s_agreed_ch, s_agreed_sec);
+            /* Keep RX in HT40 mode with valid JP secondary channel so it decodes both HT20 and runtime-upgraded HT40 frames */
+            wifi_second_chan_t rx_sec = (wifi_second_chan_t)chan_select_rx_listen_sec(
+                s_agreed_ch, (s_agreed_bw == WIFI_BW_HT40), (chan_sec_t)s_agreed_sec);
+            esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+            esp_wifi_set_channel(s_agreed_ch, rx_sec);
             add_or_update_peer(s_peer_mac, s_agreed_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
 
             tx_tpc_apply_handshake(&s_rx_tpc, (int8_t)s_last_rssi,
@@ -2702,6 +2741,8 @@ static void rx_ctrl_task(void *arg) {
                     remote_cfg_peer_mac_allowed(rsrc, allowed_mac, has_allowed)) {
                     remote_cfg_status_t rst = REMOTE_CFG_STATUS_OK;
                     bool will_reboot = false;
+                    bool will_sleep_now = false;
+                    uint16_t sleep_now_arg = 0U;
                     if (req.op == (uint8_t)REMOTE_CFG_OP_SET_CHAN) {
                         if (rt_cfg_save_fixed_ch((uint8_t)req.arg0) == ESP_OK) {
                             will_reboot = true;
@@ -2723,6 +2764,9 @@ static void rx_ctrl_task(void *arg) {
 #endif
                     } else if (req.op == (uint8_t)REMOTE_CFG_OP_REBOOT) {
                         will_reboot = true;
+                    } else if (req.op == (uint8_t)REMOTE_CFG_OP_SLEEP_NOW) {
+                        will_sleep_now = true;
+                        sleep_now_arg = req.arg0;
                     } else if (req.op != (uint8_t)REMOTE_CFG_OP_SHOW) {
                         rst = REMOTE_CFG_STATUS_ERR_UNSUP;
                     }
@@ -2755,6 +2799,12 @@ static void rx_ctrl_task(void *arg) {
                         vTaskDelay(pdMS_TO_TICKS(250));
                         esp_restart();
                     }
+                    if (will_sleep_now && rst == REMOTE_CFG_STATUS_OK) {
+                        uint16_t saved_s = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, NULL);
+                        uint32_t sec = idle_sleep_resolve_now_sec(sleep_now_arg, saved_s);
+                        vTaskDelay(pdMS_TO_TICKS(150));
+                        idle_sleep_enter_deep_sleep(sec, -1);
+                    }
                 }
             }
         }
@@ -2764,8 +2814,12 @@ static void rx_ctrl_task(void *arg) {
             s_agreed_ch  = s_rx_sw_ch;
             s_agreed_sec = s_rx_sw_sec;
             s_agreed_bw  = s_rx_sw_bw;
-            esp_wifi_set_bandwidth(WIFI_IF_STA, (wifi_bandwidth_t)s_agreed_bw);
-            esp_wifi_set_channel(s_agreed_ch, s_agreed_sec);
+            /* Mirror handshake rule: keep RX listening in HT40 even when TX retreats in HT20,
+             * so a later TX HT20->HT40 upgrade (RATE_ACT_BW_UP) is still received. */
+            wifi_second_chan_t rx_sec = (wifi_second_chan_t)chan_select_rx_listen_sec(
+                s_agreed_ch, (s_agreed_bw == WIFI_BW_HT40), (chan_sec_t)s_agreed_sec);
+            esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+            esp_wifi_set_channel(s_agreed_ch, rx_sec);
             add_or_update_peer(s_peer_mac, s_agreed_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
             tx_tpc_apply_reset(&s_rx_tpc, TAG, "RX");
             s_target_pwr = tx_tpc_current(&s_rx_tpc);

@@ -149,6 +149,14 @@ bool chan_select_is_valid_jp(uint8_t ch);
 chan_sec_t chan_select_ht40_secondary(uint8_t primary_ch, bool use_ht40);
 
 /*
+ * Resolve RX hardware HT40 listening secondary channel so RX can decode both HT20
+ * and runtime-upgraded HT40 frames across initial handshake and VID_MSG_CH_SWITCH:
+ * - If agreed_ht40 is true and agreed_sec is ABOVE/BELOW, preserve agreed_sec.
+ * - Otherwise derive the deterministic JP HT40 secondary for primary_ch.
+ */
+chan_sec_t chan_select_rx_listen_sec(uint8_t primary_ch, bool agreed_ht40, chan_sec_t agreed_sec);
+
+/*
  * Resolve agreed operating channel on the RX negotiator.
  * Precedence:
  *   1. rx_fixed_ch (if 1..13): RX is negotiation authority; sets fixed_mismatch

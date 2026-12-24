@@ -98,6 +98,18 @@ vid_adapt_action_t vid_adapt_update(vid_adapt_state_t *st,
 
 const char *vid_adapt_tier_name(vid_res_tier_t tier);
 
+/* Convert frames sent in an epoch of duration `dt_sec` to true FPS (handles 500 ms epochs). */
+double vid_adapt_compute_tx_fps(uint32_t frames_sent, double dt_sec);
+
+/*
+ * Gate goodput fed into `rate_ctrl_step_ex()` for app-limited video streams:
+ * return 0.0f when link is unsaturated (stale_drops == 0 && per_pct < 2.0f) so
+ * low video bitrates (~5 Mbps) do not trigger false goodput down-probes.
+ */
+bool vid_adapt_is_link_saturated(float per_pct, uint32_t stale_drops);
+float vid_adapt_rate_ctrl_goodput_mbps(double mbps, float per_pct, uint32_t stale_drops);
+
+
 #ifdef __cplusplus
 }
 #endif
