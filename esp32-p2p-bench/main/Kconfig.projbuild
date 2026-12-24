@@ -22,6 +22,69 @@ menu "P2P Benchmark Configuration"
             bool "High-Rate ESP-NOW (No SoftAP)"
     endchoice
 
+    config BENCH_RAW_L2_AP_TX
+        bool "Raw L2 direction: SoftAP is TX and STA is RX"
+        depends on BENCH_MODE_RAW_L2
+        default y
+        help
+            When enabled, BENCH_ROLE_AP transmits Raw L2 Ethernet frames via
+            esp_wifi_internal_tx(WIFI_IF_AP) and BENCH_ROLE_STA receives via
+            esp_wifi_internal_reg_rxcb(WIFI_IF_STA) (S3 SoftAP TX -> C6 STA RX).
+            Disable to use the original STA TX -> SoftAP RX direction.
+
+    config BENCH_RAW_L2_OPEN
+        bool "Raw L2 auth: use OPEN (no WPA2-PSK/CCMP) for max-throughput A/B test"
+        depends on BENCH_MODE_RAW_L2
+        default n
+        help
+            When enabled, SoftAP/STA use WIFI_AUTH_OPEN instead of WPA2-PSK
+            to remove 16-byte CCMP header/MIC and encryption overhead for A/B testing.
+
+    config BENCH_RAW_L2_WMM_VI
+        bool "Raw L2 TX: classify frames into WMM AC_VI (IPv4 TOS=0xA0, TXOP 3ms)"
+        depends on BENCH_MODE_RAW_L2
+        default n
+        help
+            Wraps Raw L2 payload with a minimal 20-byte IPv4 header (EtherType 0x0800,
+            DSCP/TOS=0xA0 -> UP 5 / WMM AC_VI, proto=253) so ieee80211_classify() uses
+            AC_VI (CWmin=7, AIFSN=2, TXOP=3.008ms) instead of AC_BE (TXOP=0).
+            RX accepts both 0x88B5 (BE) and 0x0800/proto=253 (VI) automatically.
+
+    config BENCH_RAW_L2_FIX_MCS7
+        bool "Raw L2 TX: pin fixed MCS7 rate (A/B test vs TRC auto-rate)"
+        depends on BENCH_MODE_RAW_L2
+        default n
+        help
+            Calls esp_wifi_internal_set_fix_rate(ifx, true, WIFI_PHY_RATE_MCS7_SGI)
+            (or MCS7_LGI when BENCH_RAW_L2_FIX_MCS7_LGI=y) after esp_wifi_start()
+            and on peer association to isolate TRC rate-down from A-MPDU / air limits.
+
+    config BENCH_RAW_L2_FIX_MCS7_LGI
+        bool "Raw L2 TX: use MCS7_LGI (135 Mbps) instead of MCS7_SGI (150 Mbps)"
+        depends on BENCH_RAW_L2_FIX_MCS7
+        default n
+        help
+            Selects WIFI_PHY_RATE_MCS7_LGI instead of WIFI_PHY_RATE_MCS7_SGI for
+            A/B testing Short GI stability vs Long GI.
+
+    config BENCH_RAW_L2_STATIS_DUMP
+        bool "Raw L2 TX: dump Wi-Fi driver buffer/RXTX statistics periodically (opt-in)"
+        depends on BENCH_MODE_RAW_L2
+        default n
+        help
+            Calls esp_wifi_statis_dump(WIFI_STATIS_BUFFER | WIFI_STATIS_RXTX)
+            periodically on TX to inspect esf_buf exhaustion and LMAC/HMAC TX state.
+            Disabled by default to avoid driver dump instability under saturated TX.
+
+    config BENCH_RAW_L2_PHY_PROBE
+        bool "Raw L2 RX: periodic 100ms promiscuous PHY probe (MCS, BW, A-MPDU flag)"
+        depends on BENCH_MODE_RAW_L2
+        default y
+        help
+            Briefly enables promiscuous DATA sniffing for 100 ms every 10 seconds on RX
+            to report actual received MCS, BW (20/40 MHz), SGI, SNR, and A-MPDU aggregation
+            ratio with minimal impact on steady-state throughput.
+
     config PEER_MAC
         string "Peer RX MAC address (AA:BB:CC:DD:EE:FF)"
         default "02:00:00:00:00:01"

@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# A/B overlay: OPEN auth (disable WPA2-PSK/CCMP encryption overhead)
+CONFIG_BENCH_RAW_L2_OPEN=y

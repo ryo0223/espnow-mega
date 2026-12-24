@@ -16,6 +16,7 @@
 #include "ota_service.h"
 #include "async_log.h"
 #include "rx_fb_trig.h"
+#include "simd_ab_metrics.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -350,6 +351,17 @@ static void fast_espnow_on_sleep_usb_changed(bool inhibit) {
     portEXIT_CRITICAL(&s_idle_sleep_mux);
 }
 
+static void fast_espnow_sleep_now_cb(uint32_t sleep_sec) {
+    /* Pause active TX loop if running so Wi-Fi/ESP-NOW deinit is clean */
+    atomic_store_explicit(&s_rcfg_tx_busy, true, memory_order_release);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    int wake_gpio = -1;
+#ifdef CONFIG_BENCH_SLEEP_WAKE_GPIO
+    wake_gpio = CONFIG_BENCH_SLEEP_WAKE_GPIO;
+#endif
+    idle_sleep_enter_deep_sleep(sleep_sec, wake_gpio);
+}
+
 static void fast_espnow_init_idle_sleep(void) {
     bool from_nvs = false;
     uint16_t timeout_s = rt_cfg_load_idle_sleep(IDLE_SLEEP_TIMEOUT_DEFAULT_S, &from_nvs);
@@ -368,6 +380,7 @@ static void fast_espnow_init_idle_sleep(void) {
     portEXIT_CRITICAL(&s_idle_sleep_mux);
     rt_cfg_console_set_sleep_hook(fast_espnow_on_sleep_cfg_changed);
     rt_cfg_console_set_sleep_usb_hook(fast_espnow_on_sleep_usb_changed);
+    rt_cfg_console_set_sleep_now_hook(fast_espnow_sleep_now_cb);
     if (timeout_s > 0U) {
         ESP_LOGI(TAG, "Idle deep sleep: timeout=%us (src=%s, wake=%s, listen=%us/usb=%us, sleep=%us, usb_inhibit=%s)",
                  (unsigned)timeout_s, from_nvs ? "nvs" : "default",
@@ -577,6 +590,8 @@ static void rcfg_worker_task(void *arg) {
 #endif
         remote_cfg_status_t st = REMOTE_CFG_STATUS_OK;
         bool will_reboot = false;
+        bool will_sleep_now = false;
+        uint16_t sleep_now_arg = 0U;
 
         fast_espnow_note_idle_activity(esp_timer_get_time());
 
@@ -628,6 +643,10 @@ static void rcfg_worker_task(void *arg) {
         } else if (req.op == (uint8_t)REMOTE_CFG_OP_REBOOT) {
             will_reboot = true;
             ESP_LOGI(TAG, "Remote cfg: reboot requested (will reboot after ACK)");
+        } else if (req.op == (uint8_t)REMOTE_CFG_OP_SLEEP_NOW) {
+            will_sleep_now = true;
+            sleep_now_arg = req.arg0;
+            ESP_LOGI(TAG, "Remote cfg: immediate deep sleep requested (arg=%u, will sleep after ACK)", (unsigned)req.arg0);
         } else if (req.op != (uint8_t)REMOTE_CFG_OP_SHOW) {
             st = REMOTE_CFG_STATUS_ERR_UNSUP;
         }
@@ -674,7 +693,7 @@ static void rcfg_worker_task(void *arg) {
             add_or_update_peer(src_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
             esp_now_send(src_mac, ack_wire, ack_len);
             vTaskDelay(pdMS_TO_TICKS(25));
-            if (paused_tx && !will_reboot) {
+            if (paused_tx && !will_reboot && !will_sleep_now) {
                 atomic_store_explicit(&s_rcfg_tx_busy, false, memory_order_release);
             }
         }
@@ -683,6 +702,12 @@ static void rcfg_worker_task(void *arg) {
             ESP_LOGI(TAG, "Remote cfg: rebooting now to apply changes...");
             vTaskDelay(pdMS_TO_TICKS(250));
             esp_restart();
+        }
+        if (will_sleep_now && st == REMOTE_CFG_STATUS_OK) {
+            uint32_t sec = idle_sleep_resolve_now_sec(sleep_now_arg, sleep_timeout_s);
+            ESP_LOGI(TAG, "Remote cfg: entering immediate deep sleep for %lus after ACK...", (unsigned long)sec);
+            vTaskDelay(pdMS_TO_TICKS(150));
+            fast_espnow_sleep_now_cb(sec);
         }
     }
 }
@@ -1129,6 +1154,7 @@ static void rx_ctrl_task(void *arg) {
                                    (s_rx.agreed_ch == FAST_ESPNOW_RENDEZVOUS_CH), TAG, "RX");
             s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
             s_rx.linked = true;
+            simd_ab_metrics_reset_session();
             fast_espnow_set_linked_peer(s_rx.peer_mac, true);
             (void)rt_cfg_save_last_peer_mac(s_rx.peer_mac);
             s_rx.last_rx_us = esp_timer_get_time();
@@ -1243,6 +1269,10 @@ static void rx_ctrl_task(void *arg) {
                          mbps, (unsigned long)(p - last_pkts), (unsigned long)(d - last_drops),
                          (unsigned long)(rc - last_recov),
                          s_rx.last_rssi, s_rx.last_nf, (unsigned long)s_rx.last_cwb);
+                static uint32_t s_rx_ab_cnt = 0;
+                if ((++s_rx_ab_cnt & 1U) == 0U) {
+                    simd_ab_metrics_log_esp(TAG, "BENCH_RX", mbps);
+                }
             } else {
                 ESP_LOGI(TAG, "RX [WAIT]: Listening for HELLO on Rendezvous Ch %d...", FAST_ESPNOW_RENDEZVOUS_CH);
                 fast_espnow_check_idle_sleep(rx_is_link_busy);
@@ -1311,6 +1341,7 @@ void fast_espnow_start_rx(void) {
     rcfg_ensure_worker_started(false);
     rt_cfg_console_set_remote_hook(fast_espnow_remote_cfg_cmd);
     fast_espnow_init_idle_sleep();
+    simd_ab_metrics_init();
     ESP_ERROR_CHECK(esp_now_register_recv_cb(rx_espnow_cb));
     BaseType_t rc_rx = xTaskCreate(rx_ctrl_task, "fast_rx_ctrl", 4096, NULL, 6, NULL);
     if (rc_rx != pdPASS) {
@@ -1640,6 +1671,8 @@ static void tx_main_task(void *arg) {
                      fec_adapt.allow_zero_m ? "on" : "off");
         }
 #endif
+
+        simd_ab_metrics_reset_session();
 
         /* STEP 4: Stream with Watermark + Adaptive MCS/BW + Zero-Drain Control RTT */
         vTaskPrioritySet(NULL, 20);
@@ -2167,6 +2200,11 @@ static void tx_main_task(void *arg) {
                                  (unsigned long)esum.probe_ok, (unsigned long)esum.probe_fail,
                                  obs.air_infl, link_obs_regime_name(obs.regime));
 
+                static uint32_t s_tx_ab_cnt = 0;
+                if ((++s_tx_ab_cnt & 3U) == 0U) {
+                    simd_ab_metrics_log_async(TAG, "BENCH_TX", disp_mbps);
+                }
+
                 epoch_us = now;
             }
         }
@@ -2208,6 +2246,7 @@ void fast_espnow_start_tx(const uint8_t peer_mac[6]) {
     rcfg_ensure_worker_started(true);
     rt_cfg_console_set_remote_hook(fast_espnow_remote_cfg_cmd);
     fast_espnow_init_idle_sleep();
+    simd_ab_metrics_init();
     ESP_ERROR_CHECK(esp_now_register_send_cb(tx_send_cb));
     BaseType_t rc_tx = xTaskCreate(tx_main_task, "fast_tx_main", 6144, NULL, 6, NULL);
     if (rc_tx != pdPASS) {
