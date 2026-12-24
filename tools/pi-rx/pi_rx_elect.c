@@ -3,6 +3,17 @@
 
 #include <string.h>
 
+static uint32_t s_instance_counter = 0U;
+
+static uint32_t mix32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7FEB352DU;
+    x ^= x >> 15;
+    x *= 0x846CA68BU;
+    x ^= x >> 16;
+    return (x == 0U) ? 1U : x;
+}
+
 static inline bool elect_rank_higher(uint8_t prio_a, uint8_t id_a,
                                      uint8_t prio_b, uint8_t id_b) {
     return (prio_a > prio_b) || (prio_a == prio_b && id_a < id_b);
@@ -25,7 +36,8 @@ static bool elect_existing_master_fresh(const pi_rx_elect_state_t *st,
 }
 
 size_t pi_rx_div_hb_encode(uint8_t *out, size_t out_cap, const pi_rx_div_hb_t *hb) {
-    if (!out || !hb || out_cap < sizeof(pi_rx_div_hb_t) || hb->node_id >= PI_RX_MAX_NODES) {
+    if (!out || !hb || out_cap < sizeof(pi_rx_div_hb_t) ||
+        hb->node_id >= PI_RX_MAX_NODES || hb->instance_id == 0U) {
         return 0U;
     }
     pi_rx_div_hb_t wire = *hb;
@@ -45,13 +57,29 @@ bool pi_rx_div_hb_decode(const uint8_t *pkt, size_t pkt_len, pi_rx_div_hb_t *hb_
     if (wire.magic != PI_RX_HB_MAGIC ||
         wire.version != PI_RX_HB_VERSION ||
         wire.node_id >= PI_RX_MAX_NODES ||
-        wire.role > (uint8_t)PI_RX_ROLE_MASTER) {
+        wire.role > (uint8_t)PI_RX_ROLE_MASTER ||
+        wire.rx_loss_x10 > 1000U ||
+        wire.reserved != 0U ||
+        wire.instance_id == 0U) {
         return false;
     }
     if ((wire.master_id != PI_RX_NODE_NONE && wire.master_id >= PI_RX_MAX_NODES) ||
         (wire.vice_id != PI_RX_NODE_NONE && wire.vice_id >= PI_RX_MAX_NODES) ||
         (wire.rf_leader_id != PI_RX_NODE_NONE && wire.rf_leader_id >= PI_RX_MAX_NODES)) {
         return false;
+    }
+    /* Semantic role/priority invariants */
+    if (wire.role == (uint8_t)PI_RX_ROLE_FORWARD) {
+        if (wire.agg_prio != 0U) return false;
+    } else if (wire.role == (uint8_t)PI_RX_ROLE_MASTER) {
+        if (wire.agg_prio == 0U ||
+            wire.master_id != wire.node_id ||
+            wire.vice_id == wire.node_id) {
+            return false;
+        }
+    } else {
+        /* BACKUP or VICE must be aggregator-eligible */
+        if (wire.agg_prio == 0U) return false;
     }
     *hb_out = wire;
     return true;
@@ -74,8 +102,13 @@ uint32_t pi_rx_elect_failover_timeout_ms(pi_rx_elect_role_t role, uint8_t agg_pr
     if (role == PI_RX_ROLE_VICE) {
         return PI_RX_HB_VICE_TIMEOUT_MS;
     }
+    /*
+     * Strictly monotonic across all (agg_prio in 1..255, node_id in 0..7):
+     * priority step = 8 ms > max node_id term (7 ms), so higher priority
+     * always times out strictly earlier with zero inversions or ties.
+     */
     return PI_RX_HB_VICE_TIMEOUT_MS + PI_RX_HB_BACKUP_GUARD_MS +
-           (uint32_t)(255U - agg_prio) * 2U + (uint32_t)node_id * 10U;
+           (uint32_t)(255U - agg_prio) * PI_RX_MAX_NODES + (uint32_t)node_id;
 }
 
 static void elect_fill_hb(pi_rx_elect_state_t *st, uint8_t extra_flags, pi_rx_div_hb_t *out) {
@@ -96,6 +129,7 @@ static void elect_fill_hb(pi_rx_elect_state_t *st, uint8_t extra_flags, pi_rx_di
     out->reserved     = 0U;
     out->epoch        = st->epoch;
     out->seq          = ++st->tx_seq;
+    out->instance_id  = st->instance_id;
 }
 
 static void elect_master_recompute(pi_rx_elect_state_t *st) {
@@ -177,7 +211,13 @@ void pi_rx_elect_init(pi_rx_elect_state_t *st,
                       uint32_t now_ms) {
     if (!st) return;
     memset(st, 0, sizeof(*st));
+    s_instance_counter++;
+    uint32_t seed = (s_instance_counter * 0x9E3779B9U) ^
+                    (now_ms * 0x85EBCA6BU) ^
+                    ((uint32_t)node_id * 0xC2B2AE35U) ^
+                    (uint32_t)((uintptr_t)st >> 3);
     st->node_id           = (node_id < PI_RX_MAX_NODES) ? node_id : 0U;
+    st->instance_id       = mix32(seed);
     st->agg_prio          = agg_prio;
     st->rf_tx_cap         = rf_tx_cap;
     st->non_preemptive    = non_preemptive;
@@ -192,15 +232,104 @@ void pi_rx_elect_init(pi_rx_elect_state_t *st,
     }
 }
 
+void pi_rx_elect_set_instance_id(pi_rx_elect_state_t *st, uint32_t instance_id) {
+    if (!st) return;
+    st->instance_id = (instance_id == 0U) ? 1U : instance_id;
+}
+
 void pi_rx_elect_set_local_rf(pi_rx_elect_state_t *st, int8_t rssi_dbm, uint16_t loss_x10) {
     if (!st) return;
     st->local_rssi_dbm = rssi_dbm;
     st->local_loss_x10 = (loss_x10 <= 1000U) ? loss_x10 : 1000U;
 }
 
-bool pi_rx_elect_on_hb(pi_rx_elect_state_t *st, const pi_rx_div_hb_t *hb, uint32_t now_ms) {
-    if (!st || !hb || hb->node_id >= PI_RX_MAX_NODES || hb->node_id == st->node_id) {
+static bool elect_handle_same_node_id(pi_rx_elect_state_t *st,
+                                      const pi_rx_div_hb_t *hb,
+                                      uint32_t now_ms) {
+    /* Distinguish our own multicast loopback from a second process colliding on node_id */
+    if (hb->instance_id == st->instance_id) {
         return false;
+    }
+
+    bool first_conflict = !st->dup_node_id_conflict;
+    pi_rx_elect_role_t prev_role = st->role;
+    st->dup_node_id_detected++;
+    st->dup_node_id_conflict = true;
+
+    /* Deterministically break permanent dual-MASTER on colliding node_id via (prio, instance_id) */
+    if (hb->role == (uint8_t)PI_RX_ROLE_MASTER &&
+        (hb->flags & PI_RX_HB_FLAG_HANDOFF) == 0U) {
+        bool peer_wins = (hb->agg_prio > st->agg_prio) ||
+                         (hb->agg_prio == st->agg_prio && hb->instance_id > st->instance_id);
+        if (st->role == PI_RX_ROLE_MASTER) {
+            st->split_brain_resolved++;
+            if (peer_wins) {
+                st->demotions++;
+                st->role              = PI_RX_ROLE_BACKUP;
+                st->master_id         = PI_RX_NODE_NONE;
+                st->vice_id           = PI_RX_NODE_NONE;
+                st->rf_leader_id      = PI_RX_NODE_NONE;
+                if (hb->epoch > st->epoch) st->epoch = hb->epoch;
+                st->last_master_hb_ms = now_ms;
+            } else if (hb->epoch > st->epoch) {
+                st->epoch = hb->epoch;
+            }
+        } else if (st->role == PI_RX_ROLE_VICE || st->role == PI_RX_ROLE_BACKUP) {
+            if (peer_wins) {
+                st->role              = PI_RX_ROLE_BACKUP;
+                st->master_id         = PI_RX_NODE_NONE;
+                st->vice_id           = PI_RX_NODE_NONE;
+                if (hb->epoch > st->epoch) st->epoch = hb->epoch;
+                st->last_master_hb_ms = now_ms;
+            }
+        }
+    }
+
+    return first_conflict || (st->role != prev_role);
+}
+
+bool pi_rx_elect_on_hb(pi_rx_elect_state_t *st, const pi_rx_div_hb_t *hb, uint32_t now_ms) {
+    if (!st || !hb || hb->node_id >= PI_RX_MAX_NODES || hb->instance_id == 0U) {
+        return false;
+    }
+    if (hb->node_id == st->node_id) {
+        return elect_handle_same_node_id(st, hb, now_ms);
+    }
+
+    pi_rx_elect_peer_t *p = &st->peers[hb->node_id];
+
+    /*
+     * Per-peer boot-instance & (epoch, seq) replay protection:
+     * 1. Block ANY frame (MASTER or replayed startup seq=1) from a handed-off instance
+     *    whose epoch is <= handoff_epoch.
+     * 2. If `hb->instance_id` differs from `p->instance_id`, this is a fresh process boot
+     *    (or a third-party duplicate node_id collision): reset per-instance sequence tracking
+     *    so losing the first post-reboot heartbeat (seq=1) never locks out the rebooted peer!
+     * 3. Within the same `instance_id`, enforce strict monotonic (epoch, seq) ordering.
+     */
+    if (p->handoff_active &&
+        hb->instance_id == p->handoff_instance_id &&
+        (int32_t)(hb->epoch - p->handoff_epoch) <= 0) {
+        st->stale_hb_dropped++;
+        return false;
+    }
+
+    if (p->has_instance && hb->instance_id != p->instance_id) {
+        if (p->alive &&
+            (uint32_t)(now_ms - p->last_seen_ms) < PI_RX_HB_PEER_INTV_MS &&
+            hb->seq > 3U) {
+            st->dup_peer_detected++;
+        }
+        p->has_seq        = false;
+        p->handoff_active = false;
+        p->instance_id    = hb->instance_id;
+    } else if (p->has_seq) {
+        int32_t ep_diff  = (int32_t)(hb->epoch - p->last_epoch);
+        int32_t seq_diff = (int32_t)(hb->seq - p->last_seq);
+        if (ep_diff < 0 || (ep_diff == 0 && seq_diff <= 0)) {
+            st->stale_hb_dropped++;
+            return false;
+        }
     }
 
     pi_rx_elect_role_t prev_role = st->role;
@@ -208,8 +337,10 @@ bool pi_rx_elect_on_hb(pi_rx_elect_state_t *st, const pi_rx_div_hb_t *hb, uint32
     uint8_t prev_vice   = st->vice_id;
     uint8_t prev_rf     = st->rf_leader_id;
 
-    pi_rx_elect_peer_t *p = &st->peers[hb->node_id];
     p->alive        = true;
+    p->has_seq      = true;
+    p->has_instance = true;
+    p->instance_id  = hb->instance_id;
     p->node_id      = hb->node_id;
     p->agg_prio     = hb->agg_prio;
     p->role         = hb->role;
@@ -218,68 +349,84 @@ bool pi_rx_elect_on_hb(pi_rx_elect_state_t *st, const pi_rx_div_hb_t *hb, uint32
     p->rx_loss_x10  = hb->rx_loss_x10;
     p->last_seen_ms = now_ms;
     p->last_epoch   = hb->epoch;
+    p->last_seq     = hb->seq;
 
     if (hb->role == (uint8_t)PI_RX_ROLE_MASTER) {
         if ((hb->flags & PI_RX_HB_FLAG_HANDOFF) != 0U) {
-            /* Graceful master shutdown: mark departed and promote VICE immediately */
-            p->alive = false;
-            if (st->master_id == hb->node_id) {
-                st->master_id = PI_RX_NODE_NONE;
-            }
-            if (st->agg_prio > 0U &&
-                (st->role == PI_RX_ROLE_VICE || hb->vice_id == st->node_id)) {
-                st->handoffs++;
-                elect_promote_to_master(st, hb->epoch);
-            } else if (st->role == PI_RX_ROLE_BACKUP) {
-                /* Start backup skew timer immediately in case no VICE is alive */
-                st->last_master_hb_ms = (now_ms >= PI_RX_HB_VICE_TIMEOUT_MS)
-                    ? (now_ms - PI_RX_HB_VICE_TIMEOUT_MS) : 0U;
-            }
-        } else if (st->role == PI_RX_ROLE_MASTER) {
-            /* Split-brain heal: deterministic winner is higher (agg_prio, -node_id) */
-            st->split_brain_resolved++;
-            if (elect_rank_higher(hb->agg_prio, hb->node_id, st->agg_prio, st->node_id)) {
-                st->demotions++;
-                st->master_id         = hb->node_id;
-                st->vice_id           = hb->vice_id;
-                st->rf_leader_id      = hb->rf_leader_id;
-                st->role              = (hb->vice_id == st->node_id)
-                                        ? PI_RX_ROLE_VICE : PI_RX_ROLE_BACKUP;
-                if (hb->epoch > st->epoch) st->epoch = hb->epoch;
-                st->last_master_hb_ms = now_ms;
-            } else {
-                if (hb->epoch > st->epoch) st->epoch = hb->epoch;
+            /* Graceful master shutdown: record handoff instance+epoch to block delayed/replayed HBs */
+            p->alive               = false;
+            p->handoff_active      = true;
+            p->handoff_instance_id = hb->instance_id;
+            p->handoff_epoch       = hb->epoch;
+
+            if (st->role == PI_RX_ROLE_MASTER) {
                 elect_master_recompute(st);
-            }
-        } else if (st->role == PI_RX_ROLE_FORWARD) {
-            if (!elect_existing_master_fresh(st, hb, now_ms)) {
-                if (st->master_id < PI_RX_MAX_NODES && st->master_id != hb->node_id &&
-                    (uint32_t)(now_ms - st->peers[st->master_id].last_seen_ms) >= PI_RX_HB_VICE_TIMEOUT_MS) {
-                    st->peers[st->master_id].alive = false;
+            } else if (st->master_id != hb->node_id) {
+                /* Stray HANDOFF from a node that is NOT our active master: ignore for failover */
+                st->stale_hb_dropped++;
+            } else {
+                st->master_id = PI_RX_NODE_NONE;
+                if (st->agg_prio > 0U &&
+                    (st->role == PI_RX_ROLE_VICE || hb->vice_id == st->node_id)) {
+                    st->handoffs++;
+                    elect_promote_to_master(st, hb->epoch);
+                } else if (st->role == PI_RX_ROLE_BACKUP) {
+                    /* Start backup skew timer immediately (wrap-safe even if now_ms < 300) */
+                    st->last_master_hb_ms = (uint32_t)(now_ms - PI_RX_HB_VICE_TIMEOUT_MS);
                 }
-                st->master_id         = hb->node_id;
-                st->vice_id           = hb->vice_id;
-                st->rf_leader_id      = hb->rf_leader_id;
-                if (hb->epoch > st->epoch) st->epoch = hb->epoch;
-                st->last_master_hb_ms = now_ms;
             }
         } else {
-            /* BACKUP or VICE receiving active MASTER HB */
-            if (!st->non_preemptive &&
-                elect_rank_higher(st->agg_prio, st->node_id, hb->agg_prio, hb->node_id)) {
-                elect_promote_to_master(st, hb->epoch);
-            } else if (!elect_existing_master_fresh(st, hb, now_ms)) {
-                if (st->master_id < PI_RX_MAX_NODES && st->master_id != hb->node_id &&
-                    (uint32_t)(now_ms - st->peers[st->master_id].last_seen_ms) >= PI_RX_HB_VICE_TIMEOUT_MS) {
-                    st->peers[st->master_id].alive = false;
+            if (p->handoff_active &&
+                (hb->instance_id != p->handoff_instance_id ||
+                 (int32_t)(hb->epoch - p->handoff_epoch) > 0)) {
+                p->handoff_active = false;
+            }
+            if (st->role == PI_RX_ROLE_MASTER) {
+                /* Split-brain heal: deterministic winner is higher (agg_prio, -node_id) */
+                st->split_brain_resolved++;
+                if (elect_rank_higher(hb->agg_prio, hb->node_id, st->agg_prio, st->node_id)) {
+                    st->demotions++;
+                    st->master_id         = hb->node_id;
+                    st->vice_id           = hb->vice_id;
+                    st->rf_leader_id      = hb->rf_leader_id;
+                    st->role              = (hb->vice_id == st->node_id)
+                                            ? PI_RX_ROLE_VICE : PI_RX_ROLE_BACKUP;
+                    if (hb->epoch > st->epoch) st->epoch = hb->epoch;
+                    st->last_master_hb_ms = now_ms;
+                } else {
+                    if (hb->epoch > st->epoch) st->epoch = hb->epoch;
+                    elect_master_recompute(st);
                 }
-                st->master_id         = hb->node_id;
-                st->vice_id           = hb->vice_id;
-                st->rf_leader_id      = hb->rf_leader_id;
-                if (hb->epoch > st->epoch) st->epoch = hb->epoch;
-                st->last_master_hb_ms = now_ms;
-                st->role              = (hb->vice_id == st->node_id)
-                                        ? PI_RX_ROLE_VICE : PI_RX_ROLE_BACKUP;
+            } else if (st->role == PI_RX_ROLE_FORWARD) {
+                if (!elect_existing_master_fresh(st, hb, now_ms)) {
+                    if (st->master_id < PI_RX_MAX_NODES && st->master_id != hb->node_id &&
+                        (uint32_t)(now_ms - st->peers[st->master_id].last_seen_ms) >= PI_RX_HB_VICE_TIMEOUT_MS) {
+                        st->peers[st->master_id].alive = false;
+                    }
+                    st->master_id         = hb->node_id;
+                    st->vice_id           = hb->vice_id;
+                    st->rf_leader_id      = hb->rf_leader_id;
+                    if (hb->epoch > st->epoch) st->epoch = hb->epoch;
+                    st->last_master_hb_ms = now_ms;
+                }
+            } else {
+                /* BACKUP or VICE receiving active MASTER HB */
+                if (!st->non_preemptive &&
+                    elect_rank_higher(st->agg_prio, st->node_id, hb->agg_prio, hb->node_id)) {
+                    elect_promote_to_master(st, hb->epoch);
+                } else if (!elect_existing_master_fresh(st, hb, now_ms)) {
+                    if (st->master_id < PI_RX_MAX_NODES && st->master_id != hb->node_id &&
+                        (uint32_t)(now_ms - st->peers[st->master_id].last_seen_ms) >= PI_RX_HB_VICE_TIMEOUT_MS) {
+                        st->peers[st->master_id].alive = false;
+                    }
+                    st->master_id         = hb->node_id;
+                    st->vice_id           = hb->vice_id;
+                    st->rf_leader_id      = hb->rf_leader_id;
+                    if (hb->epoch > st->epoch) st->epoch = hb->epoch;
+                    st->last_master_hb_ms = now_ms;
+                    st->role              = (hb->vice_id == st->node_id)
+                                            ? PI_RX_ROLE_VICE : PI_RX_ROLE_BACKUP;
+                }
             }
         }
     } else {

@@ -12,29 +12,34 @@ extern "C" {
 #endif
 
 /*
- * VRRP-style soft-state Aggregator Election + Warm Vice-Head ("DVHB") for 2..8 RX LAN.
+ * VRRP-style soft-state Aggregator Election + Warm Vice-Head ("DVHB" v2) for 2..8 RX LAN.
  *
  * Design:
  * - Zero quorum requirement: works cleanly from N=8 down to N=2 and N=1.
- * - Priority tiers (default): X390=200 > Radxa Zero 3W=150 > Pi 3A+=100 > Pi Zero 2 W=50;
+ * - Priority tiers (configured via --agg-prio; default 100 in elect mode, 0 in forward):
+ *   recommended X390=200 > Radxa Zero 3W=150 > Pi 3A+=100 > Pi Zero 2 W=50;
  *   0 = forward-only node (never becomes MASTER or VICE). Tie-break: lowest node_id.
  * - MASTER emits 100 ms DIV_HB multicast heartbeats and designates the highest-priority
  *   backup as warm VICE plus one TX-capable node as rf_leader_id (LBP-style).
  * - Non-preemptive (sticky) by default: a higher-priority node booting/rejoining enters
  *   as VICE rather than disrupting live FPV output.
  * - Fast deterministic failover: VICE promotes after 300 ms (3 missed heartbeats);
- *   other BACKUPs use deterministic skew (350 ms + (255 - prio)*2 + id*10) so double
- *   failures resolve without election collisions.
- * - Split-brain heal: dual MASTERs resolve immediately in favor of higher (agg_prio, -node_id).
+ *   other BACKUPs use strictly monotonic skew (350 ms + (255 - prio)*8 + node_id) so
+ *   higher priority strictly beats lower priority for every custom priority 1..255.
+ * - 32-bit non-zero per-process boot token (`instance_id`) in every 28-byte DIV_HB v2
+ *   packet solves both self-loopback / duplicate node_id detection and reboot recovery
+ *   even when the first post-reboot heartbeat (seq=1) is lost, while blocking replayed
+ *   heartbeats from a previously handed-off instance.
+ * - Note: DIV_HB is unauthenticated and intended for a trusted local LAN segment.
  */
 
 #define PI_RX_HB_MAGIC             0x44564842U /* "DVHB" */
-#define PI_RX_HB_VERSION           1U
+#define PI_RX_HB_VERSION           2U
 #define PI_RX_MCAST_GROUP_DEF      "239.255.57.1"
 #define PI_RX_HB_DEFAULT_PORT      5701
 #define PI_RX_NODE_NONE            0xFFU
 
-/* Default hardware priority tiers */
+/* Recommended hardware priority tiers (configured explicitly via --agg-prio) */
 #define PI_RX_PRIO_FORWARD_ONLY    0U
 #define PI_RX_PRIO_PI_ZERO2W       50U
 #define PI_RX_PRIO_PI_3APLUS       100U
@@ -63,7 +68,7 @@ typedef enum {
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;         /* PI_RX_HB_MAGIC ("DVHB") */
-    uint8_t  version;       /* PI_RX_HB_VERSION (1) */
+    uint8_t  version;       /* PI_RX_HB_VERSION (2) */
     uint8_t  node_id;       /* Sender node ID (0..PI_RX_MAX_NODES-1) */
     uint8_t  agg_prio;      /* 0=forward-only, 1..255=aggregator priority */
     uint8_t  role;          /* pi_rx_elect_role_t */
@@ -76,14 +81,18 @@ typedef struct __attribute__((packed)) {
     uint8_t  reserved;      /* 0 */
     uint32_t epoch;         /* Monotonic master election epoch */
     uint32_t seq;           /* Per-sender monotonic sequence number */
+    uint32_t instance_id;   /* Non-zero 32-bit per-process boot token (dup-ID & reboot tracking) */
 } pi_rx_div_hb_t;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(pi_rx_div_hb_t) == 24U, "pi_rx_div_hb_t must be 24B");
+_Static_assert(sizeof(pi_rx_div_hb_t) == 28U, "pi_rx_div_hb_t must be 28B");
 #endif
 
 typedef struct {
     bool     alive;
+    bool     has_seq;
+    bool     has_instance;
+    bool     handoff_active;
     uint8_t  node_id;
     uint8_t  agg_prio;
     uint8_t  role;
@@ -92,6 +101,10 @@ typedef struct {
     uint16_t rx_loss_x10;
     uint32_t last_seen_ms;
     uint32_t last_epoch;
+    uint32_t last_seq;
+    uint32_t instance_id;
+    uint32_t handoff_instance_id;
+    uint32_t handoff_epoch;
 } pi_rx_elect_peer_t;
 
 typedef struct {
@@ -99,6 +112,7 @@ typedef struct {
     uint8_t            agg_prio;
     bool               rf_tx_cap;
     bool               non_preemptive;
+    uint32_t           instance_id;
 
     pi_rx_elect_role_t role;
     uint8_t            master_id;
@@ -110,6 +124,7 @@ typedef struct {
     uint32_t           last_master_hb_ms;
     uint32_t           last_tx_hb_ms;
     bool               has_sent_hb;
+    bool               dup_node_id_conflict;
 
     int8_t             local_rssi_dbm;
     uint16_t           local_loss_x10;
@@ -118,21 +133,24 @@ typedef struct {
     uint32_t           demotions;
     uint32_t           split_brain_resolved;
     uint32_t           handoffs;
+    uint32_t           stale_hb_dropped;
+    uint32_t           dup_node_id_detected;
+    uint32_t           dup_peer_detected;
 
     pi_rx_elect_peer_t peers[PI_RX_MAX_NODES];
 } pi_rx_elect_state_t;
 
-/* Wire encode / decode for 24-byte DIV_HB datagrams. */
+/* Wire encode / decode for 28-byte DIV_HB v2 datagrams (with semantic role/prio validation). */
 size_t pi_rx_div_hb_encode(uint8_t *out, size_t out_cap, const pi_rx_div_hb_t *hb);
 bool   pi_rx_div_hb_decode(const uint8_t *pkt, size_t pkt_len, pi_rx_div_hb_t *hb_out);
 
 /* Human-readable role string ("FORWARD", "BACKUP", "VICE", "MASTER"). */
 const char *pi_rx_elect_role_name(pi_rx_elect_role_t role);
 
-/* Compute deterministic failover timeout (ms) for a given role/priority/node_id. */
+/* Compute strictly monotonic deterministic failover timeout (ms) for a given role/priority/node_id. */
 uint32_t pi_rx_elect_failover_timeout_ms(pi_rx_elect_role_t role, uint8_t agg_prio, uint8_t node_id);
 
-/* Initialize election state machine for local node. */
+/* Initialize election state machine for local node (auto-assigns a non-zero 32-bit instance_id). */
 void pi_rx_elect_init(pi_rx_elect_state_t *st,
                       uint8_t node_id,
                       uint8_t agg_prio,
@@ -140,12 +158,15 @@ void pi_rx_elect_init(pi_rx_elect_state_t *st,
                       bool non_preemptive,
                       uint32_t now_ms);
 
+/* Override local non-zero 32-bit per-process instance_id (0 is mapped to 1). */
+void pi_rx_elect_set_instance_id(pi_rx_elect_state_t *st, uint32_t instance_id);
+
 /* Update local RF telemetry reported in outgoing DIV_HB packets. */
 void pi_rx_elect_set_local_rf(pi_rx_elect_state_t *st, int8_t rssi_dbm, uint16_t loss_x10);
 
 /*
  * Process an incoming DIV_HB heartbeat from another node.
- * Returns true if local role, master_id, vice_id, or rf_leader_id changed.
+ * Returns true if local role, master_id, vice_id, rf_leader_id, or dup-ID conflict changed.
  */
 bool pi_rx_elect_on_hb(pi_rx_elect_state_t *st, const pi_rx_div_hb_t *hb, uint32_t now_ms);
 

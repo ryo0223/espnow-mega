@@ -33,11 +33,46 @@ uint32_t pi_rx_crc32(const uint8_t *data, size_t len) {
     return ~crc;
 }
 
-static bool mac_is_nonzero(const uint8_t mac[6]) {
+static bool mac_is_unicast(const uint8_t mac[6]) {
+    if (!mac || (mac[0] & 0x01U) != 0U) return false;
     for (int i = 0; i < 6; i++) {
         if (mac[i] != 0U) return true;
     }
     return false;
+}
+
+static bool mac_is_blocked(const pi_rx_state_t *st, const uint8_t mac[6]) {
+    if (!st || !mac_is_unicast(mac)) return false;
+    for (uint8_t i = 0U; i < st->blocked_mac_cnt; i++) {
+        if (memcmp(st->blocked_macs[i], mac, 6U) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mac_block_add(pi_rx_state_t *st, const uint8_t mac[6]) {
+    if (!st || !mac_is_unicast(mac) || mac_is_blocked(st, mac)) return;
+    if (st->blocked_mac_cnt < PI_RX_BLOCKED_MACS_MAX) {
+        memcpy(st->blocked_macs[st->blocked_mac_cnt], mac, 6U);
+        st->blocked_mac_cnt++;
+    } else {
+        memcpy(st->blocked_macs[st->blocked_mac_next], mac, 6U);
+        st->blocked_mac_next = (uint8_t)((st->blocked_mac_next + 1U) % PI_RX_BLOCKED_MACS_MAX);
+    }
+}
+
+static void mac_block_remove(pi_rx_state_t *st, const uint8_t mac[6]) {
+    if (!st || !mac_is_unicast(mac)) return;
+    for (uint8_t i = 0U; i < st->blocked_mac_cnt; i++) {
+        if (memcmp(st->blocked_macs[i], mac, 6U) == 0) {
+            if (i + 1U < st->blocked_mac_cnt) {
+                memcpy(st->blocked_macs[i], st->blocked_macs[st->blocked_mac_cnt - 1U], 6U);
+            }
+            st->blocked_mac_cnt--;
+            return;
+        }
+    }
 }
 
 static size_t align_up(size_t off, size_t align) {
@@ -240,6 +275,10 @@ bool pi_rx_parse_beacon(const uint8_t *payload, size_t len, pi_rx_beacon_t *out)
         (b.version != PI_RX_BCAST_BEACON_VER1 && b.version != PI_RX_BCAST_BEACON_VER2)) {
         return false;
     }
+    if (b.version == PI_RX_BCAST_BEACON_VER2 &&
+        len < sizeof(pi_rx_beacon_t) + PI_RX_BCAST_AUTH_TRAILER) {
+        return false; /* Truncated v2 authenticated beacon envelope */
+    }
     uint32_t expect_crc = pi_rx_crc32((const uint8_t *)&b, offsetof(pi_rx_beacon_t, crc32));
     if (b.crc32 != expect_crc) {
         return false;
@@ -252,6 +291,40 @@ bool pi_rx_parse_beacon(const uint8_t *payload, size_t len, pi_rx_beacon_t *out)
         return false;
     }
     *out = b;
+    return true;
+}
+
+bool pi_rx_beacon_matches_filter(const pi_rx_state_t *st, const pi_rx_beacon_t *bcn) {
+    if (!st || !bcn) return false;
+    if (!st->filter.enabled) return true;
+    if (st->filter.group_id != 0U && bcn->group_id != st->filter.group_id) {
+        return false;
+    }
+    if (st->filter.stream_id != 0U && bcn->stream_id != st->filter.stream_id) {
+        return false;
+    }
+    return true;
+}
+
+bool pi_rx_feed_beacon(pi_rx_state_t *st, const uint8_t src_mac[6],
+                       const uint8_t *payload, size_t len,
+                       pi_rx_beacon_t *out) {
+    if (!st || !payload) return false;
+    pi_rx_beacon_t bcn;
+    if (!pi_rx_parse_beacon(payload, len, &bcn)) {
+        return false;
+    }
+    if (!pi_rx_beacon_matches_filter(st, &bcn)) {
+        st->filtered_out++;
+        mac_block_add(st, src_mac);
+        return false;
+    }
+    mac_block_remove(st, src_mac);
+    st->beacons_rx++;
+    st->channel = bcn.channel;
+    st->bw      = bcn.bw;
+    st->pace_us = bcn.pace_us;
+    if (out) *out = bcn;
     return true;
 }
 
@@ -390,7 +463,7 @@ static void finalize_slot_stats(pi_rx_state_t *st, pi_rx_frame_slot_t *slot) {
     }
 }
 
-static void reset_slot(pi_rx_frame_slot_t *slot, const pi_rx_fvi2_hdr_t *h) {
+static void reset_slot(pi_rx_frame_slot_t *slot, const pi_rx_fvi2_hdr_t *h, const uint8_t src_mac[6]) {
     memset(slot, 0, sizeof(*slot));
     slot->in_use       = true;
     slot->frame_id     = h->frame_id;
@@ -399,35 +472,85 @@ static void reset_slot(pi_rx_frame_slot_t *slot, const pi_rx_fvi2_hdr_t *h) {
     slot->total_chunks = h->total_chunks;
     slot->fec_k        = h->fec_k;
     slot->fec_m        = h->fec_m;
+    slot->group_tag    = h->reserved;
+    if (mac_is_unicast(src_mac)) {
+        memcpy(slot->src_mac, src_mac, 6U);
+        slot->has_src_mac = true;
+    }
 }
 
-static pi_rx_frame_slot_t *find_or_alloc_frame_slot(pi_rx_state_t *st, const pi_rx_fvi2_hdr_t *h) {
-    /* 1. Existing slot match */
+static bool slot_metadata_matches(const pi_rx_frame_slot_t *slot,
+                                  const pi_rx_fvi2_hdr_t *h,
+                                  const uint8_t src_mac[6]) {
+    if (slot->frame_len != h->frame_len ||
+        slot->total_chunks != h->total_chunks ||
+        slot->fec_k != h->fec_k ||
+        slot->fec_m != h->fec_m ||
+        slot->group_tag != h->reserved) {
+        return false;
+    }
+    if (slot->has_src_mac && mac_is_unicast(src_mac) &&
+        memcmp(slot->src_mac, src_mac, 6U) != 0) {
+        return false;
+    }
+    return true;
+}
+
+static pi_rx_frame_slot_t *find_or_alloc_frame_slot(pi_rx_state_t *st,
+                                                    const pi_rx_fvi2_hdr_t *h,
+                                                    const uint8_t src_mac[6]) {
+    /* 1. Existing slot match (verify metadata consistency to prevent cross-stream corruption) */
     for (uint8_t i = 0U; i < PI_RX_FRAME_SLOTS; i++) {
         if (st->slots[i].in_use && st->slots[i].frame_id == h->frame_id) {
+            if (!slot_metadata_matches(&st->slots[i], h, src_mac)) {
+                st->malformed_packets++;
+                return NULL;
+            }
+            st->resync_streak = 0U;
             return &st->slots[i];
         }
     }
 
-    /* 2. Reject packets older than the 2-frame sliding window (using wrap-safe signed diff) */
+    /* 2. Reject packets older than the 2-frame sliding window, with TX-reboot auto-resync */
     if (st->has_frame_id) {
         int32_t diff = (int32_t)(h->frame_id - st->newest_frame_id);
         if (diff <= -(int32_t)PI_RX_FRAME_SLOTS) {
             st->late_packets++;
+            if (st->resync_streak == 0U ||
+                (int32_t)(h->frame_id - st->resync_anchor_id) < 0 ||
+                (int32_t)(h->frame_id - st->resync_anchor_id) > 4) {
+                st->resync_anchor_id = h->frame_id;
+                st->resync_streak = 1U;
+            } else {
+                st->resync_streak++;
+            }
+            if (st->resync_streak >= PI_RX_RESYNC_THRESHOLD) {
+                /* TX reboot / frame_id reset detected: flush stale window and re-anchor */
+                pi_rx_flush(st);
+                st->has_frame_id      = true;
+                st->newest_frame_id   = h->frame_id;
+                st->has_emitted_frame = false;
+                st->resync_streak     = 0U;
+                st->stream_resyncs++;
+                reset_slot(&st->slots[0], h, src_mac);
+                return &st->slots[0];
+            }
             return NULL;
         }
+        st->resync_streak = 0U;
         if (diff > 0) {
             st->newest_frame_id = h->frame_id;
         }
     } else {
-        st->has_frame_id = true;
+        st->has_frame_id    = true;
         st->newest_frame_id = h->frame_id;
+        st->resync_streak   = 0U;
     }
 
     /* 3. Prefer an unused slot */
     for (uint8_t i = 0U; i < PI_RX_FRAME_SLOTS; i++) {
         if (!st->slots[i].in_use) {
-            reset_slot(&st->slots[i], h);
+            reset_slot(&st->slots[i], h, src_mac);
             return &st->slots[i];
         }
     }
@@ -440,7 +563,7 @@ static pi_rx_frame_slot_t *find_or_alloc_frame_slot(pi_rx_state_t *st, const pi_
         }
     }
     finalize_slot_stats(st, &st->slots[oldest]);
-    reset_slot(&st->slots[oldest], h);
+    reset_slot(&st->slots[oldest], h, src_mac);
     return &st->slots[oldest];
 }
 
@@ -505,6 +628,40 @@ static void try_fec_recover_block(pi_rx_state_t *st, pi_rx_frame_slot_t *slot,
     }
 }
 
+static bool fvi2_header_valid(const pi_rx_fvi2_hdr_t *h, size_t clen) {
+    if (h->magic != PI_RX_FVI2_MAGIC ||
+        h->frame_len == 0U || h->frame_len > PI_RX_MAX_FRAME_BYTES ||
+        h->total_chunks == 0U || h->total_chunks > PI_RX_MAX_CHUNKS ||
+        h->fec_k > PI_RX_FEC_MAX_K ||
+        (h->fec_k > 0U && h->fec_k < 4U) ||
+        h->fec_m > PI_RX_FEC_MAX_M ||
+        clen > PI_RX_CHUNK_PAYLOAD_MAX) {
+        return false;
+    }
+    uint16_t expect_chunks = (uint16_t)((h->frame_len + PI_RX_CHUNK_PAYLOAD_MAX - 1U) / PI_RX_CHUNK_PAYLOAD_MAX);
+    if (h->total_chunks != expect_chunks) {
+        return false;
+    }
+    bool is_parity = (h->flags & PI_RX_VID_FLAG_PARITY) != 0U;
+    if (is_parity) {
+        if (clen != PI_RX_CHUNK_PAYLOAD_MAX || h->fec_k == 0U || h->fec_m == 0U) {
+            return false;
+        }
+    } else {
+        if (h->chunk_idx >= h->total_chunks) {
+            return false;
+        }
+        size_t off = (size_t)h->chunk_idx * PI_RX_CHUNK_PAYLOAD_MAX;
+        size_t expect_len = (h->chunk_idx + 1U < h->total_chunks)
+            ? PI_RX_CHUNK_PAYLOAD_MAX
+            : ((size_t)h->frame_len - off);
+        if (clen != expect_len) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool pi_rx_feed_fvi2_from_node(pi_rx_state_t *st,
                                uint8_t rx_node_id,
                                int8_t rssi_dbm,
@@ -518,28 +675,30 @@ bool pi_rx_feed_fvi2_from_node(pi_rx_state_t *st,
 
     pi_rx_fvi2_hdr_t h;
     memcpy(&h, payload, sizeof(h));
-    if (h.magic != PI_RX_FVI2_MAGIC ||
-        h.frame_len == 0U || h.frame_len > PI_RX_MAX_FRAME_BYTES ||
-        h.total_chunks == 0U || h.total_chunks > PI_RX_MAX_CHUNKS ||
-        h.fec_k > PI_RX_FEC_MAX_K ||
-        h.fec_m > PI_RX_FEC_MAX_M) {
-        return false;
-    }
     size_t clen = len - sizeof(pi_rx_fvi2_hdr_t);
-    if (clen > PI_RX_CHUNK_PAYLOAD_MAX) {
+    if (!fvi2_header_valid(&h, clen)) {
+        if (h.magic == PI_RX_FVI2_MAGIC) {
+            st->malformed_packets++;
+        }
         return false;
     }
 
-    /* Group tag check matches bcast_chunk_group_matches() (low 8 bits in FVI2.reserved) */
-    if (st->filter.enabled && st->filter.group_id != 0U) {
-        uint8_t expect_tag = (uint8_t)(st->filter.group_id & 0xFFU);
-        if (h.reserved != expect_tag) {
+    /* Group tag check (low 8 bits in FVI2.reserved) + beacon-blocked TX MAC stream filter */
+    if (st->filter.enabled) {
+        if (st->filter.group_id != 0U) {
+            uint8_t expect_tag = (uint8_t)(st->filter.group_id & 0xFFU);
+            if (h.reserved != expect_tag) {
+                st->filtered_out++;
+                return false;
+            }
+        }
+        if (mac_is_blocked(st, src_mac)) {
             st->filtered_out++;
             return false;
         }
     }
 
-    if (src_mac && mac_is_nonzero(src_mac) && (src_mac[0] & 0x01U) == 0U) {
+    if (mac_is_unicast(src_mac)) {
         memcpy(st->src_mac, src_mac, 6U);
         st->has_peer_mac = true;
     }
@@ -551,7 +710,7 @@ bool pi_rx_feed_fvi2_from_node(pi_rx_state_t *st,
     }
     ns->pkts_rx++;
 
-    pi_rx_frame_slot_t *slot = find_or_alloc_frame_slot(st, &h);
+    pi_rx_frame_slot_t *slot = find_or_alloc_frame_slot(st, &h, src_mac);
     if (!slot) {
         return false;
     }
@@ -561,9 +720,6 @@ bool pi_rx_feed_fvi2_from_node(pi_rx_state_t *st,
     bool is_parity = (h.flags & PI_RX_VID_FLAG_PARITY) != 0U;
 
     if (is_parity) {
-        if (clen != PI_RX_CHUNK_PAYLOAD_MAX || slot->fec_k == 0U) {
-            return false;
-        }
         uint16_t block_id = (uint16_t)(h.chunk_idx >> 2);
         bool is_rs4 = (h.flags & PI_RX_VID_FLAG_RS4) != 0U;
         uint8_t pidx = is_rs4
@@ -571,6 +727,7 @@ bool pi_rx_feed_fvi2_from_node(pi_rx_state_t *st,
             : ((h.flags & PI_RX_VID_FLAG_PARITY_P1) ? 1U : 0U);
         uint8_t max_p = is_rs4 ? PI_RX_FEC_MAX_M : FEC_RS2_MAX_M;
         if (block_id >= PI_RX_MAX_FEC_BLOCKS || pidx >= max_p) {
+            st->malformed_packets++;
             return false;
         }
         pi_rx_fec_slot_t *fs = &slot->fec[block_id];
@@ -588,7 +745,7 @@ bool pi_rx_feed_fvi2_from_node(pi_rx_state_t *st,
         }
         memcpy(fs->parity[pidx], body, PI_RX_CHUNK_PAYLOAD_MAX);
         try_fec_recover_block(st, slot, block_id, rx_node_id);
-    } else if (h.chunk_idx < slot->total_chunks) {
+    } else {
         slot->data_seen_mask[h.chunk_idx] |= node_bit;
         if (bitmap_get(slot->raw_bitmap, h.chunk_idx)) {
             ns->data_dup++;
@@ -618,8 +775,6 @@ bool pi_rx_feed_fvi2_from_node(pi_rx_state_t *st,
                 try_fec_recover_block(st, slot, block_id, rx_node_id);
             }
         }
-    } else {
-        return false;
     }
 
     if (!slot->complete && slot->got_chunks >= slot->total_chunks) {
@@ -645,6 +800,18 @@ bool pi_rx_feed_fvi2(pi_rx_state_t *st, const uint8_t src_mac[6],
     return pi_rx_feed_fvi2_from_node(st, 0U, 0, src_mac, payload, len, completed_out);
 }
 
+bool pi_rx_accept_output_frame(pi_rx_state_t *st, uint32_t frame_id) {
+    if (!st) return false;
+    if (st->has_emitted_frame &&
+        (int32_t)(frame_id - st->last_emitted_frame_id) <= 0) {
+        st->frames_stale_dropped++;
+        return false;
+    }
+    st->has_emitted_frame     = true;
+    st->last_emitted_frame_id = frame_id;
+    return true;
+}
+
 void pi_rx_flush(pi_rx_state_t *st) {
     if (!st) return;
     for (uint8_t i = 0U; i < PI_RX_FRAME_SLOTS; i++) {
@@ -664,4 +831,60 @@ void pi_rx_reset_window_stats(pi_rx_state_t *st) {
     st->filtered_out = 0U;
     st->late_packets = 0U;
     st->max_loss_run = 0U;
+}
+
+void pi_rx_rf_loss_init(pi_rx_rf_loss_tracker_t *tr) {
+    if (!tr) return;
+    memset(tr, 0, sizeof(*tr));
+}
+
+static void rf_loss_commit_current(pi_rx_rf_loss_tracker_t *tr) {
+    if (!tr->has_frame || tr->cur_total_chunks == 0U) return;
+    uint16_t lost = (tr->cur_total_chunks > tr->cur_raw_chunks)
+        ? (uint16_t)(tr->cur_total_chunks - tr->cur_raw_chunks) : 0U;
+    tr->win_ok   += tr->cur_raw_chunks;
+    tr->win_lost += lost;
+    uint32_t tot = tr->win_ok + tr->win_lost;
+    if (tot > 0U) {
+        tr->loss_x10 = (uint16_t)(((uint64_t)tr->win_lost * 1000ULL) / tot);
+    }
+    /* Keep rolling responsiveness (~30 frames) */
+    if (tot >= 512U) {
+        tr->win_ok   >>= 1;
+        tr->win_lost >>= 1;
+    }
+}
+
+void pi_rx_rf_loss_observe(pi_rx_rf_loss_tracker_t *tr,
+                           const uint8_t *payload, size_t len,
+                           uint16_t group_id, bool filter_enabled) {
+    if (!tr || !payload || len < sizeof(pi_rx_fvi2_hdr_t)) return;
+    pi_rx_fvi2_hdr_t h;
+    memcpy(&h, payload, sizeof(h));
+    size_t clen = len - sizeof(pi_rx_fvi2_hdr_t);
+    if (!fvi2_header_valid(&h, clen)) return;
+    if ((h.flags & PI_RX_VID_FLAG_PARITY) != 0U) return;
+    if (filter_enabled && group_id != 0U && h.reserved != (uint8_t)(group_id & 0xFFU)) {
+        return;
+    }
+
+    if (!tr->has_frame || h.frame_id != tr->cur_frame_id) {
+        if (tr->has_frame) {
+            rf_loss_commit_current(tr);
+        }
+        tr->has_frame        = true;
+        tr->cur_frame_id     = h.frame_id;
+        tr->cur_total_chunks = h.total_chunks;
+        tr->cur_raw_chunks   = 0U;
+        memset(tr->cur_bitmap, 0, sizeof(tr->cur_bitmap));
+    }
+    if (h.chunk_idx < tr->cur_total_chunks && !bitmap_get(tr->cur_bitmap, h.chunk_idx)) {
+        bitmap_set(tr->cur_bitmap, h.chunk_idx);
+        tr->cur_raw_chunks++;
+    }
+}
+
+uint16_t pi_rx_rf_loss_get_x10(const pi_rx_rf_loss_tracker_t *tr) {
+    if (!tr) return 0U;
+    return tr->loss_x10;
 }

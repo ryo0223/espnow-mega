@@ -108,6 +108,24 @@ static size_t make_fvi2_parity_pkt(uint8_t *out, uint32_t frame_id,
     return sizeof(h) + PI_RX_CHUNK_PAYLOAD_MAX;
 }
 
+static void make_beacon(pi_rx_beacon_t *bcn, uint8_t version,
+                        uint16_t group_id, uint16_t stream_id, uint32_t seq) {
+    memset(bcn, 0, sizeof(*bcn));
+    bcn->magic     = PI_RX_BCAST_BEACON_MAGIC;
+    bcn->version   = version;
+    bcn->group_id  = group_id;
+    bcn->stream_id = stream_id;
+    bcn->channel   = 13U;
+    bcn->bw        = PI_RX_BW_HT20;
+    bcn->rung      = 7U;
+    bcn->fec_k     = 8U;
+    bcn->fec_m     = 2U;
+    bcn->fec_d     = 2U;
+    bcn->pace_us   = 220U;
+    bcn->seq       = seq;
+    bcn->crc32     = pi_rx_crc32((const uint8_t *)bcn, offsetof(pi_rx_beacon_t, crc32));
+}
+
 static void encode_block_rs(const uint8_t *frame_buf, uint32_t frame_len,
                             uint16_t blk_start, uint16_t blk_len,
                             uint8_t fec_m, bool is_rs4,
@@ -165,42 +183,58 @@ static void test_radiotap_and_espnow_v1_v2_extract(void) {
     assert(memcmp(extracted, v2_pl, 512U) == 0);
 }
 
-static void test_beacon_and_group_filter(void) {
+static void test_beacon_and_group_stream_filter(void) {
     pi_rx_beacon_t bcn;
-    memset(&bcn, 0, sizeof(bcn));
-    bcn.magic     = PI_RX_BCAST_BEACON_MAGIC;
-    bcn.version   = PI_RX_BCAST_BEACON_VER1;
-    bcn.group_id  = 1U;
-    bcn.stream_id = 1U;
-    bcn.channel   = 13U;
-    bcn.bw        = PI_RX_BW_HT20;
-    bcn.rung      = 7U;
-    bcn.fec_k     = 8U;
-    bcn.fec_m     = 2U;
-    bcn.fec_d     = 2U;
-    bcn.pace_us   = 220U;
-    bcn.seq       = 42U;
-    bcn.crc32     = pi_rx_crc32((const uint8_t *)&bcn, offsetof(pi_rx_beacon_t, crc32));
+    make_beacon(&bcn, PI_RX_BCAST_BEACON_VER1, 1U, 1U, 42U);
 
     pi_rx_beacon_t parsed;
     assert(pi_rx_parse_beacon((const uint8_t *)&bcn, sizeof(bcn), &parsed));
     assert(parsed.channel == 13U && parsed.bw == PI_RX_BW_HT20 && parsed.seq == 42U);
 
+    /* v2 authenticated beacon requires full 52B envelope (28B + 24B auth trailer) */
+    pi_rx_beacon_t bcn_v2;
+    make_beacon(&bcn_v2, PI_RX_BCAST_BEACON_VER2, 1U, 1U, 43U);
+    assert(!pi_rx_parse_beacon((const uint8_t *)&bcn_v2, sizeof(bcn_v2), &parsed));
+    uint8_t bcn_v2_full[sizeof(pi_rx_beacon_t) + PI_RX_BCAST_AUTH_TRAILER];
+    memset(bcn_v2_full, 0xAB, sizeof(bcn_v2_full));
+    memcpy(bcn_v2_full, &bcn_v2, sizeof(bcn_v2));
+    assert(pi_rx_parse_beacon(bcn_v2_full, sizeof(bcn_v2_full), &parsed));
+    assert(parsed.version == PI_RX_BCAST_BEACON_VER2 && parsed.seq == 43U);
+
     /* Corrupt CRC must fail */
     bcn.crc32 ^= 1U;
     assert(!pi_rx_parse_beacon((const uint8_t *)&bcn, sizeof(bcn), &parsed));
 
-    /* Group tag filtering on FVI2 chunks */
+    /* Group tag + stream_id MAC blocking filter via pi_rx_feed_beacon() */
     pi_rx_init(&g_st, 1U, 1U, true);
     uint8_t frame[3000];
     memset(frame, 0x5A, sizeof(frame));
     uint8_t pkt[PI_RX_ESPNOW_MAX_PAYLOAD];
-    uint8_t src[6] = { 0x24, 0x6F, 0x28, 0x11, 0x22, 0x33 };
+    uint8_t good_mac[6]  = { 0x24, 0x6F, 0x28, 0x11, 0x22, 0x33 };
+    uint8_t other_mac[6] = { 0x24, 0x6F, 0x28, 0x99, 0x88, 0x77 };
     const pi_rx_frame_slot_t *done = NULL;
 
-    size_t n = make_fvi2_data_pkt(pkt, 1U, frame, sizeof(frame), 0U, 3U, 8U, 2U, 2U /* wrong group */);
-    assert(!pi_rx_feed_fvi2(&g_st, src, pkt, n, &done));
+    /* Wrong group tag in FVI2.reserved */
+    size_t n = make_fvi2_data_pkt(pkt, 1U, frame, sizeof(frame), 0U, 3U, 8U, 2U, 2U);
+    assert(!pi_rx_feed_fvi2(&g_st, good_mac, pkt, n, &done));
     assert(g_st.filtered_out == 1U);
+
+    /* Beacon from other_mac with matching group=1 but wrong stream_id=2 blocks other_mac */
+    pi_rx_beacon_t wrong_stream;
+    make_beacon(&wrong_stream, PI_RX_BCAST_BEACON_VER1, 1U, 2U, 1U);
+    assert(!pi_rx_feed_beacon(&g_st, other_mac, (const uint8_t *)&wrong_stream, sizeof(wrong_stream), &parsed));
+    assert(g_st.filtered_out == 2U && g_st.beacons_rx == 0U);
+
+    /* Subsequent FVI2 chunks from other_mac (even with group tag 1) are blocked */
+    n = make_fvi2_data_pkt(pkt, 1U, frame, sizeof(frame), 0U, 3U, 8U, 2U, 1U);
+    assert(!pi_rx_feed_fvi2(&g_st, other_mac, pkt, n, &done));
+    assert(g_st.filtered_out == 3U);
+
+    /* Matching beacon from good_mac passes and updates state */
+    pi_rx_beacon_t good_bcn;
+    make_beacon(&good_bcn, PI_RX_BCAST_BEACON_VER1, 1U, 1U, 5U);
+    assert(pi_rx_feed_beacon(&g_st, good_mac, (const uint8_t *)&good_bcn, sizeof(good_bcn), &parsed));
+    assert(g_st.beacons_rx == 1U);
 }
 
 static void test_div1_udp_wire_roundtrip(void) {
@@ -301,10 +335,7 @@ static void test_macro_diversity_union_merged_rs_and_skew(void) {
     assert(done != NULL && done->frame_id == 100U && done->fec_recovered == 0U);
     assert(memcmp(done->buf, orig, frame_len) == 0);
 
-    /* Scenario B (Frame 101): Merged RS decode across RX0 + RX1!
-     * RX0 gets data {0..4} + p0 (3 missing, 1 parity -> unrecoverable alone).
-     * RX1 gets data {5}    + p1 (7 missing, 1 parity -> unrecoverable alone).
-     * Chunks {6,7} lost at BOTH nodes -> merged stream has {0..5} + {p0,p1} -> Cauchy RS recovers {6,7}! */
+    /* Scenario B (Frame 101): Merged RS decode across RX0 + RX1 */
     for (uint16_t ci = 0U; ci < 5U; ci++) {
         size_t n = make_fvi2_data_pkt(pkt, 101U, orig, frame_len, ci, 8U, 8U, 2U, 1U);
         assert(!pi_rx_feed_fvi2_from_node(&g_st, 0U, -56, src, pkt, n, &done));
@@ -312,14 +343,12 @@ static void test_macro_diversity_union_merged_rs_and_skew(void) {
     size_t n = make_fvi2_parity_pkt(pkt, 101U, frame_len, 8U, 0U, 0U, 8U, 2U, true, 1U, parity[0]);
     assert(!pi_rx_feed_fvi2_from_node(&g_st, 0U, -56, src, pkt, n, &done));
 
-    /* Inter-RX skew test: RX0 also sends chunk 0 of Frame 102 BEFORE RX1 finishes Frame 101!
-     * Frame 100 gets evicted/finalized cleanly while Frame 101 stays open in the 2-slot window. */
+    /* Inter-RX skew: RX0 starts Frame 102 before RX1 finishes Frame 101 */
     n = make_fvi2_data_pkt(pkt, 102U, orig, frame_len, 0U, 8U, 8U, 2U, 1U);
     assert(!pi_rx_feed_fvi2_from_node(&g_st, 0U, -54, src, pkt, n, &done));
-    assert(g_st.frames_diversity_saved == 1U); /* Frame 100 finalized */
+    assert(g_st.frames_diversity_saved == 1U);
     assert(g_st.nodes[0].exclusive_chunks == 4U && g_st.nodes[1].exclusive_chunks == 4U);
 
-    /* Now RX1 delivers chunk 5 and parity p1 of Frame 101 -> triggers merged RS recovery! */
     n = make_fvi2_data_pkt(pkt, 101U, orig, frame_len, 5U, 8U, 8U, 2U, 1U);
     assert(!pi_rx_feed_fvi2_from_node(&g_st, 1U, -61, src, pkt, n, &done));
     n = make_fvi2_parity_pkt(pkt, 101U, frame_len, 8U, 0U, 1U, 8U, 2U, true, 1U, parity[1]);
@@ -328,22 +357,21 @@ static void test_macro_diversity_union_merged_rs_and_skew(void) {
     assert(memcmp(done->buf, orig, frame_len) == 0);
     assert(g_st.nodes[1].fec_triggered == 2U);
 
-    /* Scenario C (Frame 102): Both RX0 and RX1 receive ALL chunks (dedup + solo stats) */
+    /* Scenario C (Frame 102): Both RX0 and RX1 receive ALL chunks */
     for (uint16_t ci = 1U; ci < 8U; ci++) {
         n = make_fvi2_data_pkt(pkt, 102U, orig, frame_len, ci, 8U, 8U, 2U, 1U);
         bool fin = pi_rx_feed_fvi2_from_node(&g_st, 0U, -54, src, pkt, n, &done);
         assert(fin == (ci == 7U));
     }
-    /* RX1 delivers duplicates of Frame 102 after completion -> no re-delivery, counted as dup + solo */
     for (uint16_t ci = 0U; ci < 8U; ci++) {
         n = make_fvi2_data_pkt(pkt, 102U, orig, frame_len, ci, 8U, 8U, 2U, 1U);
         assert(!pi_rx_feed_fvi2_from_node(&g_st, 1U, -60, src, pkt, n, &done));
     }
 
-    /* Scenario D: Late packet older than 2-frame window is rejected */
+    /* Scenario D: Single isolated late packet older than 2-frame window is rejected */
     n = make_fvi2_data_pkt(pkt, 99U, orig, frame_len, 0U, 8U, 8U, 2U, 1U);
     assert(!pi_rx_feed_fvi2_from_node(&g_st, 2U, -70, src, pkt, n, &done));
-    assert(g_st.late_packets == 1U);
+    assert(g_st.late_packets == 1U && g_st.stream_resyncs == 0U);
 
     /* Scenario E: Frame 103 missing chunks 1..3 (loss_run=3), flushed incomplete */
     n = make_fvi2_data_pkt(pkt, 103U, orig, frame_len, 0U, 8U, 8U, 2U, 1U);
@@ -353,23 +381,146 @@ static void test_macro_diversity_union_merged_rs_and_skew(void) {
 
     pi_rx_flush(&g_st);
 
-    /* Final assertions across all scenarios */
-    assert(g_st.frames_ok == 3U);              /* Frames 100, 101, 102 */
-    assert(g_st.frames_drop == 1U);            /* Frame 103 */
-    assert(g_st.frames_diversity_saved == 2U); /* Frames 100 & 101 only (NOT 102!) */
-    assert(g_st.nodes[0].solo_decodable_frames == 1U); /* Frame 102 */
-    assert(g_st.nodes[1].solo_decodable_frames == 1U); /* Frame 102 */
+    assert(g_st.frames_ok == 3U);
+    assert(g_st.frames_drop == 1U);
+    assert(g_st.frames_diversity_saved == 2U);
+    assert(g_st.nodes[0].solo_decodable_frames == 1U);
+    assert(g_st.nodes[1].solo_decodable_frames == 1U);
     assert(g_st.nodes[1].data_dup == 8U && g_st.chunks_dup == 8U);
     assert(g_st.fec_recovered == 2U);
-    assert(g_st.max_loss_run >= 3U);           /* Frame 103 had missing run 1..3 and 5..7 */
+    assert(g_st.max_loss_run >= 3U);
+}
+
+static void test_ooo_completion_monotonic_gate_and_tx_reboot_resync(void) {
+    const uint32_t frame_len = 2U * PI_RX_CHUNK_PAYLOAD_MAX;
+    static uint8_t orig[2U * PI_RX_CHUNK_PAYLOAD_MAX];
+    for (uint32_t i = 0U; i < frame_len; i++) orig[i] = (uint8_t)((i * 13U + 5U) & 0xFFU);
+
+    pi_rx_init(&g_st, 1U, 1U, true);
+    uint8_t src[6] = { 0x24, 0x6F, 0x28, 0xAA, 0xBB, 0xCC };
+    uint8_t pkt[PI_RX_ESPNOW_MAX_PAYLOAD];
+    const pi_rx_frame_slot_t *done = NULL;
+
+    /* 1. Frame 1000 starts (chunk 0), then Frame 1001 completes FIRST */
+    size_t n = make_fvi2_data_pkt(pkt, 1000U, orig, frame_len, 0U, 2U, 0U, 0U, 1U);
+    assert(!pi_rx_feed_fvi2(&g_st, src, pkt, n, &done));
+
+    n = make_fvi2_data_pkt(pkt, 1001U, orig, frame_len, 0U, 2U, 0U, 0U, 1U);
+    assert(!pi_rx_feed_fvi2(&g_st, src, pkt, n, &done));
+    n = make_fvi2_data_pkt(pkt, 1001U, orig, frame_len, 1U, 2U, 0U, 0U, 1U);
+    assert(pi_rx_feed_fvi2(&g_st, src, pkt, n, &done) && done->frame_id == 1001U);
+    assert(pi_rx_accept_output_frame(&g_st, done->frame_id));
+    assert(g_st.frames_stale_dropped == 0U);
+
+    /* Now late chunk 1 of Frame 1000 completes Frame 1000 out-of-order -> MUST be dropped by gate */
+    n = make_fvi2_data_pkt(pkt, 1000U, orig, frame_len, 1U, 2U, 0U, 0U, 1U);
+    assert(pi_rx_feed_fvi2(&g_st, src, pkt, n, &done) && done->frame_id == 1000U);
+    assert(!pi_rx_accept_output_frame(&g_st, done->frame_id));
+    assert(g_st.frames_stale_dropped == 1U);
+
+    /* 2. TX reboot resets frame_id from 1001 back to 1: clustered packets trigger auto-resync */
+    /* First 3 packets (frames 1..2) are counted late while streak builds; 4th triggers resync */
+    n = make_fvi2_data_pkt(pkt, 1U, orig, frame_len, 0U, 2U, 0U, 0U, 1U);
+    assert(!pi_rx_feed_fvi2(&g_st, src, pkt, n, &done));
+    n = make_fvi2_data_pkt(pkt, 1U, orig, frame_len, 1U, 2U, 0U, 0U, 1U);
+    assert(!pi_rx_feed_fvi2(&g_st, src, pkt, n, &done));
+    n = make_fvi2_data_pkt(pkt, 2U, orig, frame_len, 0U, 2U, 0U, 0U, 1U);
+    assert(!pi_rx_feed_fvi2(&g_st, src, pkt, n, &done));
+    assert(g_st.stream_resyncs == 0U);
+
+    n = make_fvi2_data_pkt(pkt, 2U, orig, frame_len, 1U, 2U, 0U, 0U, 1U);
+    assert(!pi_rx_feed_fvi2(&g_st, src, pkt, n, &done));
+    assert(g_st.stream_resyncs == 1U && g_st.newest_frame_id == 2U);
+
+    /* Frame 3 now completes normally and passes monotonic output gate! */
+    n = make_fvi2_data_pkt(pkt, 3U, orig, frame_len, 0U, 2U, 0U, 0U, 1U);
+    assert(!pi_rx_feed_fvi2(&g_st, src, pkt, n, &done));
+    n = make_fvi2_data_pkt(pkt, 3U, orig, frame_len, 1U, 2U, 0U, 0U, 1U);
+    assert(pi_rx_feed_fvi2(&g_st, src, pkt, n, &done) && done->frame_id == 3U);
+    assert(pi_rx_accept_output_frame(&g_st, done->frame_id));
+}
+
+static void test_malformed_fvi2_and_slot_metadata_consistency(void) {
+    const uint32_t frame_len = 2U * PI_RX_CHUNK_PAYLOAD_MAX;
+    static uint8_t orig[2U * PI_RX_CHUNK_PAYLOAD_MAX];
+    memset(orig, 0x33, sizeof(orig));
+
+    pi_rx_init(&g_st, 0U, 0U, false);
+    uint8_t mac_a[6] = { 0x24, 0x6F, 0x28, 0x01, 0x01, 0x01 };
+    uint8_t mac_b[6] = { 0x24, 0x6F, 0x28, 0x02, 0x02, 0x02 };
+    uint8_t pkt[PI_RX_ESPNOW_MAX_PAYLOAD];
+    const pi_rx_frame_slot_t *done = NULL;
+
+    /* 1. Inconsistent total_chunks vs frame_len rejected */
+    size_t n = make_fvi2_data_pkt(pkt, 10U, orig, frame_len, 0U, 5U /* wrong */, 0U, 0U, 1U);
+    assert(!pi_rx_feed_fvi2(&g_st, mac_a, pkt, n, &done));
+    assert(g_st.malformed_packets == 1U);
+
+    /* 2. Truncated non-final chunk rejected */
+    n = make_fvi2_data_pkt(pkt, 10U, orig, frame_len, 0U, 2U, 0U, 0U, 1U);
+    assert(!pi_rx_feed_fvi2(&g_st, mac_a, pkt, n - 10U, &done));
+    assert(g_st.malformed_packets == 2U);
+
+    /* 3. Valid chunk 0 opens slot 10 for mac_a, frame_len=2892, group_tag=1 */
+    assert(!pi_rx_feed_fvi2(&g_st, mac_a, pkt, n, &done));
+
+    /* 4. Conflicting chunk 1 from different TX MAC (mac_b) MUST NOT merge into slot 10 */
+    size_t n1 = make_fvi2_data_pkt(pkt, 10U, orig, frame_len, 1U, 2U, 0U, 0U, 1U);
+    assert(!pi_rx_feed_fvi2(&g_st, mac_b, pkt, n1, &done));
+    assert(g_st.malformed_packets == 3U);
+
+    /* 5. Conflicting group_tag or frame_len on same frame_id rejected */
+    size_t n_bad_grp = make_fvi2_data_pkt(pkt, 10U, orig, frame_len, 1U, 2U, 0U, 0U, 2U);
+    assert(!pi_rx_feed_fvi2(&g_st, mac_a, pkt, n_bad_grp, &done));
+    assert(g_st.malformed_packets == 4U);
+
+    /* 6. Genuine matching chunk 1 from mac_a completes Frame 10 cleanly */
+    n1 = make_fvi2_data_pkt(pkt, 10U, orig, frame_len, 1U, 2U, 0U, 0U, 1U);
+    assert(pi_rx_feed_fvi2(&g_st, mac_a, pkt, n1, &done) && done->frame_id == 10U);
+}
+
+static void test_rf_loss_tracker_for_forward_only_nodes(void) {
+    const uint32_t frame_len = 4U * PI_RX_CHUNK_PAYLOAD_MAX;
+    static uint8_t orig[4U * PI_RX_CHUNK_PAYLOAD_MAX];
+    memset(orig, 0x77, sizeof(orig));
+    uint8_t pkt[PI_RX_ESPNOW_MAX_PAYLOAD];
+
+    pi_rx_rf_loss_tracker_t tr;
+    pi_rx_rf_loss_init(&tr);
+    assert(pi_rx_rf_loss_get_x10(&tr) == 0U);
+
+    /* Frame 1: receive 3 of 4 chunks (25% loss), plus duplicate chunk 0 ignored */
+    for (uint16_t ci = 0U; ci < 3U; ci++) {
+        size_t n = make_fvi2_data_pkt(pkt, 1U, orig, frame_len, ci, 4U, 0U, 0U, 1U);
+        pi_rx_rf_loss_observe(&tr, pkt, n, 1U, true);
+    }
+    size_t ndup = make_fvi2_data_pkt(pkt, 1U, orig, frame_len, 0U, 4U, 0U, 0U, 1U);
+    pi_rx_rf_loss_observe(&tr, pkt, ndup, 1U, true);
+
+    /* Frame 2 starts -> commits Frame 1 (1/4 = 25.0% -> 250 x10) */
+    size_t n2 = make_fvi2_data_pkt(pkt, 2U, orig, frame_len, 0U, 4U, 0U, 0U, 1U);
+    pi_rx_rf_loss_observe(&tr, pkt, n2, 1U, true);
+    assert(pi_rx_rf_loss_get_x10(&tr) == 250U);
+
+    /* Frame 2 gets all 4 chunks, Frame 3 commits Frame 2 -> 1/8 = 12.5% -> 125 x10 */
+    for (uint16_t ci = 1U; ci < 4U; ci++) {
+        size_t n = make_fvi2_data_pkt(pkt, 2U, orig, frame_len, ci, 4U, 0U, 0U, 1U);
+        pi_rx_rf_loss_observe(&tr, pkt, n, 1U, true);
+    }
+    size_t n3 = make_fvi2_data_pkt(pkt, 3U, orig, frame_len, 0U, 4U, 0U, 0U, 1U);
+    pi_rx_rf_loss_observe(&tr, pkt, n3, 1U, true);
+    assert(pi_rx_rf_loss_get_x10(&tr) == 125U);
 }
 
 int main(void) {
     test_radiotap_and_espnow_v1_v2_extract();
-    test_beacon_and_group_filter();
+    test_beacon_and_group_stream_filter();
     test_div1_udp_wire_roundtrip();
     test_single_rx_cauchy_rs4_and_legacy_rs2();
     test_macro_diversity_union_merged_rs_and_skew();
+    test_ooo_completion_monotonic_gate_and_tx_reboot_resync();
+    test_malformed_fvi2_and_slot_metadata_consistency();
+    test_rf_loss_tracker_for_forward_only_nodes();
     printf("ALL PI_RX CORE & MACRO-DIVERSITY TESTS PASSED\n");
     return 0;
 }

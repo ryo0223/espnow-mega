@@ -16,6 +16,7 @@ extern "C" {
 #define PI_RX_BCAST_BEACON_MAGIC  0x42435354U /* "BCST" (BCAST_BEACON_MAGIC) */
 #define PI_RX_BCAST_BEACON_VER1   1U
 #define PI_RX_BCAST_BEACON_VER2   2U
+#define PI_RX_BCAST_AUTH_TRAILER  24U         /* 8B nonce + 16B HMAC-SHA256 tag */
 
 #define PI_RX_BW_HT20             1U          /* BCAST_BW_HT20 */
 #define PI_RX_BW_HT40             2U          /* BCAST_BW_HT40 */
@@ -37,6 +38,8 @@ extern "C" {
 /* Fragment-level macro-diversity settings */
 #define PI_RX_FRAME_SLOTS         2U          /* 2-frame sliding window tolerates inter-RX skew */
 #define PI_RX_MAX_NODES           8U          /* Up to 8 independent RX nodes (bitmask 0..7) */
+#define PI_RX_RESYNC_THRESHOLD    4U          /* Consecutive clustered backward packets to trigger TX-reboot resync */
+#define PI_RX_BLOCKED_MACS_MAX    4U          /* Cache of TX MACs advertising non-matching group/stream beacons */
 
 /* UDP chunk-forwarding envelope ("DIV1") sent from RX forwarder nodes to aggregator hub */
 #define PI_RX_DIV_MAGIC           0x44495631U /* "DIV1" */
@@ -58,7 +61,7 @@ typedef struct __attribute__((packed)) {
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;            /* PI_RX_BCAST_BEACON_MAGIC ("BCST") */
-    uint8_t  version;          /* 1 (plain) or 2 (auth trailer follows) */
+    uint8_t  version;          /* 1 (plain) or 2 (24B mega_auth trailer follows) */
     uint8_t  flags;            /* BCAST_BEACON_FLAG_* */
     uint16_t group_id;         /* Broadcast group ID (1..65535) */
     uint16_t stream_id;        /* Stream ID (1=video) */
@@ -109,6 +112,9 @@ typedef struct {
     bool     in_use;
     bool     complete;
     bool     stats_finalized;
+    bool     has_src_mac;
+    uint8_t  src_mac[6];
+    uint8_t  group_tag;        /* FVI2.reserved low-8-bit group tag */
     uint32_t frame_id;
     uint32_t frame_len;
     uint32_t tx_ts_ms;
@@ -145,6 +151,10 @@ typedef struct {
     bool     has_peer_mac;
     bool     has_frame_id;
     uint32_t newest_frame_id;
+    uint32_t resync_anchor_id;
+    uint8_t  resync_streak;
+    bool     has_emitted_frame;
+    uint32_t last_emitted_frame_id;
     uint8_t  channel;
     uint8_t  bw;
     uint16_t pace_us;
@@ -152,6 +162,9 @@ typedef struct {
     uint32_t frames_ok;
     uint32_t frames_drop;
     uint32_t frames_diversity_saved; /* Completed frames NO single RX node could decode alone */
+    uint32_t frames_stale_dropped;   /* Out-of-order completed frames suppressed by monotonic output gate */
+    uint32_t stream_resyncs;         /* TX reboot / frame_id reset stream resyncs */
+    uint32_t malformed_packets;      /* Inconsistent FVI2 header / slot metadata mismatches */
     uint32_t chunks_ok;              /* Merged unique on-air data chunks */
     uint32_t chunks_lost;            /* Merged missing on-air data chunks (before FEC) */
     uint32_t chunks_dup;             /* Duplicate data + parity chunks suppressed by dedup bitmap */
@@ -159,10 +172,25 @@ typedef struct {
     uint32_t filtered_out;
     uint32_t late_packets;           /* Packets older than the 2-frame sliding window */
     uint8_t  max_loss_run;
+    uint8_t  blocked_macs[PI_RX_BLOCKED_MACS_MAX][6];
+    uint8_t  blocked_mac_cnt;
+    uint8_t  blocked_mac_next;
     pi_rx_group_filter_t filter;
     pi_rx_node_stats_t   nodes[PI_RX_MAX_NODES];
     pi_rx_frame_slot_t   slots[PI_RX_FRAME_SLOTS];
 } pi_rx_state_t;
+
+/* Lightweight (~48 B) per-radio local RF chunk-loss tracker (used by forward-only & hybrid RX nodes) */
+typedef struct {
+    bool     has_frame;
+    uint32_t cur_frame_id;
+    uint16_t cur_total_chunks;
+    uint16_t cur_raw_chunks;
+    uint8_t  cur_bitmap[(PI_RX_MAX_CHUNKS + 7U) / 8U];
+    uint32_t win_ok;
+    uint32_t win_lost;
+    uint16_t loss_x10;
+} pi_rx_rf_loss_tracker_t;
 
 /* Pure-C IEEE 802.3 CRC-32 helper (matches bcast_beacon_crc32 / espnow_ota_crc32). */
 uint32_t pi_rx_crc32(const uint8_t *data, size_t len);
@@ -191,8 +219,21 @@ bool pi_rx_div_decode(const uint8_t *pkt, size_t pkt_len,
 /* Initialize macro-diversity RX state (note: struct is ~550 KB; allocate static or on heap). */
 void pi_rx_init(pi_rx_state_t *st, uint16_t group_id, uint16_t stream_id, bool filter_enabled);
 
-/* Parse & CRC-validate a BCST v1/v2 broadcast beacon. */
+/* Parse & CRC-validate a BCST v1/v2 broadcast beacon (v2 requires full 52 B length). */
 bool pi_rx_parse_beacon(const uint8_t *payload, size_t len, pi_rx_beacon_t *out);
+
+/* Return true if `bcn` matches `st->filter` (group_id and stream_id; 0 = wildcard). */
+bool pi_rx_beacon_matches_filter(const pi_rx_state_t *st, const pi_rx_beacon_t *bcn);
+
+/*
+ * Parse, filter, and apply a BCST beacon to `st`.
+ * - Beacons failing group_id/stream_id filter increment `st->filtered_out` and add `src_mac`
+ *   to `st->blocked_macs` so FVI2 chunks from that non-matching stream TX are also filtered out.
+ * - Matching beacons unblock `src_mac`, update `st->channel`/`bw`/`pace_us`/`beacons_rx`, and return true.
+ */
+bool pi_rx_feed_beacon(pi_rx_state_t *st, const uint8_t src_mac[6],
+                       const uint8_t *payload, size_t len,
+                       pi_rx_beacon_t *out);
 
 /*
  * Feed one FVI2 data or parity chunk from `rx_node_id` (0..PI_RX_MAX_NODES-1) into the
@@ -212,11 +253,25 @@ bool pi_rx_feed_fvi2(pi_rx_state_t *st, const uint8_t src_mac[6],
                      const uint8_t *payload, size_t len,
                      const pi_rx_frame_slot_t **completed_out);
 
+/*
+ * Monotonic output gate for completed frames (handles 2-frame window out-of-order completion
+ * and `--latest-only`): returns true and advances `last_emitted_frame_id` iff `frame_id` is
+ * strictly newer; returns false and increments `st->frames_stale_dropped` for late older frames.
+ */
+bool pi_rx_accept_output_frame(pi_rx_state_t *st, uint32_t frame_id);
+
 /* Finalize per-RX contribution / diversity-saved stats for any open frame slots in the window. */
 void pi_rx_flush(pi_rx_state_t *st);
 
 /* Reset rolling window loss/duplicate/FEC counters (keeps cumulative frame & node totals). */
 void pi_rx_reset_window_stats(pi_rx_state_t *st);
+
+/* Per-radio local RF chunk-loss tracker (feeds accurate rx_loss_x10 into DIV_HB on all modes). */
+void     pi_rx_rf_loss_init(pi_rx_rf_loss_tracker_t *tr);
+void     pi_rx_rf_loss_observe(pi_rx_rf_loss_tracker_t *tr,
+                               const uint8_t *payload, size_t len,
+                               uint16_t group_id, bool filter_enabled);
+uint16_t pi_rx_rf_loss_get_x10(const pi_rx_rf_loss_tracker_t *tr);
 
 #ifdef __cplusplus
 }
