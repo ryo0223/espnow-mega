@@ -1,6 +1,6 @@
 # espnow-mega Wire Protocol & Link Adaptation Specification (v2)
 
-This document defines the wire formats, intra-frame Forward Error Correction (FEC), adaptive MCS / bandwidth control, adaptive TX pacing, and latency telemetry used by `espnow-mega` across `esp32-p2p-bench`, `espnow-live-video`, and host tooling.
+This document defines the wire formats, intra-frame Forward Error Correction (FEC), adaptive MCS / bandwidth control, adaptive TX pacing, remote configuration, wireless OTA, MoQ-Now Lite broadcast object transport, and latency telemetry used by `espnow-mega` across `esp32-p2p-bench`, `espnow-live-video`, `examples/still-photo-test`, `espnow-mega-unified`, and host tooling.
 
 All multi-byte integer fields are **little-endian** and packed without padding (`__attribute__((packed))`).
 
@@ -120,7 +120,7 @@ Header size: **24 bytes** (`VID_CHUNK_PAYLOAD_MAX = 1470 - 24 = 1446` bytes).
 
 ### 4.1 Systematic GF(2^8) Cauchy RS(K, M) Block FEC (`M <= 4`, Interleave `D = 2`)
 
-`fec_rs2.h` / `fec_rs2.c` implements both legacy `RS(K, 2)` (`FEC_RS2_MAX_M = 2`) and general systematic Cauchy `RS(K, M)` over `GF(2^8)` (`0x11D`) up to **`FEC_RS_MAX_K = 16`, `FEC_RS_MAX_M = 4`** (`VID_FLAG_RS4`, `pidx = chunk_idx & 0x3`), with inter-block interleaving depth **`D = 2`** (recovering up to `2*M` consecutive burst drops; adaptive `fec_adapt` scales between `RS(12, 1) D=1` / bypass and `RS(8, 4) D=2`).
+`fec_rs2.h` / `fec_rs2.c` implements both legacy `RS(K, 2)` (`FEC_RS2_MAX_M = 2`) and general systematic Cauchy `RS(K, M)` over `GF(2^8)` (`0x11D`) up to **`FEC_RS_MAX_K = 16`, `FEC_RS_MAX_M = 4`** (`VID_FLAG_RS4`, `pidx = chunk_idx & 0x3`), with inter-block interleaving depth **`D = 2`** (recovering up to `2*M` consecutive burst drops; adaptive `fec_adapt` scales between `RS(12, 1) D=1` / bypass and `RS(8, 4) D=2`). All vector XOR and `GF(2^8)` multiply-accumulate inner loops dispatch through `mega_vec` (`esp32s3_pie` 128-bit SIMD assembly on ESP32-S3 unless `CONFIG_ESPNOW_MEGA_SIMD_FORCE_C=y`; portable 4-bit nibble-LUT `c_opt` on ESP32-C6 and host), preserving bit-exact wire compatibility.
 
 For legacy `RS(K, 2)` (`VID_FLAG_RS4 = 0`), each video frame's `total_chunks` data chunks are partitioned into contiguous blocks of at most `K` chunks (`K` configurable `4..12`; RX supports up to `FEC_RS2_MAX_K = 16`). For a block containing $k \le K$ data packets $D_0, \dots, D_{k-1}$ (zero-padded to `VID_CHUNK_PAYLOAD_MAX` for parity calculation):
 
@@ -180,7 +180,7 @@ Header size: **24 bytes** sent from the ESP32-C6 RX bridge to `viewer.py` (which
 
 Evaluated every **500 ms** epoch using a rolling time window for latency percentiles (**3.0 s** / up to `30` samples at `10 Hz` in `esp32-p2p-bench`, requiring `n >= 20` valid samples before RTT gating acts; **2.0 s** / `>= 8` frames in `espnow-live-video`). Initial handshake rate selection starts immediately at `HT40 MCS7S` (`>= 50 dB`) or `HT40 MCS5` (`44..49 dB`) at near-range, while mid-range links (`HELLO SNR < 44 dB`) cap startup at `HT20 MCS2` (`QPSK 3/4`, `19.5 Mbps`) to prevent multi-epoch startup collapse and re-handshake loops, and TX/RX link watchdogs allow **4.0 s** (`8` epochs) so transient rate step-downs never trigger premature re-handshakes:
 
-- **Goodput-regression probe guard (Minstrel-HT, `esp32-p2p-bench`)**: Because 802.11 MAC HW retries can mask 70–80% per-attempt FER as `PER = 0%` while halving actual throughput (e.g., `MCS2 10.5 Mbps -> MCS3 5.5 Mbps`), `rate_ctrl_step` compares probe-epoch `goodput_mbps` against `pre_probe_mbps`. If probe goodput drops below `90%` of pre-probe goodput (even at `PER = 0%`), it immediately reverts 1 rung and applies exponential probe cooldown (`8 -> 16 -> 32` epochs = `4 -> 8 -> 16 s`).
+- **Goodput-regression probe guard (Minstrel-HT, `esp32-p2p-bench`)**: Because 802.11 MAC HW retries can mask 70–80% per-attempt FER as `PER = 0%` while halving actual throughput (e.g., `MCS2 10.5 Mbps -> MCS3 5.5 Mbps`), `rate_ctrl_step` compares probe-epoch `goodput_mbps` against `pre_probe_mbps`. If probe goodput drops below `90%` of pre-probe goodput (even at `PER = 0%`), it immediately reverts 1 rung and applies exponential probe cooldown (`8 -> 16 -> 32` epochs = `4 -> 8 -> 16 s`). On non-saturated video links (`espnow-live-video`), `vid_adapt_rate_ctrl_goodput_mbps()` passes `goodput_mbps` to `rate_ctrl_step_ex()` only when congestion/loss occurs (`stale_drops > 0 || per_pct >= 2.0f`) and passes `0.0f` when clean so constant-bitrate 720p30 traffic (~5 Mbps) does not trigger false down-probes.
 - **Fast-Down (PER-driven)**: Step down immediately (1 rung, or 2 rungs on severe loss) if:
   - Epoch data PER `>= 15%` (1-rung drop; `>= 35%` drops 2 rungs only from high 64-QAM rungs `prev >= 5` so `MCS2` never skips `MCS1` to land on `MCS0`), OR
   - **Corroborated Control RTT bloat** (`esp32-p2p-bench`, when RTT gating is active and `n >= 20`): `PER >= 10%` **AND** rolling 2.0 s `ctrl_rtt_p95_us > 5 * ctrl_rtt_ref_us` (queue-aware ref = `high_wm * pkt_us + 2000 µs`), OR
@@ -191,11 +191,12 @@ Evaluated every **500 ms** epoch using a rolling time window for latency percent
   - At least `4` consecutive clean epochs (`2.0 s`) have elapsed with data PER `< 2%`, AND
   - Effective SNR exceeds `next_rung.min_snr_db + 3 dB` (hysteresis margin).
   - Control RTT (`ctrl_rtt_p95_us`) and video `rx_reasm_p95_ms` are **never** required to pass for `SLOW_UP`, because stepping up to a faster MCS directly shrinks per-packet air time and TX AC_BE FIFO queue latency (preventing low-MCS deadlocks such as `HT20 MCS0`).
-- **HT40 <-> HT20 Switching & Initial HT20 Session Cap**:
+- **HT40 <-> HT20 Switching & Video HT40 Alignment**:
   - Initial `agreed_bw` is always derived directly from `rate_ctrl_rung_is_ht40(agreed_rung)` so `agreed_bw` and `agreed_rung` never disagree.
   - **Probe-failure fast revert & exponential backoff**: If the single epoch immediately following `SLOW_UP` / `BW_UP` fails (`PER >= 15%`, corroborated `rtt_bloat`, or `snr_below`), TX reverts **only 1 rung** back to the known-good rung (never `-2` overshoot to `MCS0`), restores pre-probe OLLA (`olla_cdb`, clamped to `-10 dB` floor) so the failed probe does not poison the healthy rung, and applies per-rung exponential probe cooldown (`8 -> 16 -> 32` epochs = `4s -> 8s -> 16s`; cleared as soon as the target rung survives its first probe epoch). Mid-stream rung changes call `esp_now_set_peer_rate_config()` directly without `esp_now_mod_peer()`.
   - **Initial HT40 session** (`agreed_bw == WIFI_BW_HT40`, initial SNR `>= 35 dB`): because an 802.11n HT40 RX listens on both its primary 20 MHz channel and the combined 40 MHz channel, TX keeps its interface at `WIFI_BW_HT40` and switches per-peer `phymode` (`HT40 <-> HT20`) via `esp_now_set_peer_rate_config()` without mid-stream radio reconfiguration glitches, stepping down (`BW_HT20_DOWN`) on genuine loss and back up (`BW_HT40_UP`) once clean.
-  - **Initial HT20 session** (`agreed_bw == WIFI_BW_HT20`, initial SNR `< 44 dB` (starting at `HT20 MCS0..MCS2`), e.g. 5 m ceramic-antenna links at `24–30 dB` HELLO SNR): both TX and RX configure narrow 20 MHz bandwidth (+3 dB RX noise-floor margin and adjacent-channel interference rejection). TX caps `max_rung = 7` (`RATE_CTRL_MAX_HT20_RUNG`, `HT20 MCS7L`) and `BW_HT40_UP` is intentionally unreachable for the lifetime of that session (promoting to HT40 requires a re-handshake).
+  - **Video HT40 promotion (`espnow-live-video`):** Video TX sets `allow_ht40 = true` and C6 Video RX configures `WIFI_BW_HT40` with `chan_select_ht40_secondary(s_agreed_ch, true)` on channel hop so links starting at HT20 (initial SNR `< 32 dB`) can promote cleanly to HT40 via `RATE_ACT_BW_UP` without RX bandwidth mismatch.
+  - **Initial HT20 session (`esp32-p2p-bench`)** (`agreed_bw == WIFI_BW_HT20`, initial SNR `< 44 dB` (starting at `HT20 MCS0..MCS2`), e.g. 5 m ceramic-antenna links at `24–30 dB` HELLO SNR): both TX and RX configure narrow 20 MHz bandwidth (+3 dB RX noise-floor margin and adjacent-channel interference rejection). TX caps `max_rung = 7` (`RATE_CTRL_MAX_HT20_RUNG`, `HT20 MCS7L`) and `BW_HT40_UP` is intentionally unreachable for the lifetime of that session (promoting to HT40 requires a re-handshake).
 
 ## 7. Video Adaptive TX Pacing, Stale-Frame Drop & Dynamic Quality
 
@@ -221,7 +222,7 @@ Evaluated every **500 ms** epoch using a rolling time window for latency percent
   - `VGA` (`VID_TIER_VGA`): `2×2` binned `640×480` (`HTS=2300`, `min VTS=783`, up to ~`33.3 FPS`).
   - `target_fps` (`5..60`, or `0`=`auto` tier max) adjusts `VTS = clamp(round(sysclk / (HTS * fps)), min_vts, 16380)` and clamps 50/60 Hz max exposure (`0x3A02`/`0x3A14`) to `VTS - 4` with night-mode disabled (`set_aec2(0)`).
 - **OV3660 colour & noise tuning (`tune_ov3660_color`):** Enables AWB (`wb_mode=3` Office), `saturation=4`, `contrast=1`, `sharpness=0`, `denoise=5`, `bpc`/`wpc`/`raw_gma`/`lenc`, applies direct SDE chroma boost (`0x5001 |= 0x80`, `0x5580 |= 0x06`, `0x5588 &= ~0x40`, `SATU=0x58`, `SATV=0x48`), and writes `0x3A18/0x3A19 = 0x0080` (`8.0×`) directly to work around `esp32-camera`'s `ov3660.c` `set_gainceiling()` enum-value bug (`GAINCEILING_8X=2` → `0.125×`).
-- **Optional test-only diagnostics (default `n`):** `CONFIG_VIDEO_TX_TIMING_DIAG` emits `vid_diag_pkt_t` (`VID_MSG_DIAG = 5`, `24 B`, `cap_avg/max_x10`, `tx_avg/max_x10`, `frames_epoch`, `stale_epoch`, `avg_frame_bytes`, `rung`, `fec_m`) every 500 ms; `CONFIG_VIDEO_RX_NULL_SINK` bypasses USB JPEG output on C6 RX and prints 1 s ASCII stats.
+- **Optional test-only diagnostics (default `n`):** `CONFIG_VIDEO_TX_TIMING_DIAG` emits `vid_diag_pkt_t` (`VID_MSG_DIAG = 5`, `24 B`, `cap_avg/max_x10`, `tx_avg/max_x10`, `frames_epoch`, `stale_epoch`, `avg_frame_bytes`, `rung`, `fec_m`) every 500 ms; `CONFIG_VIDEO_RX_NULL_SINK` bypasses USB JPEG output on C6 RX and prints 1 s ASCII stats (and enables `SIMD_AB` telemetry).
 
 ## 8. Remote Configuration Protocol (`RCFG` v1 / v2)
 
@@ -235,23 +236,24 @@ Used by `esp32-p2p-bench`, `espnow-live-video`, `examples/still-photo-test`, and
 | Offset | Size | Type | Field | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | 0 | 4 | `uint32` | `magic` | `0x52434647` (`"RCFG"`) |
-| 4 | 1 | `uint8` | `version` | `1` |
+| 4 | 1 | `uint8` | `version` | `1` (or `2` for `mega_auth`) |
 | 5 | 1 | `uint8` | `msg_type` | `1 = REMOTE_CFG_MSG_REQ` |
-| 6 | 1 | `uint8` | `op` | `1=SHOW`, `2=SET_CHAN`, `3=SET_ROLE`, `4=REBOOT`, `5=SET_SLEEP`, `6=SET_VID_RES`, `7=SET_VID_Q`, `8=SET_VID_FB`, `9=SET_VID_FPS`, `10=SET_TX_RUN`, `11=SET_APP_MODE` |
+| 6 | 1 | `uint8` | `op` | `1=SHOW`, `2=SET_CHAN`, `3=SET_ROLE`, `4=REBOOT`, `5=SET_SLEEP`, `6=SET_VID_RES`, `7=SET_VID_Q`, `8=SET_VID_FB`, `9=SET_VID_FPS`, `10=SET_TX_RUN`, `11=SET_APP_MODE`, `12=SLEEP_NOW` |
 | 7 | 1 | `uint8` | `reserved` | `0` |
-| 8 | 2 | `uint16` | `arg0` | `SET_CHAN`: `0..13`; `SET_ROLE`: `0=rx, 1=tx`; `SET_SLEEP`: `0` or `10..3600`; `SET_VID_RES`: `0=vga, 1=720p, 2=1080p, 0xFFFF=reset`; `SET_VID_Q`: `4..63` or `0/0xFFFF=reset`; `SET_VID_FB`: `1..6` or `0/0xFFFF=reset`; `SET_VID_FPS`: `0=auto, 5..60, 0xFFFF=reset`; `SET_TX_RUN`: `0=stop/pause, 1=start/resume`; `SET_APP_MODE`: `0=bench, 1=video, 2=still, 0xFFFF=reset` |
+| 8 | 2 | `uint16` | `arg0` | `SET_CHAN`: `0..13`; `SET_ROLE`: `0=rx, 1=tx`; `SET_SLEEP`: `0` or `10..3600`; `SET_VID_RES`: `0=vga, 1=720p, 2=1080p, 0xFFFF=reset`; `SET_VID_Q`: `4..63` or `0/0xFFFF=reset`; `SET_VID_FB`: `1..6` or `0/0xFFFF=reset`; `SET_VID_FPS`: `0=auto, 5..60, 0xFFFF=reset`; `SET_TX_RUN`: `0=stop/pause, 1=start/resume`; `SET_APP_MODE`: `0=bench, 1=video, 2=still, 0xFFFF=reset`; `SLEEP_NOW`: `0` (use NVS `sleep` or default `15 s`) or `10..3600` (s) |
 | 10 | 2 | `uint16` | `reserved2` | `0` |
 | 12 | 4 | `uint32` | `seq` | Request sequence number echoed in ACK |
 | 16 | 4 | `uint32` | `crc32` | IEEE 802.3 CRC-32 over bytes `0..15` |
 
-`SET_APP_MODE` (op `11`) is implemented only in `espnow-mega-unified` builds (`ESPNOW_UNIFIED_BUILD`); standalone `bench` / `video` / `still` apps reply `ERR_UNSUP` (`4`). On success the responder saves the mode to NVS (`mega_cfg/app_mode`, `0=bench`, `1=video`, `2=still`, or clears the override for `0xFFFF=reset`) and sets `will_reboot=1` so the target app module boots on the next reset.
+- `SET_APP_MODE` (op `11`) is implemented only in `espnow-mega-unified` builds (`ESPNOW_UNIFIED_BUILD`); standalone `bench` / `video` / `still` apps reply `ERR_UNSUP` (`4`). On success the responder saves the mode to NVS (`mega_cfg/app_mode`, `0=bench`, `1=video`, `2=still`, or clears the override for `0xFFFF=reset`) and sets `will_reboot=1` so the target app module boots on the next reset.
+- `SLEEP_NOW` (op `12`) is supported across `bench`, `video`, and `still` (TX & RX). It resolves the wake duration via `idle_sleep_resolve_now_sec()` (explicit `arg0` `10..3600` → NVS `sleep` timeout → `IDLE_SLEEP_WAKE_PERIOD_S = 15 s`), does **not** overwrite NVS `sleep`, replies `OK` with the resolved duration in `sleep_timeout_s`, pauses TX (calling `esp_camera_deinit()` on Video TX), waits `150 ms` for ACK delivery, and enters deep sleep (`esp_now_deinit()` → `esp_wifi_stop()` → `esp_deep_sleep_start()`).
 
 ### 8.2 ACK Packet (`remote_cfg_ack_t`, 36 bytes)
 
 | Offset | Size | Type | Field | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | 0 | 4 | `uint32` | `magic` | `0x52434647` (`"RCFG"`) |
-| 4 | 1 | `uint8` | `version` | `1` |
+| 4 | 1 | `uint8` | `version` | `1` (or `2` for `mega_auth`) |
 | 5 | 1 | `uint8` | `msg_type` | `2 = REMOTE_CFG_MSG_ACK` |
 | 6 | 1 | `uint8` | `op` | Echoed `remote_cfg_op_t` |
 | 7 | 1 | `uint8` | `status` | `0=OK`, `1=ERR_BAD_ARG`, `2=ERR_AUTH`, `3=ERR_NVS`, `4=ERR_UNSUP` |
@@ -264,7 +266,7 @@ Used by `esp32-p2p-bench`, `espnow-live-video`, `examples/still-photo-test`, and
 | 22 | 1 | `uint8` | `will_reboot` | `1` if responder will reboot after ACK (`SET_CHAN`, `SET_ROLE`, `REBOOT`, `SET_VID_RES`, `SET_VID_FB`, `SET_APP_MODE`) |
 | 23 | 1 | `uint8` | `flags` | `bit0=CH_NVS`, `bit1=ROLE_NVS`, `bit2=PEER_SET`, `bit3=SLEEP_NVS` |
 | 24 | 4 | `uint32` | `uptime_ms` | Responder uptime (ms) |
-| 28 | 2 | `uint16` | `sleep_timeout_s` | Bench: idle sleep timeout (s). Video TX: exact sleep timeout (s) on `SET_SLEEP` ACK, or target `fps` (`0=auto`, `5..60`) when `vid_cfg_packed` `bit14=1` |
+| 28 | 2 | `uint16` | `sleep_timeout_s` | Bench: idle sleep timeout (s), or resolved wake duration on `SLEEP_NOW`. Video TX: exact sleep timeout (s) on `SET_SLEEP`/`SLEEP_NOW` ACK, or target `fps` (`0=auto`, `5..60`) when `vid_cfg_packed` `bit14=1` |
 | 30 | 2 | `uint16` | `vid_cfg_packed` | `0` on bench. Video TX: `bit15=valid`, `bit14=fps_in_sleep_field`, `bit13=tx_sleep_enabled`, `bit12=tx_stopped`, `[11:8]=fb(1..6)`, `[7:2]=q(4..63)`, `[1:0]=res(0..2)` |
 | 32 | 4 | `uint32` | `crc32` | IEEE 802.3 CRC-32 over bytes `0..31` |
 
@@ -345,3 +347,35 @@ Both `esp32-p2p-bench` (`CONFIG_BENCH_HW_STATS_DEBUG`) and `espnow-live-video` (
 - `esp_test_get_rx_error_occurs()` & `esp_test_get_hw_rx_statistics()`: `rx_fcs_err` (CRC/FCS), `rx_abort`, `nrx_err_pwrdrop`, `nrx_htsig_err`, `rx_buf_fullcnt`, `rx_fifo_ovfcnt`
 
 **Target restriction**: Available on **ESP32-C6 (`SOC_WIFI_HE_SUPPORT`) only**. These symbols do not exist in ESP32-S3 `esp32-wifi-lib`; on S3 the helper compiles to no-op stubs.
+
+## 12. MoQ-Now Lite Broadcast Object Protocol (`MQ` / `MCAT`)
+
+Implemented in `components/espnow_mega_core/include/moq_now.h` and `src/moq_now.c` (zero-heap pure C, host-tested in `tests/test_moq_now.c`). Brings Media-over-QUIC (Track / Group / Object / Priority / TTL / Catalog) abstractions to IP-less ESP-NOW v2.0 broadcast (`1,470 B` MTU) for multi-viewer FPV and mixed telemetry/video streams.
+
+### 12.1 Wire Packet Header (`moq_now_hdr_t`, 28 bytes)
+
+Max payload per packet: `MOQ_NOW_MAX_PAYLOAD = 1470 - 28 = 1442` bytes (`98.1%` wire efficiency). Max object size: `115,360` bytes (`80` fragments).
+
+| Offset | Size | Type | Field | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| 0 | 2 | `uint16` | `magic` | `0x4D51` (`"MQ"` LE) |
+| 2 | 1 | `uint8` | `ver_flags` | `[7:6]=ver`, `[5]=PARITY`, `[4]=KEY_OBJ`, `[3]=END_OF_GROUP`, `[2:0]=fec_d` (`1` or `2`) |
+| 3 | 1 | `uint8` | `track_id` | Track index (`0..7`; Track `0` reserved for Catalog) |
+| 4 | 4 | `uint32` | `group_id` | Monotonic per-track Group (GoP / epoch) counter |
+| 8 | 2 | `uint16` | `object_id` | Object index within Group (`0` = key / first object) |
+| 10 | 1 | `uint8` | `priority` | `0` (highest) .. `255` (lowest); `<= MOQ_PRIO_TELEMETRY` receives 50% pacing boost |
+| 11 | 1 | `uint8` | `ttl_10ms` | Delivery timeout in `10 ms` units (max `2,550 ms`; `0` = no expiry) |
+| 12 | 4 | `uint32` | `tx_ts_ms` | Object creation timestamp in ms |
+| 16 | 4 | `uint32` | `obj_len` | Total object payload size in bytes (`<= 115,360`) |
+| 20 | 2 | `uint16` | `frag_idx` | Data: `0..total_frags-1`; Parity: `(block_id << 2) | pidx` |
+| 22 | 2 | `uint16` | `total_frags` | Total data fragments in this object |
+| 24 | 1 | `uint8` | `fec_k` | Data fragments per Cauchy RS block (`0` = FEC off, `1..16`) |
+| 25 | 1 | `uint8` | `fec_m` | Parity fragments per Cauchy RS block (`0..4`) |
+| 26 | 1 | `uint8` | `catalog_ver` | Active Catalog version |
+| 27 | 1 | `uint8` | `rsv` | Reserved (`0`) |
+
+### 12.2 Track 0 Catalog (`MCAT`) & 0-RTT Late Join
+
+- **Catalog payload (`moq_now_catalog_t`, 166 bytes, magic `0x4D434154` `"MCAT"`):** Periodically broadcast on Track `0` (`MOQ_TRACK_CATALOG`) so late-joining receivers discover active tracks, codecs, priorities, and FEC parameters (`moq_now_track_desc_t`) without any upstream handshake (0-RTT).
+- **Late-join synchronization:** Tracks configured with `require_key_sync = true` automatically drop orphan delta/P-frame objects until the first `KEY_OBJ` arrives.
+- **TX scheduling & RX reassembly:** `moq_now_tx_t` (`13,760 B`, including an `11,536 B` shared parity cache) performs per-packet priority preemption (zero inter-track head-of-line blocking), TTL auto-purge, and `replace_older_on_track`, reusing `fec_rs2` (accelerated by `mega_vec`) and `vid_pacing`. `moq_now_rx_t` (`4,600 B`, caller-provided per-track buffers) performs metadata-only resets and Cauchy RS + `D=2` burst erasure recovery (recovering up to `2*M` consecutive burst drops, including short-tail zero-pad recovery).

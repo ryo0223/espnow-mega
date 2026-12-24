@@ -1,6 +1,6 @@
 # espnow_mega_core
 
-Core link-control, reliability, authentication, and wireless OTA modules for high-throughput ESP-NOW v2.0 point-to-point links on ESP-IDF.
+Core link-control, reliability, SIMD FEC, MoQ-Now Lite broadcast transport, authentication, and wireless OTA modules for high-throughput ESP-NOW v2.0 links on ESP-IDF.
 
 Most modules are pure C with no ESP-IDF dependency and can be compiled and unit-tested directly on a host toolchain.
 
@@ -19,7 +19,7 @@ components/espnow_mega_core/
 ├── idf_component.yml
 ├── LICENSE
 ├── include/          # Public headers
-└── src/              # Implementations
+└── src/              # Implementations (including arch/esp32s3/ PIE SIMD)
 ```
 
 ## Modules
@@ -28,19 +28,22 @@ components/espnow_mega_core/
 | --- | --- | --- |
 | `rate_ctrl.h` | Pure C | MCS/legacy rate ladder adaptation with probe/cap hysteresis and one-shot CCA / RETRY / TPC-probe regime hints (`rate_ctrl_note_cca_regime`, `rate_ctrl_note_retry_regime`, `rate_ctrl_note_tpc_probing`) |
 | `chan_select.h` | Pure C | Promiscuous airtime + BSS Load IE scoring and runtime channel retreat |
-| `fec_rs2.h` | Pure C | Cauchy Reed-Solomon `RS(K, M)` over `GF(2^8)` |
-| `bench_fec.h` | Pure C | Streaming interleaved `RS(K, M)` TX/RX framing helper |
+| `mega_vec.h` | Pure C + S3 PIE asm | Accelerated `GF(2^8)` vector kernels (`xor_acc`, `gf256_mul_acc`, `gf256_mul_acc2`): ESP32-S3 128-bit PIE SIMD assembly backend (`esp32s3_pie`) and portable 4-bit nibble-LUT backend (`c_opt`) |
+| `fec_rs2.h` | Pure C | Cauchy Reed-Solomon `RS(K, M)` over `GF(2^8)`, accelerated transparently by `mega_vec` |
+| `bench_fec.h` | Pure C | Streaming interleaved `RS(K, M)` TX/RX framing helper with metadata-only reset |
+| `moq_now.h` | Pure C | MoQ-Now Lite: zero-heap IP-less Track/Group/Object/Priority/TTL/Catalog broadcast transport with 0-RTT late join, priority preemption, and `fec_rs2` + `vid_pacing` reuse |
 | `vid_pacing.h` | Pure C | Adaptive TX inter-packet pacing |
 | `link_obs.h` | Pure C | Epoch airtime-inflation classifier (CLEAN / RETRY / CCA) and dynamic RTT probe cadence |
 | `rx_fb_trig.h` | Pure C | Periodic + burst-triggered rate-limited RX feedback helper |
 | `mega_auth.h` | Pure C | FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, 64-entry anti-replay window |
 | `ota_proto.h` | Pure C | Pipelined ESP-NOW OTA framing, AIMD window, table CRC-32, auth trailers, wall-clock BEGIN/COMMIT retry scheduler |
-| `remote_cfg.h` | Pure C | Versioned remote-config wire protocol (optional HMAC-SHA256 auth), app-mode op, RX peer resolution/bonding |
+| `remote_cfg.h` | Pure C | Versioned remote-config wire protocol (optional HMAC-SHA256 auth), app-mode op (`SET_APP_MODE`), immediate sleep op (`SLEEP_NOW`), RX peer resolution/bonding |
 | `tx_tpc.h` | Pure C + IDF | Near-range transmit power control with hysteresis and collapse revert |
 | `ota_mgr.h` | IDF | Dual-partition OTA RX/TX manager, 64 KB block-skip pre-erase, rollback, BEGIN/COMMIT retry loops |
 | `ota_service.h` | Pure C + IDF | Shared OTA RX worker task and `rt_cfg` console TX hook / peer-rate-restore registration |
-| `rt_cfg.h` | Pure C + IDF | NVS-backed runtime config (`fixed_ch`, `peer`, `last_peer`, `app_mode`), auth Kconfig init, serial console parser |
-| `idle_sleep.h` | Pure C + IDF | Wake-window idle deep-sleep state machine and deep-sleep entry helper |
+| `rt_cfg.h` | Pure C + IDF | NVS-backed runtime config (`fixed_ch`, `peer`, `last_peer`, `app_mode`), auth Kconfig init, serial console parser (including `sleep now` / `remote sleep now`) |
+| `idle_sleep.h` | Pure C + IDF | Wake-window idle deep-sleep state machine, `idle_sleep_resolve_now_sec()`, and deep-sleep entry helper |
+| `simd_ab_metrics.h` | Pure C + IDF | Periodic `SIMD_AB` A/B telemetry (backend, throughput, FreeRTOS CPU %, `esp_driver_tsens` die temp, FEC encode/decode timing) |
 | `async_log.h` | Pure C + IDF | Non-blocking SPSC telemetry log ring for TX hot loops |
 | `hw_debug_stats.h` | IDF (`SOC_WIFI_HE_SUPPORT`) | Optional Wi-Fi HE MAC/PHY TX/RX counter dumps (default off) |
 
@@ -51,17 +54,22 @@ All options live under **Component config → ESP-NOW Mega Core**:
 - `CONFIG_ESPNOW_MEGA_TPC` (default `y`): Enable near-range adaptive TPC.
 - `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` (default `""`): Optional 256-bit pre-shared key (64 hex chars) for HMAC-SHA256 authentication on `remote_cfg` and `ota_proto` control frames.
 - `CONFIG_ESPNOW_MEGA_AUTH_REQUIRED` (default `y`): Reject unauthenticated legacy `remote_cfg` v1 and unsigned OTA control frames when a PSK is configured.
+- `CONFIG_ESPNOW_MEGA_SIMD_FORCE_C` (default `n`): Force the portable `c_opt` backend instead of ESP32-S3 PIE SIMD assembly in `mega_vec` (for A/B benchmarking on ESP32-S3).
+- `CONFIG_ESPNOW_MEGA_AB_METRICS` (default `y`): Enable periodic `SIMD_AB` CPU/temperature/FEC timing telemetry lines.
 - `CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG` (default `n`, depends on `SOC_WIFI_HE_SUPPORT`): Enable Wi-Fi HE MAC/PHY debug statistics. Leave disabled during throughput measurements because per-frame hooks add ISR overhead.
 
 ## Integration Notes
 
+- **SIMD FEC (`mega_vec`) & A/B metrics (`simd_ab_metrics`):** `fec_rs2` automatically dispatches `GF(2^8)` vector operations through `mega_vec` (`esp32s3_pie` on ESP32-S3 unless `CONFIG_ESPNOW_MEGA_SIMD_FORCE_C=y`; `c_opt` on ESP32-C6 and host builds). To measure CPU % in `SIMD_AB` telemetry, enable `CONFIG_FREERTOS_USE_TRACE_FACILITY=y` and `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y` (pre-configured in `espnow-mega-unified/sdkconfig.defaults`).
+- **MoQ-Now Lite (`moq_now`):** Pure-C, zero-heap TX priority scheduler (`moq_now_tx_t`, `13,760 B` including shared parity cache) and multi-track RX reassembler (`moq_now_rx_t`, `4,600 B`, caller-provided per-track object buffers). Supports up to 8 tracks, 28 B `"MQ"` header (`1,442 B` max payload), Track 0 `"MCAT"` catalog carousel, 0-RTT late join (`require_key_sync=true`), per-packet priority preemption, TTL expiry, and Cauchy RS + `D=2` burst interleave via `fec_rs2`.
+- **Immediate deep sleep (`sleep now` / `remote sleep now`):** `REMOTE_CFG_OP_SLEEP_NOW` (`12`) and local `sleep now [<10..3600>]` resolve sleep duration via `idle_sleep_resolve_now_sec()` (explicit arg → NVS `sleep` timeout → default `15 s`) without overwriting NVS. Applications pause TX (and call `esp_camera_deinit()` on Video TX), send ACK + 150 ms wait on remote trigger, then call `idle_sleep_enter_now()`.
 - **Rate-control regime hints:** `link_obs` classifies each 500 ms epoch; pass `rate_ctrl_note_cca_regime()`, `rate_ctrl_note_retry_regime()`, and `rate_ctrl_note_tpc_probing()` before `rate_ctrl_step_ex()` to suppress false soft-cap/goodput-reversal strikes under external CCA bursts or experimental TX power-backoff.
 - **Peer resolution & bonding:** `remote_cfg_resolve_rx_peer_ex()` resolves the RX `remote_cfg`/OTA peer as explicit NVS or non-placeholder Kconfig → linked peer → bonded `mega_cfg/last_peer` (the Kconfig placeholder `02:00:00:00:00:01` is treated as unset); persist `last_peer` with `rt_cfg_save_last_peer_mac()` on link negotiation and accepted OTA `BEGIN`.
 - **Unified app mode:** `rt_cfg_console_configure_app_mode()` enables local `mode` / `remote mode`; `remote_cfg` op `SET_APP_MODE` (`11`) saves `mega_cfg/app_mode` and reboots, and is compiled only under `ESPNOW_UNIFIED_BUILD` (standalone builds return `ERR_UNSUP`).
 - **OTA handshake retries:** `ota_proto.h` provides the wall-clock `espnow_ota_ctrl_retry_t` scheduler (`600 ms` BEGIN retry / `15 s` budget, `1 s` COMMIT retry / `12.5 s` budget); `ota_service.cfg.restore_peer_rate` restores the negotiated peer rate after a `6 Mbps` control fallback.
 - **OTA pre-erase:** By default, `ota_mgr_confirm_boot_health()` performs a one-time 64 KB block-skip pre-erase of the inactive OTA slot after marking the running slot valid (skipped automatically when flash encryption is enabled). If your application repurposes the inactive OTA slot (for example flash recording), call `ota_mgr_set_preerase_enabled(false)` before `ota_mgr_confirm_boot_health()`.
 - **Console task on binary USB-Serial/JTAG roles:** Roles that own USB-Serial/JTAG for binary host framing (such as `espnow-live-video` RX and `examples/still-photo-test` RX) **can** call `rt_cfg_console_start()`, provided they (1) install the driver first via `usb_serial_jtag_driver_install()` before calling `rt_cfg_console_start()`, (2) silence background `ESP_LOG` (`esp_log_level_set("*", ESP_LOG_NONE)`) so unsolicited logs do not corrupt binary framing (`rt_cfg` replies bypass `ESP_LOG` and write directly to USB-Serial/JTAG only in response to host commands), and (3) pause binary USB frame output while `ota_service_tx_active()` or a remote-config request is in flight.
-- **Public vs. private dependencies:** Only `ota_mgr.h` and `rt_cfg.h` include ESP-IDF headers (`esp_err.h`, `esp_ota_ops.h`, `esp_partition.h`, `esp_now.h`); `tx_tpc.h` includes `sdkconfig.h` under `ESP_PLATFORM`. All other dependencies are declared in `PRIV_REQUIRES`.
+- **Public vs. private dependencies:** Only `ota_mgr.h` and `rt_cfg.h` include ESP-IDF headers (`esp_err.h`, `esp_ota_ops.h`, `esp_partition.h`, `esp_now.h`); `tx_tpc.h` includes `sdkconfig.h` under `ESP_PLATFORM`. All other dependencies (including `esp_driver_tsens` for `simd_ab_metrics`) are declared in `PRIV_REQUIRES`.
 
 ## Host Unit Tests
 

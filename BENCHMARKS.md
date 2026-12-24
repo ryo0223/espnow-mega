@@ -1,6 +1,6 @@
 # `espnow-mega` Verified Test & Benchmark Results
 
-> **Release Scope:** Includes verified **`2026-12-23` (`v0.1.0` unified / `v0.0.5`)**, **`2026-12-21`**, **`v0.0.4` (2026-12-20)**, **`v0.0.3` (2026-12-19)**, and **`v0.0.2` (2026-12-18)** benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Most older video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`. *(Naming note: historical sections below reference the app-level `CONFIG_BENCH_HW_STATS_DEBUG` / `CONFIG_VIDEO_HW_STATS_DEBUG` options, which now `select CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG` in `espnow_mega_core`.)*
+> **Release Scope:** Includes verified **`2026-12-24` (SIMD `mega_vec` FEC microbenchmarks)**, **`2026-12-23` (`v0.1.0` unified / `v0.0.5`)**, **`2026-12-21`**, **`v0.0.4` (2026-12-20)**, **`v0.0.3` (2026-12-19)**, and **`v0.0.2` (2026-12-18)** benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Most older video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`. *(Naming note: historical sections below reference the app-level `CONFIG_BENCH_HW_STATS_DEBUG` / `CONFIG_VIDEO_HW_STATS_DEBUG` options, which now `select CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG` in `espnow_mega_core`.)*
 
 All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified Wi-Fi binary blobs or kernel patches) using:
 - **Seeed XIAO ESP32-C6** (`BASE MAC 10:bd:a3:xx:xx:xx`, `GPIO3=0` RF switch enable, `GPIO14=1` external u.FL antenna unless noted)
@@ -145,3 +145,49 @@ S3 Sense Camera TX (`GPIO14=1` u.FL) → C6 USB-Serial/JTAG RX Bridge → ThinkP
 
 *\*Desk 1080p host recording FPS is bounded by the ESP32-C6's ~5.7 Mbps USB-Serial/JTAG CDC ceiling; over-the-air `fast_espnow` carried 23 FPS / 12.47 Mbps with 0 drops.*
 *†At 5 m (`2.53 Mbps` avg), host FPS is primarily bounded by wireless link rate variation and 2.4 GHz interference (`RSSI -41` to `-62 dBm`), rather than the ~5.7 Mbps USB-Serial/JTAG ceiling.*
+
+---
+
+## 4. SIMD `GF(2^8)` FEC & Crypto Microbenchmarks (`2026-12-24`)
+
+Measured with `examples/simd-step0-bench` (`OPT_PERF=1`, chunk size `1,446 B`, `warmup=10`, `iters=100`, SRAM buffers) before and after introducing `mega_vec` (`components/espnow_mega_core/src/arch/esp32s3/mega_vec_s3.S` + `mega_vec_c.c`).
+
+- **ESP32-S3 (`esp32s3_pie`):** 128-bit PIE SIMD assembly (`ee.xorq` 2× unrolled, Anvin parallel `xtime` GF(256) bit-slice, 2-way simultaneous scan `mega_vec_s3_gf256_mul_acc2_{aligned,unaligned}`). Force portable C-opt via `CONFIG_ESPNOW_MEGA_SIMD_FORCE_C=y` for runtime A/B tests.
+- **ESP32-C6 / host (`c_opt`):** Portable 4-bit nibble LUT + word-wide XOR kernel.
+- **Runtime A/B telemetry (`simd_ab_metrics`, `CONFIG_ESPNOW_MEGA_AB_METRICS=y`):** Emits non-breaking `SIMD_AB[<role> backend=<esp32s3_pie|c_opt>] tp=...Mbps | cpu=...% | temp=...C | fec_enc: ... | fec_dec: ...` every 2 s (suppressed during Video RX binary MJPEG output; active under `CONFIG_VIDEO_RX_NULL_SINK=y`).
+
+### 4.1 ESP32-S3 (rev2, 240 MHz, 8 MB PSRAM) — Pre-SIMD vs. ESP32-S3 PIE SIMD
+
+| Operation (`1,446 B` chunks, SRAM) | Pre-SIMD Baseline | ESP32-S3 PIE (Phase 2) | Speedup |
+| :--- | :--- | :--- | :---: |
+| `fec_rs_encode RS(12,1)` | `2,435.8 µs` (`57.0 Mbps`) | **`49.72 µs`** (**`2,791.9 Mbps`**)* | **`49.0×`** |
+| `fec_rs_encode RS(10,2)` | `2,884.0 µs` (`40.0 Mbps`) | **`317.16 µs`** med (**`364.7 Mbps`**) | **`9.1×`** |
+| `fec_rs_encode RS(8,4)` | `3,679.2 µs` (`25.1 Mbps`) | **`706.66 µs`** med (**`131.0 Mbps`**) | **`5.2×`** |
+| `fec_rs_decode RS(12,1)` (1-loss) | `2,463.4 µs` (`56.3 Mbps`) | **`52.70 µs`** (**`2,634.3 Mbps`**) | **`46.7×`** |
+| `fec_rs_decode RS(10,2)` (1-loss) | `2,017.5 µs` (`57.3 Mbps`) | **`45.35 µs`** (**`2,550.8 Mbps`**) | **`44.5×`** |
+| `fec_rs_decode RS(10,2)` (2-loss) | `3,487.0 µs` (`33.2 Mbps`) | **`451.67 µs`** med (**`256.1 Mbps`**) | **`7.7×`** |
+| `fec_rs_decode RS(8,4)` (1-loss) | `1,566.1 µs` (`58.9 Mbps`) | **`36.56 µs`** (**`2,531.4 Mbps`**) | **`42.8×`** |
+| `fec_rs_decode RS(8,4)` (2-loss) | `2,901.4 µs` (`31.8 Mbps`) | **`389.14 µs`** med (**`237.8 Mbps`**) | **`7.5×`** |
+| `fec_rs_decode RS(8,4)` (4-loss) | `5,208.0 µs` (`17.8 Mbps`) | **`3,395.09 µs`** med (**`27.3 Mbps`**) | **`1.5×`** |
+
+*\*PSRAM buffer measurement for `RS(12,1)` encode on ESP32-S3 PIE: `49.46 µs` (`2,806.7 Mbps`). `main` additionally includes Phase 2C 2-way simultaneous scan + 2× unrolled XOR on top of the Phase 2 measurement above.*
+
+### 4.2 ESP32-C6 (rev2, 160 MHz) — Pre-SIMD vs. Portable `c_opt`
+
+| Operation (`1,446 B` chunks, SRAM) | Pre-SIMD Baseline | ESP32-C6 `c_opt` | Speedup |
+| :--- | :--- | :--- | :---: |
+| `fec_rs_encode RS(12,1)` | `907.61 µs` med (`152.9 Mbps`) | **`180.31 µs`** (**`769.9 Mbps`**) | **`5.0×`** |
+| `fec_rs_encode RS(10,2)` | `1,803.85 µs` med (`64.1 Mbps`) | **`1,066.24 µs`** (**`108.5 Mbps`**) | **`1.7×`** |
+| `fec_rs_encode RS(8,4)` | `3,117.17 µs` med (`29.7 Mbps`) | **`1,742.70 µs`** (**`53.1 Mbps`**) | **`1.8×`** |
+| `fec_rs_decode RS(12,1)` (1-loss) | `859.33 µs` med (`161.5 Mbps`) | **`229.98 µs`** (**`603.6 Mbps`**) | **`3.7×`** |
+| `fec_rs_decode RS(10,2)` (2-loss) | `2,819.06 µs` med (`41.0 Mbps`) | **`1,144.64 µs`** (**`101.1 Mbps`**) | **`2.5×`** |
+| `fec_rs_decode RS(8,4)` (4-loss) | `5,697.60 µs` med (`16.2 Mbps`) | **`4,249.14 µs`** (**`21.8 Mbps`**) | **`1.3×`** |
+
+### 4.3 Hardware vs. Software Crypto Reference (`1,446 B` payload, SRAM)
+
+| Operation | ESP32-S3 (240 MHz) | ESP32-C6 (160 MHz) |
+| :--- | :--- | :--- |
+| `AES-128-CTR` (mbedTLS HW) | `53.68 µs` (`215.5 Mbps`) | `67.31 µs` (`171.9 Mbps`) |
+| `HMAC-SHA256` (mbedTLS HW) | `110.30 µs` (`104.9 Mbps`) | `97.83 µs` (`118.2 Mbps`) |
+| `AES-CTR + HMAC-SHA256` (HW) | `163.72 µs` (`70.7 Mbps`) | `164.60 µs` (`70.3 Mbps`) |
+| `mega_hmac_sha256` (portable pure-C SW) | `559.48 µs` (`20.7 Mbps`) | `862.18 µs` (`13.4 Mbps`) |
