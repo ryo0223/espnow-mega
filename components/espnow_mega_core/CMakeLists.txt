@@ -17,6 +17,7 @@ idf_component_register(
         "src/mega_auth.c"
         "src/async_log.c"
         "src/rx_fb_trig.c"
+        "src/moq_now.c"
     INCLUDE_DIRS "include"
     REQUIRES esp_wifi app_update esp_partition
     PRIV_REQUIRES log nvs_flash hal mbedtls esp_timer esp_driver_gpio esp_driver_usb_serial_jtag

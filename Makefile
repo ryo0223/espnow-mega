@@ -28,6 +28,8 @@ TEST_SRCS    = tests/test_core.c \
                components/espnow_mega_core/src/mega_auth.c \
                components/espnow_mega_core/src/async_log.c \
                components/espnow_mega_core/src/rx_fb_trig.c \
+               components/espnow_mega_core/src/moq_now.c \
+               tests/test_moq_now.c \
                espnow-live-video/main/vid_adapt.c \
                espnow-live-video/main/vid_flash_rec.c \
                esp32-p2p-bench/main/latency_stats.c \
