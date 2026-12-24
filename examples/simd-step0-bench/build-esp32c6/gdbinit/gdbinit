@@ -1,0 +1,2 @@
+source /home/ryo/personal-ai/workspace/espnow-mega-simd/examples/simd-step0-bench/build-esp32c6/gdbinit/symbols
+source /home/ryo/personal-ai/workspace/espnow-mega-simd/examples/simd-step0-bench/build-esp32c6/gdbinit/connect

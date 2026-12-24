@@ -37,4 +37,32 @@ menu "ESP-NOW Mega Core"
             on chips with Wi-Fi HE support (for example ESP32-C6). Disable during
             throughput benchmarks: per-frame statistics hooks add ISR overhead.
 
+    config ESPNOW_MEGA_SIMD
+        bool "Enable architecture-specific PIE SIMD kernels when available"
+        depends on IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4
+        default y
+        help
+            Enables 128-bit PIE SIMD acceleration in mega_vec for FEC GF(2^8)
+            and XOR kernels on ESP32-S3 / ESP32-P4 when the architecture backend
+            is present. Falls back cleanly to optimized portable C otherwise.
+
+    config ESPNOW_MEGA_SIMD_FORCE_C
+        bool "Force portable C backend for mega_vec (A/B benchmark & debug)"
+        depends on ESPNOW_MEGA_SIMD
+        default n
+        help
+            Forces mega_vec to use the portable C backend even when an
+            architecture-specific PIE SIMD backend is available. Useful for
+            on-device A/B cycle benchmarks and troubleshooting.
+
+
+    config ESPNOW_MEGA_AB_METRICS
+        bool "Enable periodic SIMD A/B telemetry log line (CPU/temp/FEC timing)"
+        default y
+        help
+            Emits a dedicated non-breaking SIMD_AB[...] log line every 2 s during
+            bench and video streaming with active mega_vec backend, throughput,
+            FreeRTOS CPU utilization, chip temperature, and FEC encode/decode
+            cumulative/average execution time. Safe on both ESP32-S3 and ESP32-C6.
+
 endmenu

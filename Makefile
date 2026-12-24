@@ -13,6 +13,7 @@ CLI_OUT  = espnow-cli
 TEST_OUT     = test_core
 TEST_SAN_OUT = test_core_san
 TEST_SRCS    = tests/test_core.c \
+               components/espnow_mega_core/src/mega_vec_c.c \
                components/espnow_mega_core/src/fec_rs2.c \
                components/espnow_mega_core/src/vid_pacing.c \
                components/espnow_mega_core/src/rate_ctrl.c \
@@ -28,6 +29,7 @@ TEST_SRCS    = tests/test_core.c \
                components/espnow_mega_core/src/mega_auth.c \
                components/espnow_mega_core/src/async_log.c \
                components/espnow_mega_core/src/rx_fb_trig.c \
+               components/espnow_mega_core/src/simd_ab_metrics.c \
                espnow-live-video/main/vid_adapt.c \
                espnow-live-video/main/vid_flash_rec.c \
                esp32-p2p-bench/main/latency_stats.c \

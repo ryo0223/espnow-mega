@@ -10,6 +10,8 @@
 #include "bench_fec.h"
 #include "still_session.h"
 #include "fec_rs2.h"
+#include "mega_vec.h"
+#include "simd_ab_metrics.h"
 #include "latency_stats.h"
 #include "rate_ctrl.h"
 #include "tx_tpc.h"
@@ -501,37 +503,46 @@ static void test_rate_ctrl(void) {
         }
         assert(rate_ctrl_step(&f5, 43, 0.0f, 10.5f, 0, 0, 0) == RATE_ACT_BW_UP);
         assert(f5.rung == 8);
-        /* If that HT40 probe fails -> reverts to 4 and puts rung 8 on cooldown,
-         * but the HT20 MCS4L..7L -> HT40 MCS4L shortcut is NOT blocked by cooldown or SNR. */
+        /* If that HT40 probe fails -> reverts to 4 and puts rung 8 on cooldown;
+         * the HT20 MCS4L..7L -> HT40 MCS4L shortcut bypasses cooldown when SNR >= 32 dB
+         * (min_snr_db[8] + RATE_HYST_SNR_MARGIN_DB), but does NOT bypass SNR below 32 dB. */
         assert(rate_ctrl_step(&f5, 43, 25.0f, 2.0f, 0, 0, 0) == RATE_ACT_BW_DOWN);
         assert(f5.rung == 4 && f5.last_was_probe_revert && f5.probe_cooldown[8] == 8);
-        assert(rate_ctrl_step(&f5, 25, 0.0f, 10.5f, 0, 0, 0) == RATE_ACT_HOLD); /* 1 probe-revert holdoff */
+        assert(rate_ctrl_step(&f5, 32, 0.0f, 10.5f, 0, 0, 0) == RATE_ACT_HOLD); /* 1 probe-revert holdoff */
         for (int i = 0; i < 3; i++) {
-            assert(rate_ctrl_step(&f5, 25, 0.0f, 10.5f, 0, 0, 0) == RATE_ACT_HOLD);
+            assert(rate_ctrl_step(&f5, 32, 0.0f, 10.5f, 0, 0, 0) == RATE_ACT_HOLD);
         }
-        assert(rate_ctrl_step(&f5, 25, 0.0f, 10.5f, 0, 0, 0) == RATE_ACT_BW_UP);
+        assert(rate_ctrl_step(&f5, 32, 0.0f, 10.5f, 0, 0, 0) == RATE_ACT_BW_UP);
         assert(f5.rung == 8);
     }
 
-    /* HT20 MCS4L..MCS7L (rungs 4..7) -> HT40 MCS4L (rung 8) shortcut must not be blocked
-     * by probe_cooldown[8] or low SNR (both steady-state and fast-ramp). */
+    /* HT20 MCS4L..MCS7L (rungs 4..7) -> HT40 MCS4L (rung 8) shortcut:
+     * - At SNR >= 32 dB (min_snr_db[8]+3): bypasses probe_cooldown[8] (steady-state and fast-ramp).
+     * - At low SNR (23..31 dB): must NOT jump to HT40 MCS4L (stays within HT20). */
     for (int start_r = 4; start_r <= 7; start_r++) {
         rate_ctrl_state_t sc;
         rate_ctrl_init(&sc, start_r, true);
         sc.fast_ramp_epochs = 0;
         sc.probe_cooldown[8] = 20;
-        /* Use eff_snr_db = 28 (< min_snr_db[8]+3 = 32, and >= min_snr_db[start_r]) */
         for (int i = 0; i < 3; i++) {
-            assert(rate_ctrl_step(&sc, 28, 0.1f, 15.0f, 0, 0, 0) == RATE_ACT_HOLD);
+            assert(rate_ctrl_step(&sc, 32, 0.1f, 15.0f, 0, 0, 0) == RATE_ACT_HOLD);
         }
-        assert(rate_ctrl_step(&sc, 28, 0.1f, 15.0f, 0, 0, 0) == RATE_ACT_BW_UP);
+        assert(rate_ctrl_step(&sc, 32, 0.1f, 15.0f, 0, 0, 0) == RATE_ACT_BW_UP);
         assert(sc.rung == 8);
 
-        /* Also verify fast-ramp does not override shortcut with +2 same-BW jump */
+        /* Also verify fast-ramp does not override shortcut with +2 same-BW jump when SNR >= 32 dB */
         rate_ctrl_init(&sc, start_r, true);
         sc.probe_cooldown[8] = 16;
-        assert(rate_ctrl_step(&sc, 28, 0.0f, 15.0f, 0, 0, 0) == RATE_ACT_BW_UP);
+        assert(rate_ctrl_step(&sc, 32, 0.0f, 15.0f, 0, 0, 0) == RATE_ACT_BW_UP);
         assert(sc.rung == 8);
+
+        /* Low-SNR guard (H1): SNR 28 dB (< 32 dB) must never jump to HT40 MCS4L (rung 8) */
+        rate_ctrl_init(&sc, start_r, true);
+        for (int i = 0; i < 10; i++) {
+            rate_ctrl_action_t la = rate_ctrl_step(&sc, 28, 0.0f, 15.0f, 0, 0, 0);
+            assert(la != RATE_ACT_BW_UP);
+            assert(sc.rung <= RATE_CTRL_MAX_HT20_RUNG);
+        }
     }
 
     /* Adaptive cap (1): MCS7L HW-retry stall (5 Mbps, PER 3%, high SNR) steps down within 2 epochs */
@@ -2375,6 +2386,67 @@ static void test_bench_fec(void) {
     assert(recov == 0);
     assert(drops == 0);
 
+    /* Metadata-only slot clear: verify poisoned reused slots recover bit-exact data
+     * across 1-loss XOR, 1-loss GF, and 4-loss RS decode without clearing unused payload tail. */
+    const size_t reuse_plen = 512;
+    bench_fec_tx_init(tx, reuse_plen);
+    bench_fec_rx_reset(rx);
+    for (size_t s = 0; s < BENCH_FEC_RX_SLOTS; s++) {
+        memset(rx->slots[s].data, 0xDE, sizeof(rx->slots[s].data));
+        memset(rx->slots[s].parity, 0xAD, sizeof(rx->slots[s].parity));
+    }
+    for (int grp = 0; grp < 4; grp++) {
+        assert(bench_fec_tx_prepare_group(tx, 8, 4, 2));
+        delivered = 0;
+        recov = 0;
+        drops = 0;
+        int p_i = 0;
+        while (bench_fec_tx_next_pkt(tx, pkt, sizeof(pkt), &len, &is_par)) {
+            bool drop_this = false;
+            if (grp == 0) {
+                /* 1-loss per block (P0 XOR path): drop pkt_idx 0 of both blocks */
+                drop_this = (p_i == 0 || p_i == 1);
+            } else if (grp == 1) {
+                /* 1-loss per block with P0 also dropped (P1 GF path) */
+                drop_this = (p_i == 2 || p_i == 3 || p_i == 16 || p_i == 17);
+            } else {
+                /* 4-loss per block (multi-loss GF path) across wrapped/reused slots */
+                drop_this = (p_i >= 4 && p_i < 12);
+            }
+            p_i++;
+            if (drop_this) continue;
+            bench_fec_rx_ev_t ev;
+            assert(bench_fec_rx_on_pkt(rx, pkt, len, &ev));
+            delivered += ev.data_pkts_delivered;
+            recov += ev.fec_recovered;
+            drops += ev.unrecovered_drops;
+        }
+        memset(&fl, 0, sizeof(fl));
+        bench_fec_rx_flush_all(rx, &fl);
+        delivered += fl.data_pkts_delivered;
+        recov += fl.fec_recovered;
+        drops += fl.unrecovered_drops;
+        assert(delivered == 16);
+        assert(drops == 0);
+        uint32_t exp_rec = (grp < 2) ? 2U : 8U;
+        assert(recov == exp_rec);
+        /* Verify recovered payload bytes match TX deterministic pattern and untouched tail stays poisoned */
+        for (size_t s = 0; s < BENCH_FEC_RX_SLOTS; s++) {
+            bench_fec_rx_slot_t *sl = &rx->slots[s];
+            if (sl->k == 8 && sl->payload_len == reuse_plen) {
+                uint8_t b = (uint8_t)(sl->block_id & 1U);
+                for (uint8_t i = 0; i < 8; i++) {
+                    uint8_t exp_pat = (uint8_t)(0xA5U ^ (uint8_t)((b << 4) | i));
+                    assert(sl->present[i]);
+                    assert(sl->data[i][0] == exp_pat);
+                    assert(sl->data[i][reuse_plen - 1] == exp_pat);
+                    /* Unused tail beyond payload_len must remain untouched (proves no 29 KB memset) */
+                    assert(sl->data[i][reuse_plen] == 0xDE);
+                }
+            }
+        }
+    }
+
     free(tx);
     free(rx);
 }
@@ -4046,7 +4118,624 @@ static void test_mega_auth_and_security(void) {
     assert(!espnow_ota_auth_verify(psk, "OTA1-BEGIN", obuf, olen, sizeof(begin), &ononce)); /* tampered hash */
 }
 
+static void test_mega_vec(void) {
+    /* Backend query sanity */
+    assert(mega_vec_active_backend() == MEGA_VEC_BACKEND_C);
+    assert(mega_vec_backend_name() != NULL && strlen(mega_vec_backend_name()) > 0U);
+
+    /* 1. Exhaustive GF(2^8) check: all 256 coeffs x all 256 byte values vs *_ref */
+    uint8_t all_vals[256];
+    for (int v = 0; v < 256; v++) {
+        all_vals[v] = (uint8_t)v;
+    }
+    for (int c = 0; c < 256; c++) {
+        uint8_t dst_opt[256];
+        uint8_t dst_ref[256];
+        for (int v = 0; v < 256; v++) {
+            uint8_t init = (uint8_t)((v * 37 + c * 13) & 0xFF);
+            dst_opt[v] = init;
+            dst_ref[v] = init;
+        }
+        mega_vec_gf256_mul_acc(dst_opt, all_vals, (uint8_t)c, sizeof(all_vals));
+        mega_vec_gf256_mul_acc_ref(dst_ref, all_vals, (uint8_t)c, sizeof(all_vals));
+        assert(memcmp(dst_opt, dst_ref, sizeof(all_vals)) == 0);
+    }
+
+    /*
+     * 2. Boundary lengths & unaligned offsets (0..15):
+     *    - `src` is allocated with exact size `src_off + len` (min 1 B) so that
+     *      `s_ptr + len` sits directly on the ASan heap redzone boundary; any
+     *      1-byte source over-read immediately triggers an ASan error.
+     *    - `dst` uses 32 B front/back guard canaries to catch dst under/over-write
+     *      even in non-ASan builds.
+     */
+    const size_t lens[] = { 0U, 1U, 2U, 3U, 4U, 5U, 7U, 8U, 15U, 16U, 17U, 31U, 32U, 33U, 63U, 64U, 65U, 1446U, 1456U };
+    const size_t n_lens = sizeof(lens) / sizeof(lens[0]);
+    const size_t guard = 32U;
+    const size_t max_len = 1456U;
+    const size_t buf_sz = guard + 16U + max_len + guard;
+
+    uint8_t *dst_opt_buf = (uint8_t *)malloc(buf_sz);
+    uint8_t *dst_ref_buf = (uint8_t *)malloc(buf_sz);
+    assert(dst_opt_buf && dst_ref_buf);
+
+    /* 2a. mega_vec_xor_acc across all lengths & alignment pairs with exact-size src */
+    for (size_t li = 0; li < n_lens; li++) {
+        size_t len = lens[li];
+        size_t off_step = (len <= 65U || len == 1446U || len == 1456U) ? 1U : 3U;
+        for (size_t src_off = 0U; src_off < 16U; src_off += off_step) {
+            size_t exact_sz = (src_off + len > 0U) ? (src_off + len) : 1U;
+            uint8_t *src_exact = (uint8_t *)malloc(exact_sz);
+            assert(src_exact);
+            for (size_t i = 0; i < exact_sz; i++) {
+                src_exact[i] = (uint8_t)((i * 73U + li * 11U + 19U) & 0xFFU);
+            }
+            const uint8_t *s_ptr = src_exact + src_off;
+
+            for (size_t dst_off = 0U; dst_off < 16U; dst_off += off_step) {
+                memset(dst_opt_buf, 0xA5, buf_sz);
+                memset(dst_ref_buf, 0xA5, buf_sz);
+                uint8_t *d_opt = dst_opt_buf + guard + dst_off;
+                uint8_t *d_ref = dst_ref_buf + guard + dst_off;
+                for (size_t b = 0; b < len; b++) {
+                    uint8_t v = (uint8_t)((b * 29U + dst_off * 7U + src_off * 3U) & 0xFFU);
+                    d_opt[b] = v;
+                    d_ref[b] = v;
+                }
+                mega_vec_xor_acc(d_opt, s_ptr, len);
+                mega_vec_xor_acc_ref(d_ref, s_ptr, len);
+                assert(memcmp(dst_opt_buf, dst_ref_buf, buf_sz) == 0);
+            }
+            free(src_exact);
+        }
+    }
+
+    /* 2b. Single mega_vec_gf256_mul_acc with unaligned offsets & exact-size src */
+    const uint8_t single_coeffs[] = { 0U, 1U, 0x55U, 0xFFU, 0x37U /* non-precomp */ };
+    for (size_t li = 0; li < n_lens; li++) {
+        size_t len = lens[li];
+        size_t src_off = (li * 5U) & 15U;
+        size_t dst_off = (li * 3U + 1U) & 15U;
+        size_t exact_sz = (src_off + len > 0U) ? (src_off + len) : 1U;
+        uint8_t *src_exact = (uint8_t *)malloc(exact_sz);
+        assert(src_exact);
+        for (size_t i = 0; i < exact_sz; i++) {
+            src_exact[i] = (uint8_t)((i * 59U + 7U) & 0xFFU);
+        }
+        const uint8_t *s_ptr = src_exact + src_off;
+        for (size_t ci = 0; ci < sizeof(single_coeffs); ci++) {
+            memset(dst_opt_buf, 0xC3, buf_sz);
+            memset(dst_ref_buf, 0xC3, buf_sz);
+            uint8_t *d_opt = dst_opt_buf + guard + dst_off;
+            uint8_t *d_ref = dst_ref_buf + guard + dst_off;
+            for (size_t b = 0; b < len; b++) {
+                uint8_t v = (uint8_t)((b * 31U + ci * 13U) & 0xFFU);
+                d_opt[b] = v;
+                d_ref[b] = v;
+            }
+            mega_vec_gf256_mul_acc(d_opt, s_ptr, single_coeffs[ci], len);
+            mega_vec_gf256_mul_acc_ref(d_ref, s_ptr, single_coeffs[ci], len);
+            assert(memcmp(dst_opt_buf, dst_ref_buf, buf_sz) == 0);
+        }
+        free(src_exact);
+    }
+
+    /*
+     * 3. Multi-parity accumulation:
+     *    Covers m = 1..6 (including m > 4), Cauchy, Vandermonde, duplicate 1s,
+     *    coeff=1 at non-zero index, arbitrary non-precomputed coeffs, NULL slots,
+     *    and exact-size src allocations.
+     */
+    const uint8_t coeff_sets[][6] = {
+        { 1U, 0x55U, 0x5EU, 0x26U, 0x1AU, 0x3BU }, /* Cauchy j=0 + extra */
+        { 1U, 0x1AU, 0x3BU, 0xFFU, 0xF4U, 0xD3U }, /* Cauchy j=1 + extra */
+        { 1U, 0x02U, 0x04U, 0x08U, 0x10U, 0x20U }, /* Vandermonde */
+        { 1U, 1U,    0x55U, 1U,    0x5EU, 0x26U }, /* Duplicate coeff == 1 */
+        { 0x55U, 1U, 0x37U, 0x99U, 0x00U, 0x01U }, /* act_c[0] != 1 + non-precomp + 0 + 1 */
+        { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U }, /* All zeros */
+    };
+    const size_t n_sets = sizeof(coeff_sets) / sizeof(coeff_sets[0]);
+
+    uint8_t *m_opt[6];
+    uint8_t *m_ref[6];
+    for (int r = 0; r < 6; r++) {
+        m_opt[r] = (uint8_t *)malloc(buf_sz);
+        m_ref[r] = (uint8_t *)malloc(buf_sz);
+        assert(m_opt[r] && m_ref[r]);
+    }
+
+    const size_t multi_lens[] = { 0U, 1U, 2U, 3U, 4U, 15U, 16U, 17U, 63U, 64U, 65U, 1446U, 1456U };
+    for (size_t li = 0; li < sizeof(multi_lens) / sizeof(multi_lens[0]); li++) {
+        size_t len = multi_lens[li];
+        for (size_t si = 0; si < n_sets; si++) {
+            for (size_t m = 1U; m <= 6U; m++) {
+                size_t src_off = (li + si + m) & 15U;
+                size_t exact_sz = (src_off + len > 0U) ? (src_off + len) : 1U;
+                uint8_t *src_exact = (uint8_t *)malloc(exact_sz);
+                assert(src_exact);
+                for (size_t i = 0; i < exact_sz; i++) {
+                    src_exact[i] = (uint8_t)((i * 97U + si * 23U + m) & 0xFFU);
+                }
+                const uint8_t *s_ptr = src_exact + src_off;
+
+                uint8_t *d_opt_ptrs[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+                uint8_t *d_ref_ptrs[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+                for (size_t r = 0; r < m; r++) {
+                    size_t dst_off = (r * 3U + li) & 15U;
+                    memset(m_opt[r], 0x5A, buf_sz);
+                    memset(m_ref[r], 0x5A, buf_sz);
+                    d_opt_ptrs[r] = m_opt[r] + guard + dst_off;
+                    d_ref_ptrs[r] = m_ref[r] + guard + dst_off;
+                    for (size_t b = 0; b < len; b++) {
+                        uint8_t v = (uint8_t)((b * 17U + r * 41U + si * 5U) & 0xFFU);
+                        d_opt_ptrs[r][b] = v;
+                        d_ref_ptrs[r][b] = v;
+                    }
+                }
+                if (m >= 3U && si == 4U) {
+                    d_opt_ptrs[1] = NULL;
+                    d_ref_ptrs[1] = NULL;
+                }
+                mega_vec_gf256_mul_acc_multi(d_opt_ptrs, coeff_sets[si], m, s_ptr, len);
+                mega_vec_gf256_mul_acc_multi_ref(d_ref_ptrs, coeff_sets[si], m, s_ptr, len);
+                for (size_t r = 0; r < m; r++) {
+                    assert(memcmp(m_opt[r], m_ref[r], buf_sz) == 0);
+                }
+                free(src_exact);
+            }
+        }
+    }
+
+    for (int r = 0; r < 6; r++) {
+        free(m_opt[r]);
+        free(m_ref[r]);
+    }
+    free(dst_opt_buf);
+    free(dst_ref_buf);
+}
+
+/* Verify fec_rs_encode / fec_rs_decode on realistic unaligned contiguous frame slices (1446 B, 1456 B) */
+static void test_fec_rs_chunk_boundaries(void) {
+    const size_t chunk_lens[] = { 1446U, 1456U };
+    const size_t cfgs[][2] = { { 12U, 1U }, { 10U, 2U }, { 8U, 4U } };
+
+    for (size_t li = 0; li < sizeof(chunk_lens) / sizeof(chunk_lens[0]); li++) {
+        size_t len = chunk_lens[li];
+        for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ci++) {
+            size_t k = cfgs[ci][0];
+            size_t m = cfgs[ci][1];
+            /* Unaligned base offset (+1 byte) + odd chunk strides (1446 % 4 == 2) */
+            uint8_t *orig_raw = (uint8_t *)malloc(k * len + 16U);
+            uint8_t *work_raw = (uint8_t *)malloc(k * len + 16U);
+            uint8_t *par_raw  = (uint8_t *)malloc(m * len + 16U);
+            assert(orig_raw && work_raw && par_raw);
+
+            uint8_t *orig = orig_raw + 1U;
+            uint8_t *work = work_raw + 3U;
+            uint8_t *par  = par_raw + 2U;
+
+            for (size_t i = 0; i < k * len; i++) {
+                orig[i] = (uint8_t)((i * 131U + ci * 17U + li * 7U) & 0xFFU);
+            }
+
+            const uint8_t *enc_ptrs[FEC_RS_MAX_K];
+            uint8_t *dec_ptrs[FEC_RS_MAX_K];
+            uint8_t *par_out[FEC_RS_MAX_M] = { NULL, NULL, NULL, NULL };
+            const uint8_t *par_in[FEC_RS_MAX_M] = { NULL, NULL, NULL, NULL };
+            for (size_t j = 0; j < k; j++) {
+                enc_ptrs[j] = orig + j * len;
+                dec_ptrs[j] = work + j * len;
+            }
+            for (size_t r = 0; r < m; r++) {
+                par_out[r] = par + r * len;
+                par_in[r]  = par_out[r];
+            }
+
+            fec_rs_encode(enc_ptrs, k, m, len, par_out);
+
+            /* Test 1-loss with P0, and max m-loss recovery */
+            bool present[FEC_RS_MAX_K];
+            memcpy(work, orig, k * len);
+            for (size_t j = 0; j < k; j++) present[j] = true;
+            present[3] = false;
+            memset(dec_ptrs[3], 0xEE, len);
+            assert(fec_rs_decode(dec_ptrs, present, k, m, len, par_in) == 1);
+            assert(present[3] && memcmp(work, orig, k * len) == 0);
+
+            if (m >= 2U) {
+                memcpy(work, orig, k * len);
+                for (size_t j = 0; j < k; j++) present[j] = true;
+                for (size_t l = 0; l < m; l++) {
+                    size_t idx = (l * 2U) % k;
+                    present[idx] = false;
+                    memset(dec_ptrs[idx], 0xCC, len);
+                }
+                assert(fec_rs_decode(dec_ptrs, present, k, m, len, par_in) == (int)m);
+                assert(memcmp(work, orig, k * len) == 0);
+
+                /* Also test 1-loss using P1 only (exercises e == 1, prow[0] != 0 path) */
+                const uint8_t *p1_only[FEC_RS_MAX_M] = { NULL, par_in[1], NULL, NULL };
+                memcpy(work, orig, k * len);
+                for (size_t j = 0; j < k; j++) present[j] = true;
+                present[5] = false;
+                memset(dec_ptrs[5], 0xDD, len);
+                assert(fec_rs_decode(dec_ptrs, present, k, m, len, p1_only) == 1);
+                assert(present[5] && memcmp(work, orig, k * len) == 0);
+            }
+
+            free(orig_raw);
+            free(work_raw);
+            free(par_raw);
+        }
+    }
+}
+
+
+/* Exhaustive e=2,3,4 missing-chunk recovery for RS(8,4) (28+56+70 = 154 patterns),
+ * e=2 for RS(10,2) (45 patterns), and non-P0 parity subsets (P0 lost). */
+static void test_fec_rs_exhaustive_multi_loss(void) {
+    /* RS(8,4) at unaligned 65 B (exercises peel + vector + tail) */
+    {
+        const size_t k = 8U, m = 4U, len = 65U;
+        uint8_t *orig_raw = (uint8_t *)malloc(k * len + 32U);
+        uint8_t *work_raw = (uint8_t *)malloc(k * len + 32U);
+        uint8_t *par_raw  = (uint8_t *)malloc(m * len + 32U);
+        assert(orig_raw && work_raw && par_raw);
+
+        uint8_t *orig = orig_raw + 3U;
+        uint8_t *work = work_raw + 5U;
+        uint8_t *par  = par_raw + 7U;
+        for (size_t i = 0; i < k * len; i++) {
+            orig[i] = (uint8_t)((i * 73U + 0x3BU) & 0xFFU);
+        }
+
+        const uint8_t *enc_ptrs[FEC_RS_MAX_K];
+        uint8_t *dec_ptrs[FEC_RS_MAX_K];
+        uint8_t *par_out[FEC_RS_MAX_M] = { NULL, NULL, NULL, NULL };
+        const uint8_t *par_in[FEC_RS_MAX_M] = { NULL, NULL, NULL, NULL };
+        for (size_t j = 0; j < k; j++) {
+            enc_ptrs[j] = orig + j * len;
+            dec_ptrs[j] = work + j * len;
+        }
+        for (size_t r = 0; r < m; r++) {
+            par_out[r] = par + r * len;
+            par_in[r]  = par_out[r];
+        }
+        fec_rs_encode(enc_ptrs, k, m, len, par_out);
+
+        bool present[FEC_RS_MAX_K];
+        const uint8_t *par_no_p0[FEC_RS_MAX_M] = { NULL, par_in[1], par_in[2], par_in[3] };
+        /* All C(8,2) = 28 patterns (with P0..P3, plus P0-lost {P1,P2,P3}) */
+        for (size_t a = 0; a < k; a++) {
+            for (size_t b = a + 1U; b < k; b++) {
+                memcpy(work, orig, k * len);
+                for (size_t j = 0; j < k; j++) present[j] = true;
+                present[a] = present[b] = false;
+                memset(dec_ptrs[a], 0x11, len);
+                memset(dec_ptrs[b], 0x22, len);
+                assert(fec_rs_decode(dec_ptrs, present, k, m, len, par_in) == 2);
+                assert(present[a] && present[b] && memcmp(work, orig, k * len) == 0);
+
+                memcpy(work, orig, k * len);
+                for (size_t j = 0; j < k; j++) present[j] = true;
+                present[a] = present[b] = false;
+                memset(dec_ptrs[a], 0x33, len);
+                memset(dec_ptrs[b], 0x44, len);
+                assert(fec_rs_decode(dec_ptrs, present, k, m, len, par_no_p0) == 2);
+                assert(present[a] && present[b] && memcmp(work, orig, k * len) == 0);
+            }
+        }
+
+        /* All C(8,3) = 56 patterns (with P0..P3, plus P0-lost {P1,P2,P3}) */
+        for (size_t a = 0; a < k; a++) {
+            for (size_t b = a + 1U; b < k; b++) {
+                for (size_t c = b + 1U; c < k; c++) {
+                    memcpy(work, orig, k * len);
+                    for (size_t j = 0; j < k; j++) present[j] = true;
+                    present[a] = present[b] = present[c] = false;
+                    memset(dec_ptrs[a], 0x55, len);
+                    memset(dec_ptrs[b], 0x66, len);
+                    memset(dec_ptrs[c], 0x77, len);
+                    assert(fec_rs_decode(dec_ptrs, present, k, m, len, par_in) == 3);
+                    assert(present[a] && present[b] && present[c] && memcmp(work, orig, k * len) == 0);
+
+                    memcpy(work, orig, k * len);
+                    for (size_t j = 0; j < k; j++) present[j] = true;
+                    present[a] = present[b] = present[c] = false;
+                    memset(dec_ptrs[a], 0x88, len);
+                    memset(dec_ptrs[b], 0x99, len);
+                    memset(dec_ptrs[c], 0xAA, len);
+                    assert(fec_rs_decode(dec_ptrs, present, k, m, len, par_no_p0) == 3);
+                    assert(present[a] && present[b] && present[c] && memcmp(work, orig, k * len) == 0);
+                }
+            }
+        }
+
+        /* All C(8,4) = 70 patterns */
+        for (size_t a = 0; a < k; a++) {
+            for (size_t b = a + 1U; b < k; b++) {
+                for (size_t c = b + 1U; c < k; c++) {
+                    for (size_t d = c + 1U; d < k; d++) {
+                        memcpy(work, orig, k * len);
+                        for (size_t j = 0; j < k; j++) present[j] = true;
+                        present[a] = present[b] = present[c] = present[d] = false;
+                        memset(dec_ptrs[a], 0xBB, len);
+                        memset(dec_ptrs[b], 0xCC, len);
+                        memset(dec_ptrs[c], 0xDD, len);
+                        memset(dec_ptrs[d], 0xEE, len);
+                        assert(fec_rs_decode(dec_ptrs, present, k, m, len, par_in) == 4);
+                        assert(present[a] && present[b] && present[c] && present[d]);
+                        assert(memcmp(work, orig, k * len) == 0);
+                    }
+                }
+            }
+        }
+
+        free(orig_raw);
+        free(work_raw);
+        free(par_raw);
+    }
+
+    /* RS(10,2) all C(10,2) = 45 patterns at unaligned 1446 B */
+    {
+        const size_t k = 10U, m = 2U, len = 1446U;
+        uint8_t *orig_raw = (uint8_t *)malloc(k * len + 16U);
+        uint8_t *work_raw = (uint8_t *)malloc(k * len + 16U);
+        uint8_t *par_raw  = (uint8_t *)malloc(m * len + 16U);
+        assert(orig_raw && work_raw && par_raw);
+
+        uint8_t *orig = orig_raw + 1U;
+        uint8_t *work = work_raw + 2U;
+        uint8_t *par  = par_raw + 3U;
+        for (size_t i = 0; i < k * len; i++) {
+            orig[i] = (uint8_t)((i * 109U + 0x17U) & 0xFFU);
+        }
+
+        const uint8_t *enc_ptrs[FEC_RS_MAX_K];
+        uint8_t *dec_ptrs[FEC_RS_MAX_K];
+        uint8_t *par_out[FEC_RS_MAX_M] = { par, par + len, NULL, NULL };
+        const uint8_t *par_in[FEC_RS_MAX_M] = { par, par + len, NULL, NULL };
+        for (size_t j = 0; j < k; j++) {
+            enc_ptrs[j] = orig + j * len;
+            dec_ptrs[j] = work + j * len;
+        }
+        fec_rs_encode(enc_ptrs, k, m, len, par_out);
+
+        bool present[FEC_RS_MAX_K];
+        for (size_t a = 0; a < k; a++) {
+            for (size_t b = a + 1U; b < k; b++) {
+                memcpy(work, orig, k * len);
+                for (size_t j = 0; j < k; j++) present[j] = true;
+                present[a] = present[b] = false;
+                memset(dec_ptrs[a], 0xF0, len);
+                memset(dec_ptrs[b], 0x0F, len);
+                assert(fec_rs_decode(dec_ptrs, present, k, m, len, par_in) == 2);
+                assert(present[a] && present[b] && memcmp(work, orig, k * len) == 0);
+            }
+        }
+
+        free(orig_raw);
+        free(work_raw);
+        free(par_raw);
+    }
+}
+
+
+static void test_simd_ab_metrics(void) {
+    /* 1. Single-core (C6) CPU delta */
+    uint32_t prev_idle1[2] = { 1000U, 0U };
+    uint32_t cur_idle1[2]  = { 1400U, 0U };
+    simd_ab_cpu_t cpu;
+    assert(simd_ab_compute_cpu_delta(2000U, 3000U, prev_idle1, cur_idle1, 1U, &cpu));
+    assert(cpu.valid);
+    assert(cpu.num_cores == 1U);
+    assert(cpu.total_pct > 59.9f && cpu.total_pct < 60.1f);
+    assert(cpu.core_pct[0] > 59.9f && cpu.core_pct[0] < 60.1f);
+
+    /* 2. Dual-core (S3) CPU delta + 32-bit wrap-around */
+    uint32_t prev_idle2[2] = { 0xFFFFFF00U, 0xFFFFFE00U };
+    uint32_t cur_idle2[2]  = { 0x00000000U, 0x00000100U }; /* d_idle = 256, 768 */
+    assert(simd_ab_compute_cpu_delta(0xFFFFFC00U, 0x00000000U, prev_idle2, cur_idle2, 2U, &cpu)); /* d_total = 1024 */
+    assert(cpu.valid);
+    assert(cpu.num_cores == 2U);
+    assert(cpu.core_pct[0] > 74.9f && cpu.core_pct[0] < 75.1f); /* 1 - 256/1024 = 75% */
+    assert(cpu.core_pct[1] > 24.9f && cpu.core_pct[1] < 25.1f); /* 1 - 768/1024 = 25% */
+    assert(cpu.total_pct   > 49.9f && cpu.total_pct   < 50.1f); /* avg = 50% */
+
+    /* 3. Zero delta & invalid args */
+    assert(!simd_ab_compute_cpu_delta(5000U, 5000U, prev_idle1, cur_idle1, 1U, &cpu));
+    assert(!cpu.valid);
+    assert(!simd_ab_compute_cpu_delta(1000U, 2000U, prev_idle1, cur_idle1, 0U, &cpu));
+    assert(!simd_ab_compute_cpu_delta(1000U, 2000U, prev_idle1, cur_idle1, 3U, &cpu));
+
+    /* 4. FEC cycle counters */
+    simd_ab_fec_reset();
+    simd_ab_fec_record_encode_cycles(2400U); /* 10 us @ 240 MHz */
+    simd_ab_fec_record_encode_cycles(4800U); /* 20 us @ 240 MHz */
+    simd_ab_fec_record_decode_cycles(7200U); /* 30 us @ 240 MHz */
+    simd_ab_fec_snap_t snap;
+    simd_ab_fec_snapshot(&snap);
+    assert(snap.enc_calls == 2ULL && snap.enc_cycles == 7200ULL);
+    assert(snap.dec_calls == 1ULL && snap.dec_cycles == 7200ULL);
+
+    /* 5. Line formatting (S3 dual-core PIE) */
+    simd_ab_cpu_t s3_cpu = { .valid = true, .num_cores = 2U, .total_pct = 42.5f, .core_pct = { 65.0f, 20.0f } };
+    simd_ab_temp_t temp = { .valid = true, .celsius = 54.2f };
+    simd_ab_fec_snap_t win = { .enc_calls = 1ULL, .enc_cycles = 4800ULL, .dec_calls = 0ULL, .dec_cycles = 0ULL };
+    char line[280];
+    int n = simd_ab_format_line(line, sizeof(line), "BENCH_TX", "esp32s3_pie", 25.40,
+                                &s3_cpu, &temp, &snap, &win, 240U);
+    assert(n > 0 && (size_t)n < sizeof(line));
+    assert(strstr(line, "SIMD_AB[BENCH_TX backend=esp32s3_pie]") != NULL);
+    assert(strstr(line, "tp=25.40Mbps") != NULL);
+    assert(strstr(line, "cpu=42.5%(c0=65.0%,c1=20.0%)") != NULL);
+    assert(strstr(line, "temp=54.2C") != NULL);
+    assert(strstr(line, "fec_enc: n=2 cum=30us avg=15.00us (win: n=1 avg=20.00us)") != NULL);
+    assert(strstr(line, "fec_dec: n=1 cum=30us avg=30.00us") != NULL);
+
+    /* 6. Line formatting (C6 single-core C-opt + n/a fallbacks) */
+    simd_ab_cpu_t c6_cpu = { .valid = false };
+    simd_ab_temp_t no_temp = { .valid = false };
+    n = simd_ab_format_line(line, sizeof(line), "BENCH_RX", "c_opt", 21.70,
+                            &c6_cpu, &no_temp, &snap, NULL, 160U);
+    assert(n > 0 && (size_t)n < sizeof(line));
+    assert(strstr(line, "SIMD_AB[BENCH_RX backend=c_opt]") != NULL);
+    assert(strstr(line, "cpu=n/a") != NULL);
+    assert(strstr(line, "temp=n/a") != NULL);
+
+    simd_ab_fec_reset();
+    simd_ab_fec_snapshot(&snap);
+    assert(snap.enc_calls == 0ULL && snap.dec_calls == 0ULL);
+}
+
+
+static void test_video_fps_and_rate_fixes(void) {
+    /* 1. 500 ms epoch FPS normalization: 15 frames in 0.5 s == 30.0 FPS */
+    double fps = vid_adapt_compute_tx_fps(15U, 0.5);
+    assert(fps > 29.9 && fps < 30.1);
+    assert(vid_adapt_compute_tx_fps(16U, 0.5) > 31.9 && vid_adapt_compute_tx_fps(16U, 0.5) < 32.1);
+    assert(vid_adapt_compute_tx_fps(15U, 0.0) == 0.0);
+
+    /* 2. Unsaturated app-limited video (5.25 Mbps, PER=0%, stale=0) must NOT feed goodput to rate_ctrl */
+    assert(vid_adapt_rate_ctrl_goodput_mbps(5.25, 0.0f, 0U) == 0.0f);
+    assert(vid_adapt_rate_ctrl_goodput_mbps(5.25, 1.9f, 0U) == 0.0f);
+    /* Congested/lossy video MUST feed goodput to rate_ctrl */
+    assert(vid_adapt_rate_ctrl_goodput_mbps(5.25, 2.0f, 0U) > 5.2f);
+    assert(vid_adapt_rate_ctrl_goodput_mbps(5.25, 0.0f, 1U) > 5.2f);
+
+    /* End-to-end check: unsaturated 5.25 Mbps at HT20 MCS7L (rung 7, HT20 ceiling) with PER=0%, SNR=31 dB must HOLD, not down-probe */
+    rate_ctrl_state_t rc;
+    rate_ctrl_init(&rc, 7, false);
+    for (int i = 0; i < 12; i++) {
+        float gp = vid_adapt_rate_ctrl_goodput_mbps(5.25, 0.0f, 0U);
+        rate_ctrl_action_t act = rate_ctrl_step_ex(&rc, 31, 0.0f, gp, 0U, 0U, 0U, 31);
+        assert(act == RATE_ACT_HOLD);
+        assert(rc.rung == 7);
+    }
+
+    /* Contrast: feeding ungated 5.25 Mbps into rate_ctrl_step_ex triggers false down-probe within 2 epochs */
+    rate_ctrl_state_t rc_ungated;
+    rate_ctrl_init(&rc_ungated, 7, false);
+    bool down_probed = false;
+    for (int i = 0; i < 4; i++) {
+        rate_ctrl_action_t act = rate_ctrl_step_ex(&rc_ungated, 31, 0.0f, 5.25f, 0U, 0U, 0U, 31);
+        if (act == RATE_ACT_FAST_DOWN && rc_ungated.rung < 7) {
+            down_probed = true;
+            break;
+        }
+    }
+    assert(down_probed);
+
+    /* 3. With allow_ht40=true from initial HT20 MCS7L, clean epoch upgrades to HT40 MCS4L (rung 8) at SNR>=32 dB */
+    rate_ctrl_state_t rc_ht40;
+    rate_ctrl_init(&rc_ht40, 7, true);
+    bool upgraded_ht40 = false;
+    for (int i = 0; i < 8; i++) {
+        float gp = vid_adapt_rate_ctrl_goodput_mbps(5.25, 0.0f, 0U);
+        rate_ctrl_action_t act = rate_ctrl_step_ex(&rc_ht40, 36, 0.0f, gp, 0U, 0U, 0U, 36);
+        if (act == RATE_ACT_BW_UP && rc_ht40.rung == 8) {
+            upgraded_ht40 = true;
+            break;
+        }
+    }
+    assert(upgraded_ht40);
+
+    /* 4. H1: Low-SNR link (23..31 dB) with allow_ht40=true must NOT jump to HT40 MCS4L (rung 8);
+     *    rungs 4..6 may still step up within HT20 when SNR supports the next HT20 rung. */
+    const int low_snrs[] = { 23, 25, 28, 31 };
+    for (size_t s = 0; s < sizeof(low_snrs) / sizeof(low_snrs[0]); s++) {
+        int snr = low_snrs[s];
+        int init_r = rate_ctrl_choose_initial_rung(snr, true);
+        assert(init_r <= RATE_CTRL_MAX_HT20_RUNG);
+        rate_ctrl_state_t rc_low;
+        rate_ctrl_init(&rc_low, init_r, true);
+        for (int i = 0; i < 12; i++) {
+            float gp = vid_adapt_rate_ctrl_goodput_mbps(5.25, 0.0f, 0U);
+            rate_ctrl_action_t act = rate_ctrl_step_ex(&rc_low, snr, 0.0f, gp, 0U, 0U, 0U, snr);
+            assert(act != RATE_ACT_BW_UP);
+            assert(rc_low.rung <= RATE_CTRL_MAX_HT20_RUNG);
+        }
+    }
+
+    /* 5. H2: RX HT40 listening secondary channel across handshake and VID_MSG_CH_SWITCH */
+    assert(chan_select_rx_listen_sec(1U, false, CHAN_SEC_NONE) == CHAN_SEC_ABOVE);
+    assert(chan_select_rx_listen_sec(6U, false, CHAN_SEC_NONE) == CHAN_SEC_ABOVE);
+    assert(chan_select_rx_listen_sec(11U, false, CHAN_SEC_NONE) == CHAN_SEC_BELOW);
+    assert(chan_select_rx_listen_sec(13U, false, CHAN_SEC_NONE) == CHAN_SEC_BELOW);
+    /* Preserve explicit HT40 secondary (e.g. Ch6- from auto-scan candidate) */
+    assert(chan_select_rx_listen_sec(6U, true, CHAN_SEC_BELOW) == CHAN_SEC_BELOW);
+    /* Fallback to deterministic JP secondary if HT40 flag set but sec is NONE */
+    assert(chan_select_rx_listen_sec(13U, true, CHAN_SEC_NONE) == CHAN_SEC_BELOW);
+    assert(chan_select_rx_listen_sec(0U, false, CHAN_SEC_NONE) == CHAN_SEC_NONE);
+
+    /* 6. M1: Clean unsaturated video still preserves link_obs airtime telemetry (CLEAN, not IDLE)
+     *    and shares the same saturation predicate for chan_retreat. */
+    assert(!vid_adapt_is_link_saturated(0.0f, 0U));
+    assert(!vid_adapt_is_link_saturated(1.9f, 0U));
+    assert(vid_adapt_is_link_saturated(2.0f, 0U));
+    assert(vid_adapt_is_link_saturated(0.0f, 1U));
+    /* Simulate 200 packets at HT20 MCS7L (ideal 520 us/pkt) taking 104 ms active airtime -> CLEAN */
+    link_obs_t clean_obs = link_obs_compute(7, 200U, 0U, 104000ULL, 0.0f, 0U, 0U, 0U, 0U, 200U);
+    assert(clean_obs.regime == LINK_OBS_CLEAN);
+    assert(clean_obs.air_infl > 0.9f && clean_obs.air_infl < 1.1f);
+}
+
+
+static void test_sleep_now_cmd_and_remote(void) {
+    /* 1. Duration resolution: explicit > saved NVS > default IDLE_SLEEP_WAKE_PERIOD_S (15 s) */
+    assert(idle_sleep_resolve_now_sec(0U, 0U) == IDLE_SLEEP_WAKE_PERIOD_S);
+    assert(idle_sleep_resolve_now_sec(0U, 120U) == 120U);
+    assert(idle_sleep_resolve_now_sec(60U, 120U) == 60U);
+    assert(idle_sleep_resolve_now_sec(5U, 120U) == 120U);  /* < min_s ignored -> saved */
+    assert(idle_sleep_resolve_now_sec(5U, 0U) == IDLE_SLEEP_WAKE_PERIOD_S);
+
+    /* 2. CLI parsing: local `sleep now [sec]` and `remote sleep now [sec]` */
+    rt_cfg_cmd_t c = rt_cfg_parse_line("sleep now");
+    assert(c.type == RT_CFG_CMD_SLEEP_NOW && c.sleep_sec == 0U);
+    c = rt_cfg_parse_line("SLEEP NOW 300");
+    assert(c.type == RT_CFG_CMD_SLEEP_NOW && c.sleep_sec == 300U);
+    c = rt_cfg_parse_line("sleep now 5");
+    assert(c.type == RT_CFG_CMD_INVALID);
+    c = rt_cfg_parse_line("sleep now 0");
+    assert(c.type == RT_CFG_CMD_INVALID);
+
+    c = rt_cfg_parse_line("remote sleep now");
+    assert(c.type == RT_CFG_CMD_REMOTE_SLEEP_NOW && c.sleep_sec == 0U);
+    c = rt_cfg_parse_line("remote sleep now 180");
+    assert(c.type == RT_CFG_CMD_REMOTE_SLEEP_NOW && c.sleep_sec == 180U);
+    c = rt_cfg_parse_line("remote sleep now 5");
+    assert(c.type == RT_CFG_CMD_INVALID);
+
+    /* 3. Remote cfg wire encode/decode (plain & HMAC-SHA256 auth) */
+    assert(remote_cfg_op_valid((uint8_t)REMOTE_CFG_OP_SLEEP_NOW, 0U));
+    assert(remote_cfg_op_valid((uint8_t)REMOTE_CFG_OP_SLEEP_NOW, 60U));
+    assert(!remote_cfg_op_valid((uint8_t)REMOTE_CFG_OP_SLEEP_NOW, 5U));
+    assert(strcmp(remote_cfg_op_name(REMOTE_CFG_OP_SLEEP_NOW), "sleep_now") == 0);
+
+    uint8_t wire[sizeof(remote_cfg_auth_req_t)];
+    size_t n = remote_cfg_encode_req(wire, sizeof(wire), REMOTE_CFG_OP_SLEEP_NOW, 0U, 42U);
+    assert(n == sizeof(remote_cfg_req_t));
+    remote_cfg_req_t req;
+    assert(remote_cfg_decode_req(wire, n, &req));
+    assert(req.op == (uint8_t)REMOTE_CFG_OP_SLEEP_NOW && req.arg0 == 0U && req.seq == 42U);
+
+    uint8_t psk[32];
+    memset(psk, 0x5A, sizeof(psk));
+    n = remote_cfg_encode_auth_req(wire, sizeof(wire), REMOTE_CFG_OP_SLEEP_NOW, 90U, 43U, 0x12345678ULL, psk);
+    assert(n == sizeof(remote_cfg_auth_req_t));
+    mega_auth_state_t ctx;
+    mega_auth_init(&ctx);
+    assert(mega_auth_set_psk(&ctx, psk, true));
+    uint64_t nonce_out = 0U;
+    assert(remote_cfg_decode_req_ex(wire, n, &ctx, &req, &nonce_out));
+    assert(req.op == (uint8_t)REMOTE_CFG_OP_SLEEP_NOW && req.arg0 == 90U && nonce_out == 0x12345678ULL);
+}
+
 int main(void) {
+    test_simd_ab_metrics();
+    test_mega_vec();
+    test_fec_rs_exhaustive_multi_loss();
+    test_fec_rs_chunk_boundaries();
     test_fec_rs2_block(8, 256);
     test_fec_rs2_block(10, 197);
     test_fec_rs2_block(4, 33);
@@ -4064,8 +4753,10 @@ int main(void) {
     test_rx_fb_trig();
     test_remote_cfg();
     test_idle_sleep();
+    test_sleep_now_cmd_and_remote();
     test_tx_probe_acct();
     test_vid_adapt();
+    test_video_fps_and_rate_fixes();
     test_latency_stats();
     test_chan_select();
     test_chan_retreat();

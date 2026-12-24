@@ -1,7 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fec_rs2.h"
+#include "mega_vec.h"
+#include "simd_ab_metrics.h"
+
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#if defined(CONFIG_ESPNOW_MEGA_AB_METRICS)
+#include "esp_cpu.h"
+#endif
+#endif
 
 #include <string.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FEC_NOINLINE __attribute__((noinline))
+#define FEC_RESTRICT __restrict__
+#else
+#define FEC_NOINLINE
+#define FEC_RESTRICT
+#endif
 
 /* GF(2^8) tables with primitive polynomial 0x11D, generator alpha = 2 */
 static uint8_t s_gf_exp[512];
@@ -46,89 +63,95 @@ static inline uint8_t gf_alpha_pow(size_t i) {
     return s_gf_exp[i % 255];
 }
 
-/* Word-wide (32-bit) XOR safe under strict aliasing and unaligned access (UBSan clean). */
-static inline void xor_buf(uint8_t *dst, const uint8_t *src, size_t len) {
-    size_t b = 0;
-    for (; b + 4U <= len; b += 4U) {
-        uint32_t d, s;
-        memcpy(&d, dst + b, 4U);
-        memcpy(&s, src + b, 4U);
-        d ^= s;
-        memcpy(dst + b, &d, 4U);
-    }
-    for (; b < len; b++) {
-        dst[b] ^= src[b];
-    }
-}
-
-/* Build 256-entry branchless GF(2^8) multiply table for a single scalar coefficient. */
-static void gf_build_mul_table(uint8_t coeff, uint8_t tbl[256]) {
-    tbl[0] = 0U;
-    if (coeff == 0U) {
-        memset(tbl, 0, 256U);
-        return;
-    }
-    int log_c = (int)s_gf_log[coeff];
-    for (int v = 1; v < 256; v++) {
-        tbl[v] = s_gf_exp[log_c + (int)s_gf_log[v]];
-    }
-}
-
-static void xor_mul_buf(uint8_t *dst, const uint8_t *src, uint8_t coeff, size_t len) {
-    if (coeff == 0U) {
-        return;
-    }
-    if (coeff == 1U) {
-        xor_buf(dst, src, len);
-        return;
-    }
-    uint8_t tbl[256];
-    gf_build_mul_table(coeff, tbl);
-    for (size_t b = 0; b < len; b++) {
-        dst[b] ^= tbl[src[b]];
-    }
-}
-
-/* Column-scaled Cauchy matrix in GF(2^8):
+/*
+ * Precomputed column-scaled Cauchy matrix in GF(2^8) (poly 0x11D):
  *   x_r = 0x80 + r (r = 0..3), y_j = j (j = 0..15)
  *   C[0][j] = 1
  *   C[r][j] = (x_0 ^ y_j) / (x_r ^ y_j)
  */
+static const uint8_t s_cauchy_coeff[FEC_RS_MAX_M][FEC_RS_MAX_K] = {
+    { 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U },
+    { 0x55U, 0x1AU, 0x1CU, 0xA0U, 0xCDU, 0x7DU, 0xB1U, 0xE5U, 0x30U, 0x48U, 0x2CU, 0x26U, 0x68U, 0x52U, 0xF4U, 0x03U },
+    { 0x5EU, 0x3BU, 0x37U, 0xA9U, 0xD4U, 0x7CU, 0xF9U, 0x84U, 0x4FU, 0x5BU, 0x93U, 0x63U, 0x05U, 0xF6U, 0xA7U, 0xD3U },
+    { 0x26U, 0xFFU, 0xFDU, 0x2CU, 0xCCU, 0x30U, 0x48U, 0x85U, 0x76U, 0x68U, 0x52U, 0xDAU, 0x03U, 0x07U, 0xBAU, 0xF4U },
+};
+
 static inline uint8_t cauchy_coeff(size_t r, size_t j) {
-    if (r == 0) {
-        return 1U;
-    }
-    uint8_t num = (uint8_t)(0x80U ^ (uint8_t)j);
-    uint8_t den = (uint8_t)((0x80U + (uint8_t)r) ^ (uint8_t)j);
-    return gf_mul(num, gf_inv(den));
+    return s_cauchy_coeff[r][j];
 }
 
-void fec_rs2_encode(const uint8_t *const *data, size_t k, size_t len,
-                    uint8_t *p0_out, uint8_t *p1_out) {
-    gf_init_tables();
-    if (k == 0 || k > FEC_RS2_MAX_K || len == 0) {
+/*
+ * Build 4-bit split GF(2^8) multiply tables (32 B total) for branchless
+ * in-place recovery: coeff * x == lo[x & 0x0F] ^ hi[x >> 4].
+ */
+static void gf_build_nibble_tables(uint8_t coeff, uint8_t lo[16], uint8_t hi[16]) {
+    lo[0] = 0U;
+    hi[0] = 0U;
+    if (coeff == 0U) {
+        memset(lo, 0, 16U);
+        memset(hi, 0, 16U);
         return;
     }
-    if (p0_out) {
-        memset(p0_out, 0, len);
+    int log_c = (int)s_gf_log[coeff];
+    for (int v = 1; v < 16; v++) {
+        lo[v] = s_gf_exp[log_c + (int)s_gf_log[v]];
+        hi[v] = s_gf_exp[log_c + (int)s_gf_log[v << 4]];
     }
-    if (p1_out) {
-        memset(p1_out, 0, len);
+}
+
+static void gf_scale_inplace(uint8_t *buf, uint8_t coeff, size_t len) {
+    if (coeff == 1U) {
+        return;
+    }
+    if (coeff == 0U) {
+        memset(buf, 0, len);
+        return;
+    }
+    uint8_t lo[16];
+    uint8_t hi[16];
+    gf_build_nibble_tables(coeff, lo, hi);
+    for (size_t b = 0; b < len; b++) {
+        uint8_t v = buf[b];
+        buf[b] = (uint8_t)(lo[v & 0x0FU] ^ hi[v >> 4]);
+    }
+}
+
+static void fec_rs2_encode_impl(const uint8_t *const *data, size_t k, size_t len,
+                                uint8_t *p0_out, uint8_t *p1_out) {
+    gf_init_tables();
+    if (!data || k == 0 || k > FEC_RS2_MAX_K || len == 0) {
+        return;
     }
 
-    for (size_t i = 0; i < k; i++) {
-        const uint8_t *src = data[i];
-        if (p0_out) {
-            xor_buf(p0_out, src, len);
+    if (p0_out && p1_out) {
+        memset(p0_out, 0, len);
+        memset(p1_out, 0, len);
+        uint8_t *dsts[2] = { p0_out, p1_out };
+        for (size_t i = 0; i < k; i++) {
+            uint8_t coeffs[2] = { 1U, gf_alpha_pow(i) };
+            mega_vec_gf256_mul_acc_multi(dsts, coeffs, 2U, data[i], len);
         }
-        if (p1_out) {
-            xor_mul_buf(p1_out, src, gf_alpha_pow(i), len);
+        return;
+    }
+
+    if (p0_out) {
+        memcpy(p0_out, data[0], len);
+        for (size_t i = 1; i < k; i++) {
+            mega_vec_xor_acc(p0_out, data[i], len);
+        }
+        return;
+    }
+
+    if (p1_out) {
+        memset(p1_out, 0, len);
+        for (size_t i = 0; i < k; i++) {
+            mega_vec_gf256_mul_acc(p1_out, data[i], gf_alpha_pow(i), len);
         }
     }
 }
 
-int fec_rs2_decode(uint8_t *const *data, bool *present, size_t k, size_t len,
-                   const uint8_t *p0, const uint8_t *p1) {
+static int fec_rs2_decode_impl(uint8_t *const *data, bool *present, size_t k, size_t len,
+                               const uint8_t *p0, const uint8_t *p1) {
     gf_init_tables();
     if (!data || !present || k == 0 || k > FEC_RS2_MAX_K || len == 0) {
         return -1;
@@ -159,10 +182,7 @@ int fec_rs2_decode(uint8_t *const *data, bool *present, size_t k, size_t len,
             memcpy(dst, p0, len);
             for (size_t i = 0; i < k; i++) {
                 if (i == a) continue;
-                const uint8_t *src = data[i];
-                for (size_t b = 0; b < len; b++) {
-                    dst[b] ^= src[b];
-                }
+                mega_vec_xor_acc(dst, data[i], len);
             }
             present[a] = true;
             return 1;
@@ -172,15 +192,9 @@ int fec_rs2_decode(uint8_t *const *data, bool *present, size_t k, size_t len,
             memcpy(dst, p1, len);
             for (size_t i = 0; i < k; i++) {
                 if (i == a) continue;
-                const uint8_t *src = data[i];
-                uint8_t c = gf_alpha_pow(i);
-                for (size_t b = 0; b < len; b++) {
-                    dst[b] ^= gf_mul(c, src[b]);
-                }
+                mega_vec_gf256_mul_acc(dst, data[i], gf_alpha_pow(i), len);
             }
-            for (size_t b = 0; b < len; b++) {
-                dst[b] = gf_mul(inv_a, dst[b]);
-            }
+            gf_scale_inplace(dst, inv_a, len);
             present[a] = true;
             return 1;
         }
@@ -201,39 +215,43 @@ int fec_rs2_decode(uint8_t *const *data, bool *present, size_t k, size_t len,
     uint8_t *da = data[a];
     uint8_t *db = data[b_idx];
 
-    /* Compute syndromes S0 in da and S1 in db */
+    /* Compute syndromes S0 in da and S1 in db (single-pass read per chunk) */
     memcpy(da, p0, len);
     memcpy(db, p1, len);
+    uint8_t *dsts[2] = { da, db };
     for (size_t i = 0; i < k; i++) {
         if (i == a || i == b_idx) continue;
-        const uint8_t *src = data[i];
-        uint8_t ci = gf_alpha_pow(i);
-        for (size_t j = 0; j < len; j++) {
-            da[j] ^= src[j];
-            db[j] ^= gf_mul(ci, src[j]);
-        }
+        uint8_t coeffs[2] = { 1U, gf_alpha_pow(i) };
+        mega_vec_gf256_mul_acc_multi(dsts, coeffs, 2U, data[i], len);
     }
 
     /* Solve: Db = (ca ^ cb)^-1 * (S1 ^ ca*S0), Da = S0 ^ Db */
-    for (size_t j = 0; j < len; j++) {
-        uint8_t s0 = da[j];
-        uint8_t s1 = db[j];
-        uint8_t val_b = gf_mul(inv_diff, (uint8_t)(s1 ^ gf_mul(ca, s0)));
-        uint8_t val_a = (uint8_t)(s0 ^ val_b);
-        da[j] = val_a;
-        db[j] = val_b;
-    }
+    mega_vec_gf256_mul_acc(db, da, ca, len);
+    gf_scale_inplace(db, inv_diff, len);
+    mega_vec_xor_acc(da, db, len);
 
     present[a] = true;
     present[b_idx] = true;
     return 2;
 }
 
-void fec_rs_encode(const uint8_t *const *data, size_t k, size_t m, size_t len,
-                   uint8_t *const *parity_out) {
-    gf_init_tables();
+static void fec_rs_encode_impl(const uint8_t *const *data, size_t k, size_t m, size_t len,
+                               uint8_t *const *parity_out) {
     if (!data || !parity_out || k == 0 || k > FEC_RS_MAX_K ||
         m == 0 || m > FEC_RS_MAX_M || len == 0) {
+        return;
+    }
+
+    /* Fast path: RS(K,1) pure XOR parity (avoids zeroing + first XOR pass) */
+    if (m == 1U) {
+        uint8_t *p0 = parity_out[0];
+        if (!p0) {
+            return;
+        }
+        memcpy(p0, data[0], len);
+        for (size_t j = 1; j < k; j++) {
+            mega_vec_xor_acc(p0, data[j], len);
+        }
         return;
     }
 
@@ -243,18 +261,13 @@ void fec_rs_encode(const uint8_t *const *data, size_t k, size_t m, size_t len,
         }
     }
 
+    /* Single-read multi-parity accumulation across all m parities per source chunk */
     for (size_t j = 0; j < k; j++) {
-        const uint8_t *src = data[j];
-        if (parity_out[0]) {
-            xor_buf(parity_out[0], src, len);
+        uint8_t coeffs[FEC_RS_MAX_M];
+        for (size_t r = 0; r < m; r++) {
+            coeffs[r] = cauchy_coeff(r, j);
         }
-        for (size_t r = 1; r < m; r++) {
-            uint8_t *pr = parity_out[r];
-            if (!pr) {
-                continue;
-            }
-            xor_mul_buf(pr, src, cauchy_coeff(r, j), len);
-        }
+        mega_vec_gf256_mul_acc_multi(parity_out, coeffs, m, data[j], len);
     }
 }
 
@@ -304,9 +317,8 @@ static bool gf_invert_matrix(uint8_t mat[FEC_RS_MAX_M][FEC_RS_MAX_M],
     return true;
 }
 
-int fec_rs_decode(uint8_t *const *data, bool *present, size_t k, size_t m, size_t len,
-                  const uint8_t *const *parity) {
-    gf_init_tables();
+static int fec_rs_decode_impl(uint8_t *const *data, bool *present, size_t k, size_t m, size_t len,
+                              const uint8_t *const *parity) {
     if (!data || !present || !parity || k == 0 || k > FEC_RS_MAX_K ||
         m == 0 || m > FEC_RS_MAX_M || len == 0) {
         return -1;
@@ -350,11 +362,13 @@ int fec_rs_decode(uint8_t *const *data, bool *present, size_t k, size_t m, size_
             if (!present[j]) {
                 continue;
             }
-            xor_buf(dst, data[j], len);
+            mega_vec_xor_acc(dst, data[j], len);
         }
         present[a] = true;
         return 1;
     }
+
+    gf_init_tables();
 
     /* Build e x e Cauchy submatrix for (prow[0..e-1], miss[0..e-1]) and invert */
     uint8_t mat[FEC_RS_MAX_M][FEC_RS_MAX_M];
@@ -368,39 +382,40 @@ int fec_rs_decode(uint8_t *const *data, bool *present, size_t k, size_t m, size_
         return -1;
     }
 
-    /* Compute syndromes S[row] in-place inside data[miss[row]] */
-    for (size_t row = 0; row < e; row++) {
-        memcpy(data[miss[row]], parity[prow[row]], len);
+    /*
+     * Direct linear recovery via mega_vec (zero temporary buffers, zero scalar nibble LUT):
+     *   D[miss[col]] = sum_row inv[col][row] * P[prow[row]]
+     *                ^ sum_{j present} (sum_row inv[col][row] * C[prow[row]][j]) * D[j]
+     * Dispatches automatically to ESP32-S3 PIE (128-bit Anvin xtime) on S3 and
+     * C-opt on C6/host, while eliminating the 512 B nibble-LUT stack frame.
+     */
+    uint8_t *miss_dsts[FEC_RS_MAX_M];
+    for (size_t col = 0; col < e; col++) {
+        miss_dsts[col] = data[miss[col]];
+        memset(miss_dsts[col], 0, len);
     }
+
+    for (size_t row = 0; row < e; row++) {
+        uint8_t coeffs[FEC_RS_MAX_M];
+        for (size_t col = 0; col < e; col++) {
+            coeffs[col] = inv[col][row];
+        }
+        mega_vec_gf256_mul_acc_multi(miss_dsts, coeffs, e, parity[prow[row]], len);
+    }
+
     for (size_t j = 0; j < k; j++) {
         if (!present[j]) {
             continue;
         }
-        const uint8_t *src = data[j];
-        for (size_t row = 0; row < e; row++) {
-            uint8_t *dst = data[miss[row]];
-            size_t pr = prow[row];
-            if (pr == 0) {
-                xor_buf(dst, src, len);
-            } else {
-                xor_mul_buf(dst, src, cauchy_coeff(pr, j), len);
-            }
-        }
-    }
-
-    /* Recover missing packets in-place: D[miss[col]] = sum_row inv[col][row] * S[row] */
-    for (size_t b = 0; b < len; b++) {
-        uint8_t s[FEC_RS_MAX_M];
-        for (size_t row = 0; row < e; row++) {
-            s[row] = data[miss[row]][b];
-        }
+        uint8_t coeffs[FEC_RS_MAX_M];
         for (size_t col = 0; col < e; col++) {
-            uint8_t acc = 0;
+            uint8_t acc = 0U;
             for (size_t row = 0; row < e; row++) {
-                acc ^= gf_mul(inv[col][row], s[row]);
+                acc ^= gf_mul(inv[col][row], cauchy_coeff(prow[row], j));
             }
-            data[miss[col]][b] = acc;
+            coeffs[col] = acc;
         }
+        mega_vec_gf256_mul_acc_multi(miss_dsts, coeffs, e, data[j], len);
     }
 
     for (size_t col = 0; col < e; col++) {
@@ -655,4 +670,64 @@ bool fec_adapt_update(fec_adapt_state_t *st, float per_pct,
                       uint32_t rx_drops, uint32_t fec_recovered,
                       bool adaptive) {
     return fec_adapt_update_ex(st, per_pct, rx_drops, fec_recovered, 0U, adaptive);
+}
+
+/* --- Public timed wrappers for SIMD A/B telemetry (zero overhead when disabled) --- */
+void fec_rs2_encode(const uint8_t *const *data, size_t k, size_t len,
+                    uint8_t *p0_out, uint8_t *p1_out) {
+#if defined(ESP_PLATFORM) && defined(CONFIG_ESPNOW_MEGA_AB_METRICS)
+    if (!data || k == 0 || k > FEC_RS2_MAX_K || len == 0 || (!p0_out && !p1_out)) {
+        fec_rs2_encode_impl(data, k, len, p0_out, p1_out);
+        return;
+    }
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    fec_rs2_encode_impl(data, k, len, p0_out, p1_out);
+    simd_ab_fec_record_encode_cycles((uint32_t)(esp_cpu_get_cycle_count() - t0));
+#else
+    fec_rs2_encode_impl(data, k, len, p0_out, p1_out);
+#endif
+}
+
+int fec_rs2_decode(uint8_t *const *data, bool *present, size_t k, size_t len,
+                   const uint8_t *p0, const uint8_t *p1) {
+#if defined(ESP_PLATFORM) && defined(CONFIG_ESPNOW_MEGA_AB_METRICS)
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    int ret = fec_rs2_decode_impl(data, present, k, len, p0, p1);
+    if (ret > 0) {
+        simd_ab_fec_record_decode_cycles((uint32_t)(esp_cpu_get_cycle_count() - t0));
+    }
+    return ret;
+#else
+    return fec_rs2_decode_impl(data, present, k, len, p0, p1);
+#endif
+}
+
+void fec_rs_encode(const uint8_t *const *data, size_t k, size_t m, size_t len,
+                   uint8_t *const *parity_out) {
+#if defined(ESP_PLATFORM) && defined(CONFIG_ESPNOW_MEGA_AB_METRICS)
+    if (!data || !parity_out || k == 0 || k > FEC_RS_MAX_K ||
+        m == 0 || m > FEC_RS_MAX_M || len == 0) {
+        fec_rs_encode_impl(data, k, m, len, parity_out);
+        return;
+    }
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    fec_rs_encode_impl(data, k, m, len, parity_out);
+    simd_ab_fec_record_encode_cycles((uint32_t)(esp_cpu_get_cycle_count() - t0));
+#else
+    fec_rs_encode_impl(data, k, m, len, parity_out);
+#endif
+}
+
+int fec_rs_decode(uint8_t *const *data, bool *present, size_t k, size_t m, size_t len,
+                  const uint8_t *const *parity) {
+#if defined(ESP_PLATFORM) && defined(CONFIG_ESPNOW_MEGA_AB_METRICS)
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    int ret = fec_rs_decode_impl(data, present, k, m, len, parity);
+    if (ret > 0) {
+        simd_ab_fec_record_decode_cycles((uint32_t)(esp_cpu_get_cycle_count() - t0));
+    }
+    return ret;
+#else
+    return fec_rs_decode_impl(data, present, k, m, len, parity);
+#endif
 }
