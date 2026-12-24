@@ -979,6 +979,12 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
 
 static const char *RT_CFG_TAG = "rt_cfg";
 static volatile bool s_console_started = false;
+static volatile bool s_ota_bpush_pending = false;
+static portMUX_TYPE  s_ota_bpush_mux     = portMUX_INITIALIZER_UNLOCKED;
+static bool          s_ota_bpush_done    = false;
+static esp_err_t     s_ota_bpush_err     = ESP_OK;
+static uint16_t      s_ota_bpush_chunk_sz = 0U;
+static uint8_t       s_ota_bpush_eff_win  = 0U;
 static uint8_t       s_kconfig_default = 0U;
 static uint8_t       s_active_fixed_ch = 0U;
 static bool          s_bench_cfg_enabled = false;
@@ -1820,18 +1826,26 @@ static void rt_cfg_handle_line(const char *line) {
                 rt_cfg_host_reply("\nOTA_HOST_ERR NO_BPUSH_HOOK\n");
                 return;
             }
+            if (s_ota_bpush_pending || s_ota_bpush_done || s_ota_push_active || s_ota_bin_mode) {
+                rt_cfg_host_reply("\nOTA_HOST_ERR BUSY\n");
+                return;
+            }
             uint16_t chunk_sz = ESPNOW_OTA_HOST_CHUNK;
             uint8_t eff_win = ESPNOW_OTA_WIN_DEFAULT;
+            portENTER_CRITICAL(&s_ota_bpush_mux);
+            s_ota_bpush_done = false;
+            s_ota_bpush_pending = true;
+            portEXIT_CRITICAL(&s_ota_bpush_mux);
             rt_cfg_host_reply("\nOTA_HOST_INFO BEGIN size=%lu chip=%u win=%u\n",
                               (unsigned long)cmd.ota_size, (unsigned)cmd.ota_chip_id,
                               (unsigned)cmd.ota_window);
             esp_err_t err = s_ota_bpush_begin_cb(cmd.ota_size, cmd.ota_chip_id, cmd.ota_sha256,
                                                  cmd.ota_window, &chunk_sz, &eff_win);
-            if (err == ESP_OK) {
-                s_ota_push_active = true;
-                s_ota_bin_mode = true;
-                rt_cfg_host_reply("\nOTA_HOST_BREADY %u %u\n", (unsigned)chunk_sz, (unsigned)eff_win);
-            } else {
+            if (err != ESP_OK) {
+                portENTER_CRITICAL(&s_ota_bpush_mux);
+                s_ota_bpush_pending = false;
+                s_ota_bpush_done = false;
+                portEXIT_CRITICAL(&s_ota_bpush_mux);
                 s_ota_push_active = false;
                 s_ota_bin_mode = false;
                 rt_cfg_host_reply("\nOTA_HOST_ERR BEGIN_0x%x\n", (unsigned)err);
@@ -2531,6 +2545,35 @@ static void rt_cfg_console_task(void *arg) {
     unsigned empty_spins = 0U;
 
     while (1) {
+        bool bpush_done = false;
+        esp_err_t bpush_err = ESP_OK;
+        uint16_t bpush_chunk_sz = 0U;
+        uint8_t bpush_eff_win = 0U;
+        portENTER_CRITICAL(&s_ota_bpush_mux);
+        if (s_ota_bpush_done) {
+            bpush_done = true;
+            bpush_err = s_ota_bpush_err;
+            bpush_chunk_sz = s_ota_bpush_chunk_sz;
+            bpush_eff_win = s_ota_bpush_eff_win;
+            s_ota_bpush_done = false;
+        }
+        portEXIT_CRITICAL(&s_ota_bpush_mux);
+        if (bpush_done) {
+            if (bpush_err == ESP_OK) {
+                pos = 0U;
+                s_ota_push_active = true;
+                s_ota_bin_mode = true;
+                rt_cfg_host_reply("\nOTA_HOST_BREADY %u %u\n", (unsigned)bpush_chunk_sz, (unsigned)bpush_eff_win);
+                rt_cfg_run_bin_loop(stdin_nonblock);
+                continue;
+            } else {
+                s_ota_push_active = false;
+                s_ota_bin_mode = false;
+                rt_cfg_host_reply("\nOTA_HOST_ERR BEGIN_0x%x\n", (unsigned)bpush_err);
+                continue;
+            }
+        }
+
         if (s_ota_bin_mode) {
             pos = 0U;
             rt_cfg_run_bin_loop(stdin_nonblock);
@@ -2582,8 +2625,8 @@ static void rt_cfg_console_task(void *arg) {
             if (pos > 0U && (esp_timer_get_time() - line_last_rx_us) > 2000000LL) {
                 pos = 0U;
             }
-            /* Poll at 1 ms while assembling a multi-packet command (e.g. 91B 'ota bpush') or during OTA */
-            vTaskDelay(pdMS_TO_TICKS((s_ota_push_active || pos > 0U) ? 1 : 20));
+            /* Poll at 1 ms while assembling a multi-packet command (e.g. 91B 'ota bpush'), awaiting async bpush begin, or during OTA */
+            vTaskDelay(pdMS_TO_TICKS((s_ota_push_active || s_ota_bpush_pending || pos > 0U) ? 1 : 20));
         }
     }
 }
@@ -2644,6 +2687,16 @@ void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch) {
 
 bool rt_cfg_console_is_running(void) {
     return s_console_started;
+}
+
+void rt_cfg_console_notify_bpush_begin_done(esp_err_t err, uint16_t chunk_sz, uint8_t eff_win) {
+    portENTER_CRITICAL(&s_ota_bpush_mux);
+    s_ota_bpush_err = err;
+    s_ota_bpush_chunk_sz = chunk_sz;
+    s_ota_bpush_eff_win = eff_win;
+    s_ota_bpush_pending = false;
+    s_ota_bpush_done = true;
+    portEXIT_CRITICAL(&s_ota_bpush_mux);
 }
 
 #endif /* ESP_PLATFORM */

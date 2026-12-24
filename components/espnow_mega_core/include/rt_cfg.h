@@ -282,6 +282,8 @@ void      rt_cfg_console_configure_app_mode(uint8_t default_mode, uint8_t active
 
 void rt_cfg_console_start(uint8_t kconfig_default, uint8_t active_fixed_ch);
 bool rt_cfg_console_is_running(void);
+/* Notify console of async OTA_BEGIN completion (emits OTA_HOST_BREADY or OTA_HOST_ERR). */
+void rt_cfg_console_notify_bpush_begin_done(esp_err_t err, uint16_t chunk_sz, uint8_t eff_win);
 #endif
 
 #ifdef __cplusplus

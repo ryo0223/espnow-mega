@@ -89,7 +89,19 @@ vid_adapt_action_t vid_adapt_update_mode(vid_adapt_state_t *st,
         st->bad_epochs = 0;
         st->clean_epochs++;
 
-        if (st->clean_epochs >= 3 && st->jpeg_quality > st->q_min) {
+        if (st->tier == VID_TIER_VGA && tx_rung >= 7 && rx_fps_x10 >= 180) {
+            /* Recover from 480p fallback straight to 720p after 6 clean epochs (3s)
+             * instead of spending 15s stepping 480p Q32->Q12 (or trapping in deadband). */
+            if (st->clean_epochs >= 6) {
+                st->jpeg_quality = 24;
+                set_tier_bounds(st, VID_TIER_HD);
+                st->clean_epochs = 0;
+                act.changed_tier = true;
+                act.changed_quality = true;
+                act.new_tier = st->tier;
+                act.new_quality = st->jpeg_quality;
+            }
+        } else if (st->clean_epochs >= 3 && st->jpeg_quality > st->q_min) {
             int next_q = st->jpeg_quality - 2;
             if (next_q < st->q_min) next_q = st->q_min;
             st->jpeg_quality = next_q;

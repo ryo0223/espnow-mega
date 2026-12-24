@@ -298,6 +298,35 @@ static esp_err_t ota_svc_push_commit(void) {
     return err;
 }
 
+typedef struct {
+    uint8_t  peer_mac[6];
+    uint16_t chip_id;
+    uint16_t chunk_size;
+    uint8_t  win;
+    uint32_t image_size;
+    uint8_t  sha256[32];
+} ota_bpush_begin_args_t;
+
+static ota_bpush_begin_args_t s_bpush_args;
+
+static void ota_svc_bpush_begin_task(void *arg) {
+    (void)arg;
+    ota_svc_drain_tx_pipeline();
+    if (s_cfg.before_tx_alloc) s_cfg.before_tx_alloc();
+    esp_err_t err = ota_mgr_tx_begin_ex(&s_ota_tx, s_bpush_args.peer_mac,
+                                        s_bpush_args.chip_id, s_bpush_args.image_size,
+                                        s_bpush_args.chunk_size, s_bpush_args.win,
+                                        s_bpush_args.sha256, "host-bpush");
+    if (err == ESP_OK && s_ota_tx.used_ctrl_fallback && s_cfg.restore_peer_rate) {
+        s_cfg.restore_peer_rate();
+    } else if (err != ESP_OK && s_cfg.after_tx_done) {
+        s_cfg.after_tx_done();
+    }
+    atomic_store_explicit(&s_ota_tx_starting, false, memory_order_release);
+    rt_cfg_console_notify_bpush_begin_done(err, s_bpush_args.chunk_size, s_bpush_args.win);
+    vTaskDelete(NULL);
+}
+
 static esp_err_t ota_svc_bpush_begin(uint32_t image_size, uint16_t chip_id,
                                      const uint8_t sha256[32], uint8_t req_win,
                                      uint16_t *chunk_size_out, uint8_t *eff_win_out) {
@@ -308,17 +337,22 @@ static esp_err_t ota_svc_bpush_begin(uint32_t image_size, uint16_t chip_id,
     uint8_t win = espnow_ota_clamp_window(req_win);
     if (chunk_size_out) *chunk_size_out = csz;
     if (eff_win_out) *eff_win_out = win;
+    memcpy(s_bpush_args.peer_mac, peer_mac, 6);
+    s_bpush_args.chip_id    = chip_id;
+    s_bpush_args.chunk_size = csz;
+    s_bpush_args.win        = win;
+    s_bpush_args.image_size = image_size;
+    memcpy(s_bpush_args.sha256, sha256, 32);
     atomic_store_explicit(&s_ota_tx_starting, true, memory_order_release);
-    ota_svc_drain_tx_pipeline();
-    if (s_cfg.before_tx_alloc) s_cfg.before_tx_alloc();
-    esp_err_t err = ota_mgr_tx_begin_ex(&s_ota_tx, peer_mac, chip_id, image_size, csz, win, sha256, "host-bpush");
-    if (err == ESP_OK && s_ota_tx.used_ctrl_fallback && s_cfg.restore_peer_rate) {
-        s_cfg.restore_peer_rate();
-    } else if (err != ESP_OK && s_cfg.after_tx_done) {
-        s_cfg.after_tx_done();
+    BaseType_t rc = xTaskCreate(ota_svc_bpush_begin_task, "ota_bpush", 8192, NULL, 5, NULL);
+    if (rc != pdPASS) {
+        atomic_store_explicit(&s_ota_tx_starting, false, memory_order_release);
+        ESP_LOGE(OTA_SVC_TAG, "FATAL: ota_bpush task create failed (rc=%d, free=%lu B, largest_8bit=%lu B)",
+                 (int)rc, (unsigned long)esp_get_free_heap_size(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        return ESP_ERR_NO_MEM;
     }
-    atomic_store_explicit(&s_ota_tx_starting, false, memory_order_release);
-    return err;
+    return ESP_OK;
 }
 
 static esp_err_t ota_svc_bpush_chunk(uint32_t seq, const uint8_t *payload,
