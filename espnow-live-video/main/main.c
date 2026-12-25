@@ -40,6 +40,9 @@
 #include "simd_ab_metrics.h"
 #include "vid_flash_rec.h" /* Optional (CONFIG_VIDEO_FLASH_REC=n by default); removal guide in vid_flash_rec.h */
 
+/* 16-byte-aligned internal stride for FEC parity scratch (payload size stays 1446 on air). */
+#define VID_CHUNK_PARITY_STRIDE ((VID_CHUNK_PAYLOAD_MAX + 15U) & ~15U)
+
 #if CONFIG_VIDEO_ROLE_TX
 #include "esp_camera.h"
 #else
@@ -119,7 +122,169 @@ _Static_assert((int)CHAN_SEC_NONE == (int)WIFI_SECOND_CHAN_NONE &&
                (int)CHAN_SEC_BELOW == (int)WIFI_SECOND_CHAN_BELOW,
                "chan_sec_t must match wifi_second_chan_t");
 
+/* Runtime video data mode: unicast 1:1 handshake vs open-loop multi-RX broadcast.
+ * Broadcast capability is compiled with CONFIG_VIDEO_BCAST_MULTI_RX; the active mode is
+ * persisted in NVS (`mega_cfg/vid_bcast`) and switched with the `bcast` console command. */
+#define VID_CFG_NVS_KEY_BCAST "vid_bcast"
 
+static bool s_vid_bcast_mode = false;
+
+static inline bool vid_bcast_default_on(void) {
+#if CONFIG_VIDEO_BCAST_MULTI_RX
+    return true;
+#else
+    return false;
+#endif
+}
+
+static inline bool vid_bcast_multi_active(void) {
+#if CONFIG_VIDEO_BCAST_MULTI_RX
+    return s_vid_bcast_mode;
+#else
+    return false;
+#endif
+}
+
+static inline bool vid_bcast_tx_path(void) {
+#if CONFIG_VIDEO_TX_BROADCAST
+    return true;
+#else
+    return vid_bcast_multi_active();
+#endif
+}
+
+static bool vid_bcast_load_cfg(bool *from_nvs_out) {
+    bool found = false;
+    uint8_t val = 0U;
+    nvs_handle_t h;
+    if (nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        uint8_t v = 0U;
+        if (nvs_get_u8(h, VID_CFG_NVS_KEY_BCAST, &v) == ESP_OK && v <= 1U) {
+            val = v;
+            found = true;
+        }
+        nvs_close(h);
+    }
+    if (from_nvs_out) *from_nvs_out = found;
+#if CONFIG_VIDEO_BCAST_MULTI_RX
+    if (!found) val = 1U;
+#else
+    (void)found;
+    val = 0U;
+#endif
+    return val != 0U;
+}
+
+static esp_err_t vid_bcast_save_cfg(bool on) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(h, VID_CFG_NVS_KEY_BCAST, on ? 1U : 0U);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+static esp_err_t vid_bcast_clear_cfg(void) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(RT_CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_erase_key(h, VID_CFG_NVS_KEY_BCAST);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+static const char *vid_bcast_mode_name(bool on) {
+    return on ? "broadcast" : "unicast";
+}
+
+static bool vid_bcast_handle_cmd(const char *line) {
+    if (!line) return false;
+    while (*line == ' ' || *line == '\t') line++;
+    if (strncmp(line, "bcast", 5) != 0) return false;
+    const char *arg = line + 5;
+    if (*arg != '\0' && *arg != ' ' && *arg != '\t') return false;
+    while (*arg == ' ' || *arg == '\t') arg++;
+
+    char cmd[16] = { 0 };
+    size_t ci = 0U;
+    while (*arg != '\0' && *arg != ' ' && *arg != '\t' && ci < (sizeof(cmd) - 1U)) {
+        cmd[ci++] = *arg++;
+    }
+    while (*arg == ' ' || *arg == '\t') arg++;
+
+    bool show = (cmd[0] == '\0' || strcmp(cmd, "show") == 0);
+    bool on = (strcmp(cmd, "on") == 0);
+    bool off = (strcmp(cmd, "off") == 0);
+    bool reset = (strcmp(cmd, "reset") == 0 || strcmp(cmd, "default") == 0);
+    if (!show && !on && !off && !reset) {
+        rt_cfg_console_reply_ext('W', "Usage: bcast [show|on|off|reset]");
+        return true;
+    }
+    if (*arg != '\0') {
+        rt_cfg_console_reply_ext('W', "Usage: bcast [show|on|off|reset]");
+        return true;
+    }
+
+    if (show) {
+        bool from_nvs = false;
+        bool next = vid_bcast_load_cfg(&from_nvs);
+        rt_cfg_console_reply_ext('I', "Video data mode: active=%s | next_boot=%s (src=%s, default=%s)%s",
+                             vid_bcast_mode_name(vid_bcast_multi_active()),
+                             vid_bcast_mode_name(next),
+                             from_nvs ? "nvs" : "kconfig",
+                             vid_bcast_mode_name(vid_bcast_default_on()),
+                             vid_bcast_default_on() ? "" : " | broadcast not compiled (CONFIG_VIDEO_BCAST_MULTI_RX=n)");
+        return true;
+    }
+
+#if CONFIG_VIDEO_BCAST_MULTI_RX
+    if (on || off) {
+        bool target = on;
+        esp_err_t err = vid_bcast_save_cfg(target);
+        if (err == ESP_OK) {
+            if (target == vid_bcast_multi_active()) {
+                rt_cfg_console_reply_ext('I', "Saved data mode=%s to NVS (already active; no reboot needed)",
+                                     vid_bcast_mode_name(target));
+            } else {
+                rt_cfg_console_reply_ext('I', "Saved data mode=%s to NVS -> rebooting to switch (was %s)...",
+                                     vid_bcast_mode_name(target),
+                                     vid_bcast_mode_name(vid_bcast_multi_active()));
+                vTaskDelay(pdMS_TO_TICKS(150));
+                esp_restart();
+            }
+        } else {
+            rt_cfg_console_reply_ext('E', "Failed to save data mode to NVS: 0x%x", (unsigned)err);
+        }
+        return true;
+    }
+    if (reset) {
+        esp_err_t err = vid_bcast_clear_cfg();
+        if (err == ESP_OK) {
+            bool def = vid_bcast_default_on();
+            if (def != vid_bcast_multi_active()) {
+                rt_cfg_console_reply_ext('I', "Cleared NVS data mode -> rebooting to default=%s (was %s)...",
+                                     vid_bcast_mode_name(def),
+                                     vid_bcast_mode_name(vid_bcast_multi_active()));
+                vTaskDelay(pdMS_TO_TICKS(150));
+                esp_restart();
+            } else {
+                rt_cfg_console_reply_ext('I', "Cleared NVS data mode -> default=%s (already active)",
+                                     vid_bcast_mode_name(def));
+            }
+        } else {
+            rt_cfg_console_reply_ext('E', "Failed to clear data mode in NVS: 0x%x", (unsigned)err);
+        }
+        return true;
+    }
+#else
+    rt_cfg_console_reply_ext('W', "Video broadcast mode is not compiled (build with CONFIG_VIDEO_BCAST_MULTI_RX=y)");
+    return true;
+#endif
+    return true;
+}
 
 static void wifi_init_common(void) {
 #if CONFIG_IDF_TARGET_ESP32C6 && CONFIG_XIAO_C6_RF_SWITCH
@@ -731,6 +896,7 @@ static esp_err_t init_xiao_s3_camera(uint8_t req_res, uint8_t req_q, uint8_t req
 }
 
 static bool s_tx_peer_learned = false;
+static uint8_t s_tx_bonded_peer[6] = {0};
 static bool s_tx_peer_pinned  = false;
 
 static bool is_placeholder_peer_mac(const uint8_t mac[6]) {
@@ -753,11 +919,13 @@ static void format_masked_mac(const uint8_t mac[6], char out[18]) {
 }
 
 static bool vid_tx_ota_get_peer(uint8_t out_mac[6]) {
+    if (!is_valid_unicast_mac(C6_RX_MAC) || is_placeholder_peer_mac(C6_RX_MAC)) return false;
     memcpy(out_mac, C6_RX_MAC, 6);
     return true;
 }
 
 static void vid_tx_ota_restore_peer_rate(void) {
+    if (!is_valid_unicast_mac(C6_RX_MAC) || is_placeholder_peer_mac(C6_RX_MAC)) return;
     int r = atomic_load_explicit(&s_vid_tx_rung, memory_order_acquire);
     if (r >= 0 && r < RATE_CTRL_LADDER_LEN) {
         set_peer_rate_only(C6_RX_MAC, s_phy_ladder[r].mode, s_phy_ladder[r].rate);
@@ -775,7 +943,7 @@ static uint8_t vid_tx_current_channel(void) {
 
 #if CONFIG_VIDEO_BCAST_MULTI_RX
 static void bcast_tx_learn_peer(const uint8_t src_mac[6], const char *src_tag) {
-    if (!is_valid_unicast_mac(src_mac) || s_tx_peer_pinned) return;
+    if (!vid_bcast_multi_active() || !is_valid_unicast_mac(src_mac) || s_tx_peer_pinned) return;
     bool changed = !s_tx_peer_learned || (memcmp(C6_RX_MAC, src_mac, 6) != 0);
     if (changed) {
         memcpy(C6_RX_MAC, src_mac, 6);
@@ -783,7 +951,7 @@ static void bcast_tx_learn_peer(const uint8_t src_mac[6], const char *src_tag) {
         add_or_update_peer(C6_RX_MAC, vid_tx_current_channel(), WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
         char ms[18];
         format_masked_mac(C6_RX_MAC, ms);
-        ESP_LOGI(TAG, "BCAST TX learned peer MAC %s (from %s, ch=%u, RAM-only)",
+        ESP_LOGI(TAG, "BCAST TX learned peer MAC %s (from %s, ch=%u; bonding last_peer to NVS)",
                  ms, src_tag ? src_tag : "rx", (unsigned)vid_tx_current_channel());
     }
 }
@@ -818,23 +986,26 @@ static void vid_tx_rcfg_worker_task(void *arg) {
             continue;
         }
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-        if (s_tx_peer_pinned && !remote_cfg_peer_mac_allowed(src_mac, C6_RX_MAC, true)) {
-            char src_s[18], exp_s[18];
-            rt_cfg_format_mac(src_mac, src_s);
-            rt_cfg_format_mac(C6_RX_MAC, exp_s);
-            ESP_LOGW(TAG, "Video TX remote cfg REJECTED (untrusted src=%s, pinned peer=%s)", src_s, exp_s);
-            continue;
-        }
-        bcast_tx_learn_peer(src_mac, "rcfg");
-#else
-        if (!remote_cfg_peer_mac_allowed(src_mac, C6_RX_MAC, true)) {
-            char src_s[18], exp_s[18];
-            rt_cfg_format_mac(src_mac, src_s);
-            rt_cfg_format_mac(C6_RX_MAC, exp_s);
-            ESP_LOGW(TAG, "Video TX remote cfg REJECTED (untrusted src=%s, peer=%s)", src_s, exp_s);
-            continue;
-        }
+        if (vid_bcast_multi_active()) {
+            if (s_tx_peer_pinned && !remote_cfg_peer_mac_allowed(src_mac, C6_RX_MAC, true)) {
+                char src_s[18], exp_s[18];
+                rt_cfg_format_mac(src_mac, src_s);
+                rt_cfg_format_mac(C6_RX_MAC, exp_s);
+                ESP_LOGW(TAG, "Video TX remote cfg REJECTED (untrusted src=%s, pinned peer=%s)", src_s, exp_s);
+                continue;
+            }
+            bcast_tx_learn_peer(src_mac, "rcfg");
+        } else
 #endif
+        {
+            if (!remote_cfg_peer_mac_allowed(src_mac, C6_RX_MAC, true)) {
+                char src_s[18], exp_s[18];
+                rt_cfg_format_mac(src_mac, src_s);
+                rt_cfg_format_mac(C6_RX_MAC, exp_s);
+                ESP_LOGW(TAG, "Video TX remote cfg REJECTED (untrusted src=%s, peer=%s)", src_s, exp_s);
+                continue;
+            }
+        }
 
         remote_cfg_status_t st = REMOTE_CFG_STATUS_OK;
         bool will_reboot = false;
@@ -992,6 +1163,10 @@ static void vid_tx_rcfg_worker_task(void *arg) {
 }
 
 static esp_err_t vid_tx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
+    if (!is_valid_unicast_mac(C6_RX_MAC) || is_placeholder_peer_mac(C6_RX_MAC)) {
+        rt_cfg_console_reply_ext('W', "Remote cfg: TX has no learned/configured peer MAC yet");
+        return ESP_ERR_INVALID_STATE;
+    }
     uint32_t seq = s_vid_tx_rcfg_seq++;
     if (s_vid_tx_rcfg_seq == 0U) s_vid_tx_rcfg_seq = 1U;
     uint8_t wire[sizeof(remote_cfg_auth_req_t)];
@@ -1092,7 +1267,7 @@ static esp_err_t vid_tx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
 static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     if (ota_service_on_rx_frame((info && info->src_addr) ? info->src_addr : C6_RX_MAC, data, len)) {
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-        if (info && info->src_addr) bcast_tx_learn_peer(info->src_addr, "ota");
+        if (vid_bcast_multi_active() && info && info->src_addr) bcast_tx_learn_peer(info->src_addr, "ota");
 #endif
         return;
     }
@@ -1131,7 +1306,7 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
         }
     }
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-    if (len >= (int)sizeof(bcast_rx_stats_t)) {
+    if (vid_bcast_multi_active() && len >= (int)sizeof(bcast_rx_stats_t)) {
         uint32_t smagic = 0U;
         memcpy(&smagic, data, sizeof(smagic));
         if (smagic == BCAST_STATS_MAGIC) {
@@ -1160,7 +1335,7 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
         s_tx_got_ack = true;
     } else if (cp->msg_type == VID_MSG_FEEDBACK) {
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-        if (info && info->src_addr) bcast_tx_learn_peer(info->src_addr, "fb");
+        if (vid_bcast_multi_active() && info && info->src_addr) bcast_tx_learn_peer(info->src_addr, "fb");
 #endif
         memset(&s_tx_fb, 0, sizeof(s_tx_fb));
         memcpy(&s_tx_fb, cp, len < (int)sizeof(s_tx_fb) ? len : (int)sizeof(s_tx_fb));
@@ -1196,15 +1371,16 @@ static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
 
 static uint32_t compute_adaptive_pace_us(int rung, float per_pct) {
 #if CONFIG_VIDEO_TX_BROADCAST || CONFIG_VIDEO_BCAST_MULTI_RX
-    return vid_pacing_compute_bcast_us(rung, per_pct, VID_TX_BCAST_PACE_US, g_rate_ladder_meta[rung].pkt_us);
-#else
+    if (vid_bcast_tx_path()) {
+        return vid_pacing_compute_bcast_us(rung, per_pct, VID_TX_BCAST_PACE_US, g_rate_ladder_meta[rung].pkt_us);
+    }
+#endif
 #if CONFIG_VIDEO_TX_PACING_ADAPTIVE
     const bool adaptive = true;
 #else
     const bool adaptive = false;
 #endif
     return vid_pacing_compute_us(rung, per_pct, adaptive, g_rate_ladder_meta[rung].pkt_us);
-#endif
 }
 
 static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
@@ -1243,7 +1419,8 @@ static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
 
         atomic_fetch_add_explicit(&s_inflight, 1, memory_order_acq_rel);
 #if CONFIG_VIDEO_TX_BROADCAST || CONFIG_VIDEO_BCAST_MULTI_RX
-        esp_err_t err = esp_now_send(VID_BCAST_MAC, pkt, pkt_len);
+        const uint8_t *dst_mac = vid_bcast_tx_path() ? VID_BCAST_MAC : C6_RX_MAC;
+        esp_err_t err = esp_now_send(dst_mac, pkt, pkt_len);
 #else
         esp_err_t err = esp_now_send(C6_RX_MAC, pkt, pkt_len);
 #endif
@@ -1365,8 +1542,22 @@ static void camera_tx_task(void *arg) {
     bool peer_from_nvs = false;
     bool peer_ok = rt_cfg_load_peer_mac(CONFIG_PEER_MAC, C6_RX_MAC, peer_mac_s, &peer_from_nvs);
 #if CONFIG_VIDEO_BCAST_MULTI_RX
+    if (!vid_bcast_multi_active())
+#endif
+    {
+        if (!peer_ok) {
+            uint8_t bonded_mac[6] = {0};
+            if (rt_cfg_load_last_peer_mac(bonded_mac, NULL) && is_valid_unicast_mac(bonded_mac)) {
+                memcpy(C6_RX_MAC, bonded_mac, 6);
+                rt_cfg_format_mac(C6_RX_MAC, peer_mac_s);
+                peer_from_nvs = true;
+                peer_ok = true;
+            }
+        }
+    }
+#if CONFIG_VIDEO_BCAST_MULTI_RX
     s_tx_peer_pinned = peer_ok && !is_placeholder_peer_mac(C6_RX_MAC);
-    if (!s_tx_peer_pinned) {
+    if (vid_bcast_multi_active() && !s_tx_peer_pinned) {
         ESP_LOGI(TAG, "BCAST TX peer MAC: auto-learn enabled (CONFIG_PEER_MAC is placeholder/unset)");
     }
 #endif
@@ -1403,16 +1594,17 @@ static void camera_tx_task(void *arg) {
     rt_cfg_console_set_vid_q_hook(vid_tx_on_q_changed);
     rt_cfg_console_set_vid_fps_hook(vid_tx_on_fps_changed);
     rt_cfg_console_start((uint8_t)CONFIG_FIXED_CHANNEL, fixed_ch);
+    rt_cfg_console_set_custom_cmd_hook(vid_bcast_handle_cmd);
     vid_tx_init_idle_sleep();
     async_log_start();
     simd_ab_metrics_init();
     ota_service_cfg_t ota_cfg = {
-        .get_peer_mac      = peer_ok ? vid_tx_ota_get_peer : NULL,
+        .get_peer_mac      = vid_tx_ota_get_peer,
         .get_channel       = NULL,
         .on_activity       = NULL,
-        .restore_peer_rate = peer_ok ? vid_tx_ota_restore_peer_rate : NULL,
+        .restore_peer_rate = vid_tx_ota_restore_peer_rate,
         .enable_rx         = true,
-        .enable_tx         = peer_ok,
+        .enable_tx         = true,
     };
     ota_service_start(&ota_cfg);
     (void)rt_cfg_init_auth_from_kconfig(&s_vid_rcfg_auth);
@@ -1422,7 +1614,7 @@ static void camera_tx_task(void *arg) {
         (void)mega_auth_set_psk(&s_tx_bstats_auth, s_vid_rcfg_auth.psk, s_vid_rcfg_auth.required);
     }
 #endif
-    if (peer_ok && !s_vid_rcfg_task) {
+    if (!s_vid_rcfg_task) {
         rt_cfg_console_set_remote_hook(vid_tx_remote_cfg_cmd);
         BaseType_t rc_rcfg = xTaskCreate(vid_tx_rcfg_worker_task, "vid_rcfg", 4096, NULL, 4, &s_vid_rcfg_task);
         if (rc_rcfg != pdPASS) {
@@ -1433,7 +1625,13 @@ static void camera_tx_task(void *arg) {
         }
     }
 
-#if !CONFIG_VIDEO_BCAST_MULTI_RX
+#if CONFIG_VIDEO_BCAST_MULTI_RX
+    if (!vid_bcast_multi_active() && !peer_ok) {
+        while (1) {
+            vTaskDelay(pdMS_TO_TICKS(5000));
+        }
+    }
+#else
     if (!peer_ok) {
         while (1) {
             vTaskDelay(pdMS_TO_TICKS(5000));
@@ -1473,7 +1671,7 @@ static void camera_tx_task(void *arg) {
 
     uint8_t max_fec_m = (uint8_t)CONFIG_VIDEO_FEC_M;
 #if CONFIG_VIDEO_BCAST_MULTI_RX && CONFIG_VIDEO_BCAST_ADAPT_LEADER
-    if (max_fec_m < BCAST_ADAPT_FEC_M_MAX) {
+    if (vid_bcast_multi_active() && max_fec_m < BCAST_ADAPT_FEC_M_MAX) {
         max_fec_m = BCAST_ADAPT_FEC_M_MAX;
     }
 #endif
@@ -1500,11 +1698,11 @@ static void camera_tx_task(void *arg) {
         return;
     }
     if (max_fec_m > 0) {
-        fec_p_pool = malloc((size_t)max_fec_d * max_fec_m * VID_CHUNK_PAYLOAD_MAX);
+        fec_p_pool = malloc((size_t)max_fec_d * max_fec_m * VID_CHUNK_PARITY_STRIDE);
         if (!fec_p_pool && max_fec_d > 1) {
             ESP_LOGW(TAG, "TX FEC interleave D=%u OOM -> degrading to D=1", (unsigned)max_fec_d);
-            max_fec_d = 1;
-            fec_p_pool = malloc((size_t)max_fec_m * VID_CHUNK_PAYLOAD_MAX);
+            max_fec_d = 1U;
+            fec_p_pool = malloc((size_t)max_fec_m * VID_CHUNK_PARITY_STRIDE);
         }
         if (!fec_p_pool) {
             ESP_LOGW(TAG, "TX FEC pool OOM -> degrading to FEC-off (M=0)");
@@ -1534,120 +1732,139 @@ static void camera_tx_task(void *arg) {
             scan_channel_scores(tx_scores);
         }
 
-#if CONFIG_VIDEO_BCAST_MULTI_RX
-        /* 2-3. Open-loop multi-receiver broadcast startup (no HELLO_ACK required) */
-#if CONFIG_VIDEO_BCAST_FORCE_HT20 || !VID_TARGET_HT40_SUPPORTED
-        const bool allow_ht40 = false;
-#else
-        const bool allow_ht40 = true;
-#endif
-        int init_rung = CONFIG_VIDEO_BCAST_INIT_RUNG;
-        if (!allow_ht40 && init_rung > RATE_CTRL_MAX_HT20_RUNG) {
-            init_rung = RATE_CTRL_MAX_HT20_RUNG;
-        }
+        bool allow_ht40 = false;
         rate_ctrl_state_t rc;
-        rate_ctrl_init(&rc, init_rung, allow_ht40);
         tx_tpc_state_t tx_tpc;
-        tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, TX_TPC_DEFAULT_ENABLED);
-        tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
-        int8_t tx_pwr = tx_tpc_current(&tx_tpc);
-        int base_snr = 40;
-        atomic_store(&s_olla_cdb, 0);
-
-        wifi_bandwidth_t cur_bw = g_rate_ladder_meta[rc.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
-        chan_select_result_t ch_res = chan_select_resolve(
-            0U, fixed_ch, tx_scores, tx_scores, (cur_bw == WIFI_BW_HT40));
-        uint8_t cur_ch = ch_res.primary_ch;
-        wifi_second_chan_t cur_sec = (cur_bw == WIFI_BW_HT40)
-            ? (wifi_second_chan_t)ch_res.second_ch : WIFI_SECOND_CHAN_NONE;
-        vid_set_wifi_bw_ch(cur_ch, cur_bw, cur_sec);
-        if (peer_ok) {
-            add_or_update_peer(C6_RX_MAC, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
-        }
-        add_or_update_peer(VID_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+        int8_t tx_pwr = 0;
+        int base_snr = 0;
+        wifi_bandwidth_t cur_bw = WIFI_BW_HT20;
+        uint8_t cur_ch = VID_RENDEZVOUS_CH;
+        wifi_second_chan_t cur_sec = WIFI_SECOND_CHAN_NONE;
         vid_ctrl_pkt_t ack;
-        memset(&ack, 0, sizeof(ack));
-        memcpy(ack.ch_scores, tx_scores, sizeof(tx_scores));
-        ESP_LOGI(TAG, "MULTI-RX BROADCAST UP! group=%u stream=%u Ch %u (%s, sec=%u, force_ht20=%d) | Rate=%s | pace=%luus wm=%d | auth=%s",
-                 (unsigned)CONFIG_VIDEO_BCAST_GROUP_ID, (unsigned)CONFIG_VIDEO_BCAST_STREAM_ID,
-                 (unsigned)cur_ch, cur_bw == WIFI_BW_HT40 ? "HT40" : "HT20", (unsigned)cur_sec,
-                 allow_ht40 ? 0 : 1, g_rate_ladder_meta[rc.rung].name,
-                 (unsigned long)VID_TX_BCAST_PACE_US, (int)VID_TX_BCAST_HIGH_WM,
-                 s_vid_rcfg_auth.enabled ? "HMAC-SHA256" : "off");
+
+#if CONFIG_VIDEO_BCAST_MULTI_RX
+        if (vid_bcast_multi_active()) {
+            /* 2-3. Open-loop multi-receiver broadcast startup (no HELLO_ACK required) */
+#if CONFIG_VIDEO_BCAST_FORCE_HT20 || !VID_TARGET_HT40_SUPPORTED
+            allow_ht40 = false;
 #else
-        /* 2. Rendezvous handshake on Ch 11 */
-        vid_set_wifi_bw_ch(VID_RENDEZVOUS_CH, WIFI_BW_HT40, WIFI_SECOND_CHAN_BELOW);
-        int8_t hello_pwr = 64; /* 16 dBm */
-        esp_wifi_set_max_tx_power(hello_pwr);
-        add_or_update_peer(C6_RX_MAC, VID_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
-
-        vid_ctrl_pkt_t hello = {
-            .magic       = VID_CTRL_MAGIC,
-            .msg_type    = VID_MSG_HELLO,
-            .primary_ch  = fixed_ch,
-            .tx_pwr_qdbm = hello_pwr,
-        };
-        memcpy(hello.ch_scores, tx_scores, sizeof(tx_scores));
-
-        /* Start listen window AFTER channel scan so full listen_s is spent sending HELLO */
-        vid_tx_reset_idle_window(esp_timer_get_time());
-        s_tx_got_ack = false;
-        ESP_LOGI(TAG, "Camera TX: Sending HELLO to C6 RX on Ch %d...", VID_RENDEZVOUS_CH);
-        unsigned hello_ticks = 0U;
-        while (!s_tx_got_ack || ota_service_is_busy() ||
-               atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire)) {
-            if (!s_tx_got_ack && !ota_service_is_busy() &&
-                !atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire)) {
-                esp_now_send(C6_RX_MAC, (const uint8_t *)&hello, sizeof(hello));
+            allow_ht40 = true;
+#endif
+            int init_rung = CONFIG_VIDEO_BCAST_INIT_RUNG;
+            if (!allow_ht40 && init_rung > RATE_CTRL_MAX_HT20_RUNG) {
+                init_rung = RATE_CTRL_MAX_HT20_RUNG;
             }
-            vTaskDelay(pdMS_TO_TICKS(ota_service_is_busy() ? 50 : 150));
-            if ((++hello_ticks % 7U) == 0U) {
-                vid_tx_check_idle_sleep(true);
-            }
-        }
-        vid_tx_note_idle_activity(esp_timer_get_time());
-
-        /* 3. Apply negotiated link config */
-        vid_ctrl_pkt_t ack = s_tx_ack;
-        /* Allow runtime HT20->HT40 upgrade on HT40-capable targets even if initial SNR < 32 dB */
-        bool allow_ht40 = (VID_TARGET_HT40_SUPPORTED != 0);
-        rate_ctrl_state_t rc;
-        rate_ctrl_init(&rc, ack.agreed_rung, allow_ht40);
-        tx_tpc_state_t tx_tpc;
-        tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, TX_TPC_DEFAULT_ENABLED);
-        int8_t tx_pwr = (ack.primary_ch == VID_RENDEZVOUS_CH)
-            ? tx_tpc_sync_target(&tx_tpc, ack.tx_pwr_qdbm, ack.measured_rssi, NULL)
-            : tx_tpc_current(&tx_tpc);
-        int base_snr = (int)ack.measured_rssi - (int)(ack.noise_floor ? ack.noise_floor : -95);
-        atomic_store(&s_olla_cdb, 0);
-
-        if (fixed_ch > 0U && ack.primary_ch != fixed_ch) {
-            ESP_LOGW(TAG, "Camera TX requested fixed Ch %u, RX selected Ch %u -> following RX Ch %u",
-                     (unsigned)fixed_ch, ack.primary_ch, ack.primary_ch);
-        }
-        simd_ab_metrics_reset_session();
-        ESP_LOGI(TAG, "LINK UP! Ch %u (%s, sec=%u) | Rate=%s | TX=%.1fdBm | RX_RSSI=%ddBm",
-                 ack.primary_ch, g_rate_ladder_meta[rc.rung].is_ht40 ? "HT40" : "HT20",
-                 (unsigned)ack.second_ch, g_rate_ladder_meta[rc.rung].name, tx_pwr / 4.0f, ack.measured_rssi);
-
-        vTaskDelay(pdMS_TO_TICKS(45));
-        uint8_t cur_ch = ack.primary_ch;
-        wifi_bandwidth_t cur_bw = g_rate_ladder_meta[rc.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
-        wifi_second_chan_t cur_sec = (cur_bw == WIFI_BW_HT40) ? (wifi_second_chan_t)ack.second_ch : WIFI_SECOND_CHAN_NONE;
-        vid_set_wifi_bw_ch(cur_ch, cur_bw, cur_sec);
-        if (cur_ch == VID_RENDEZVOUS_CH) {
-            tx_tpc_apply_target(&tx_tpc, ack.tx_pwr_qdbm, ack.measured_rssi, TAG, "TX");
-        } else {
+            rate_ctrl_init(&rc, init_rung, allow_ht40);
+            tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, TX_TPC_DEFAULT_ENABLED);
             tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
-        }
-        tx_pwr = tx_tpc_current(&tx_tpc);
-        atomic_store_explicit(&s_vid_tx_rung, rc.rung, memory_order_release);
-        add_or_update_peer(C6_RX_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+            tx_pwr = tx_tpc_current(&tx_tpc);
+            base_snr = 40;
+            atomic_store(&s_olla_cdb, 0);
+
+            cur_bw = g_rate_ladder_meta[rc.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
+            chan_select_result_t ch_res = chan_select_resolve(
+                0U, fixed_ch, tx_scores, tx_scores, (cur_bw == WIFI_BW_HT40));
+            cur_ch = ch_res.primary_ch;
+            cur_sec = (cur_bw == WIFI_BW_HT40)
+                ? (wifi_second_chan_t)ch_res.second_ch : WIFI_SECOND_CHAN_NONE;
+            vid_set_wifi_bw_ch(cur_ch, cur_bw, cur_sec);
+            if (peer_ok) {
+                add_or_update_peer(C6_RX_MAC, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            }
+            add_or_update_peer(VID_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+            memset(&ack, 0, sizeof(ack));
+            memcpy(ack.ch_scores, tx_scores, sizeof(tx_scores));
+            ESP_LOGI(TAG, "MULTI-RX BROADCAST UP! group=%u stream=%u Ch %u (%s, sec=%u, force_ht20=%d) | Rate=%s | pace=%luus wm=%d | auth=%s",
+                     (unsigned)CONFIG_VIDEO_BCAST_GROUP_ID, (unsigned)CONFIG_VIDEO_BCAST_STREAM_ID,
+                     (unsigned)cur_ch, cur_bw == WIFI_BW_HT40 ? "HT40" : "HT20", (unsigned)cur_sec,
+                     allow_ht40 ? 0 : 1, g_rate_ladder_meta[rc.rung].name,
+                     (unsigned long)VID_TX_BCAST_PACE_US, (int)VID_TX_BCAST_HIGH_WM,
+                     s_vid_rcfg_auth.enabled ? "HMAC-SHA256" : "off");
+        } else
+#endif
+        {
+            /* 2. Rendezvous handshake on Ch 11 (optionally retrying on a configured fixed channel) */
+            uint8_t hello_ch = VID_RENDEZVOUS_CH;
+            uint8_t alt_hello_ch = (fixed_ch >= 1U && fixed_ch <= 13U && fixed_ch != VID_RENDEZVOUS_CH)
+                ? fixed_ch : 0U;
+            vid_set_wifi_bw_ch(hello_ch, WIFI_BW_HT40, WIFI_SECOND_CHAN_BELOW);
+            int8_t hello_pwr = 64; /* 16 dBm */
+            esp_wifi_set_max_tx_power(hello_pwr);
+            add_or_update_peer(C6_RX_MAC, hello_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+
+            vid_ctrl_pkt_t hello = {
+                .magic       = VID_CTRL_MAGIC,
+                .msg_type    = VID_MSG_HELLO,
+                .primary_ch  = fixed_ch,
+                .tx_pwr_qdbm = hello_pwr,
+            };
+            memcpy(hello.ch_scores, tx_scores, sizeof(tx_scores));
+
+            /* Start listen window AFTER channel scan so full listen_s is spent sending HELLO */
+            vid_tx_reset_idle_window(esp_timer_get_time());
+            s_tx_got_ack = false;
+            ESP_LOGI(TAG, "Camera TX: Sending HELLO to C6 RX on Ch %d...", VID_RENDEZVOUS_CH);
+            unsigned hello_ticks = 0U;
+            while (!s_tx_got_ack || ota_service_is_busy() ||
+                   atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire)) {
+                if (!s_tx_got_ack && !ota_service_is_busy() &&
+                    !atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire)) {
+                    esp_now_send(C6_RX_MAC, (const uint8_t *)&hello, sizeof(hello));
+                }
+                vTaskDelay(pdMS_TO_TICKS(ota_service_is_busy() ? 50 : 150));
+                if ((++hello_ticks % 14U) == 0U) {
+                    if (alt_hello_ch != 0U && !s_tx_got_ack &&
+                        !atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire)) {
+                        hello_ch = (hello_ch == VID_RENDEZVOUS_CH) ? alt_hello_ch : VID_RENDEZVOUS_CH;
+                        vid_set_wifi_bw_ch(hello_ch, WIFI_BW_HT40,
+                                           (wifi_second_chan_t)chan_select_ht40_secondary(hello_ch, true));
+                        add_or_update_peer(C6_RX_MAC, hello_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+                        ESP_LOGI(TAG, "HELLO retry on Ch %u (fixed_ch fallback)...", (unsigned)hello_ch);
+                    }
+                    vid_tx_check_idle_sleep(true);
+                }
+            }
+            vid_tx_note_idle_activity(esp_timer_get_time());
+
+            /* 3. Apply negotiated link config */
+            ack = s_tx_ack;
+            /* Allow runtime HT20->HT40 upgrade on HT40-capable targets even if initial SNR < 32 dB */
+            allow_ht40 = (VID_TARGET_HT40_SUPPORTED != 0);
+            rate_ctrl_init(&rc, ack.agreed_rung, allow_ht40);
+            tx_tpc_init(&tx_tpc, TX_TPC_DEFAULT_MAX_QDBM, TX_TPC_DEFAULT_ENABLED);
+            tx_pwr = (ack.primary_ch == VID_RENDEZVOUS_CH)
+                ? tx_tpc_sync_target(&tx_tpc, ack.tx_pwr_qdbm, ack.measured_rssi, NULL)
+                : tx_tpc_current(&tx_tpc);
+            base_snr = (int)ack.measured_rssi - (int)(ack.noise_floor ? ack.noise_floor : -95);
+            atomic_store(&s_olla_cdb, 0);
+
+            if (fixed_ch > 0U && ack.primary_ch != fixed_ch) {
+                ESP_LOGW(TAG, "Camera TX requested fixed Ch %u, RX selected Ch %u -> following RX Ch %u",
+                         (unsigned)fixed_ch, ack.primary_ch, ack.primary_ch);
+            }
+            simd_ab_metrics_reset_session();
+            ESP_LOGI(TAG, "LINK UP! Ch %u (%s, sec=%u) | Rate=%s | TX=%.1fdBm | RX_RSSI=%ddBm",
+                     ack.primary_ch, g_rate_ladder_meta[rc.rung].is_ht40 ? "HT40" : "HT20",
+                     (unsigned)ack.second_ch, g_rate_ladder_meta[rc.rung].name, tx_pwr / 4.0f, ack.measured_rssi);
+
+            vTaskDelay(pdMS_TO_TICKS(45));
+            cur_ch = ack.primary_ch;
+            cur_bw = g_rate_ladder_meta[rc.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
+            cur_sec = (cur_bw == WIFI_BW_HT40) ? (wifi_second_chan_t)ack.second_ch : WIFI_SECOND_CHAN_NONE;
+            vid_set_wifi_bw_ch(cur_ch, cur_bw, cur_sec);
+            if (cur_ch == VID_RENDEZVOUS_CH) {
+                tx_tpc_apply_target(&tx_tpc, ack.tx_pwr_qdbm, ack.measured_rssi, TAG, "TX");
+            } else {
+                tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
+            }
+            tx_pwr = tx_tpc_current(&tx_tpc);
+            atomic_store_explicit(&s_vid_tx_rung, rc.rung, memory_order_release);
+            add_or_update_peer(C6_RX_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
 #if CONFIG_VIDEO_TX_BROADCAST
-        add_or_update_peer(VID_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
-        ESP_LOGI(TAG, "TX data mode: BROADCAST + FEC (no 802.11 ACK/retry overhead)");
+            add_or_update_peer(VID_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+            ESP_LOGI(TAG, "TX data mode: BROADCAST + FEC (no 802.11 ACK/retry overhead)");
 #endif
-#endif
+        }
 
         chan_retreat_state_t ch_retreat;
 #if CONFIG_VIDEO_CHAN_RETREAT
@@ -1665,43 +1882,51 @@ static void camera_tx_task(void *arg) {
         ulTaskNotifyTake(pdTRUE, 0);
         int high_wm = 16, low_wm = 6;
 #if CONFIG_VIDEO_TX_BROADCAST || CONFIG_VIDEO_BCAST_MULTI_RX
-        vid_pacing_bcast_watermarks(rc.rung, VID_TX_BCAST_HIGH_WM, &high_wm, &low_wm);
-#else
-        rate_ctrl_watermarks(rc.rung, &high_wm, &low_wm);
+        if (vid_bcast_tx_path()) {
+            vid_pacing_bcast_watermarks(rc.rung, VID_TX_BCAST_HIGH_WM, &high_wm, &low_wm);
+        } else
 #endif
+        {
+            rate_ctrl_watermarks(rc.rung, &high_wm, &low_wm);
+        }
         s_low_wm = low_wm;
         int consec_fail_sec = 0;
         int pre_probe_olla_cdb = 0;
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-        int64_t last_fb_rx_us = 0;
+        int64_t last_fb_rx_us = vid_bcast_multi_active() ? 0 : esp_timer_get_time();
         uint32_t bcn_seq = 0U;
 #else
         int64_t last_fb_rx_us = esp_timer_get_time();
 #endif
         uint32_t cur_pace_us = compute_adaptive_pace_us(rc.rung, 0.0f);
         uint32_t epoch_cnt = 0;
-#if CONFIG_VIDEO_BCAST_MULTI_RX
-        /* Open-loop broadcast holds configured RS(K,M) D=interleave when no leader feedback is active */
-        fec_adapt_init(&fec_st, (uint8_t)CONFIG_VIDEO_FEC_K, max_fec_m, max_fec_d, false);
-        bool prev_leader_active = false;
         uint8_t epoch_rx_max_run = 0U;
+#if CONFIG_VIDEO_BCAST_MULTI_RX
+        bool prev_leader_active = false;
 #if CONFIG_VIDEO_BCAST_ADAPT_LEADER
         bcast_adapt_state_t ba_st;
-        bcast_adapt_init(&ba_st, (uint8_t)CONFIG_VIDEO_FEC_K);
-        fec_st.fec_k = ba_st.fec_k;
-        fec_st.fec_m = (ba_st.fec_m <= max_fec_m) ? ba_st.fec_m : max_fec_m;
-        fec_st.interleave = (max_fec_d >= 2U) ? 2U : 1U;
-        cur_pace_us = ba_st.pace_us;
         uint32_t ba_c_ok_1s = 0U, ba_c_lost_1s = 0U, ba_fec_1s = 0U, ba_drops_1s = 0U;
         uint8_t  ba_max_run_1s = 0U;
 #endif
-        for (int bi = 0; bi < 3; bi++) {
-            vid_tx_send_bcast_beacon(cur_ch, cur_bw, cur_sec, rc.rung, &fec_st, cur_pace_us, false, &bcn_seq);
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-#else
-        fec_adapt_init(&fec_st, (uint8_t)CONFIG_VIDEO_FEC_K, max_fec_m, max_fec_d, adaptive_fec);
+        if (vid_bcast_multi_active()) {
+            /* Open-loop broadcast holds configured RS(K,M) D=interleave when no leader feedback is active */
+            fec_adapt_init(&fec_st, (uint8_t)CONFIG_VIDEO_FEC_K, max_fec_m, max_fec_d, false);
+#if CONFIG_VIDEO_BCAST_ADAPT_LEADER
+            bcast_adapt_init(&ba_st, (uint8_t)CONFIG_VIDEO_FEC_K);
+            fec_st.fec_k = ba_st.fec_k;
+            fec_st.fec_m = (ba_st.fec_m <= max_fec_m) ? ba_st.fec_m : max_fec_m;
+            fec_st.interleave = (max_fec_d >= 2U) ? 2U : 1U;
+            cur_pace_us = ba_st.pace_us;
 #endif
+            for (int bi = 0; bi < 3; bi++) {
+                vid_tx_send_bcast_beacon(cur_ch, cur_bw, cur_sec, rc.rung, &fec_st, cur_pace_us, false, &bcn_seq);
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        } else
+#endif
+        {
+            fec_adapt_init(&fec_st, (uint8_t)CONFIG_VIDEO_FEC_K, max_fec_m, max_fec_d, adaptive_fec);
+        }
         uint32_t frames_sent = 0;
         uint32_t stale_drops = 0;
         uint64_t bytes_sent = 0;
@@ -1722,6 +1947,13 @@ static void camera_tx_task(void *arg) {
         bool ota_or_rcfg_paused = false;
 
         while (1) {
+#if CONFIG_VIDEO_BCAST_MULTI_RX
+            if (s_tx_peer_learned && memcmp(s_tx_bonded_peer, C6_RX_MAC, 6) != 0) {
+                if (rt_cfg_save_last_peer_mac(C6_RX_MAC) == ESP_OK) {
+                    memcpy(s_tx_bonded_peer, C6_RX_MAC, 6);
+                }
+            }
+#endif
             if (ota_service_is_busy() ||
                 atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire) ||
                 atomic_load_explicit(&s_vid_tx_stopped, memory_order_acquire)) {
@@ -1863,7 +2095,8 @@ static void camera_tx_task(void *arg) {
                             h->fec_m        = fec_m;
                             h->flags        = 0;
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-                            h->reserved     = bcast_group_chunk_tag((uint16_t)CONFIG_VIDEO_BCAST_GROUP_ID);
+                            h->reserved     = vid_bcast_multi_active()
+                                ? bcast_group_chunk_tag((uint16_t)CONFIG_VIDEO_BCAST_GROUP_ID) : 0U;
 #else
                             h->reserved     = 0;
 #endif
@@ -1882,14 +2115,14 @@ static void camera_tx_task(void *arg) {
                         for (uint8_t g = 0; g < n_blks; g++) {
                             uint8_t *p_out[FEC_RS_MAX_M] = { NULL, NULL, NULL, NULL };
                             for (uint8_t pi = 0; pi < fec_m; pi++) {
-                                p_out[pi] = fec_p_pool + (((size_t)g * max_fec_m + pi) * VID_CHUNK_PAYLOAD_MAX);
+                                p_out[pi] = fec_p_pool + (((size_t)g * max_fec_m + pi) * VID_CHUNK_PARITY_STRIDE);
                             }
                             fec_rs_encode(blk_ptrs[g], blk_len[g], fec_m, VID_CHUNK_PAYLOAD_MAX, p_out);
                         }
                         for (uint8_t pi = 0; pi < fec_m && !aborted; pi++) {
                             for (uint8_t g = 0; g < n_blks && !aborted; g++) {
                                 uint16_t bid = (uint16_t)(block_id + g);
-                                const uint8_t *p_src = fec_p_pool + (((size_t)g * max_fec_m + pi) * VID_CHUNK_PAYLOAD_MAX);
+                                const uint8_t *p_src = fec_p_pool + (((size_t)g * max_fec_m + pi) * VID_CHUNK_PARITY_STRIDE);
                                 vid_chunk_hdr_t *h = (vid_chunk_hdr_t *)pkt;
                                 h->magic        = VID_CHUNK_MAGIC;
                                 h->frame_id     = frame_id;
@@ -1901,7 +2134,8 @@ static void camera_tx_task(void *arg) {
                                 h->fec_m        = fec_m;
                                 h->flags        = (uint8_t)(VID_FLAG_PARITY | VID_FLAG_RS4 | (pi == 1 ? VID_FLAG_PARITY_P1 : 0));
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-                                h->reserved     = bcast_group_chunk_tag((uint16_t)CONFIG_VIDEO_BCAST_GROUP_ID);
+                                h->reserved     = vid_bcast_multi_active()
+                                    ? bcast_group_chunk_tag((uint16_t)CONFIG_VIDEO_BCAST_GROUP_ID) : 0U;
 #else
                                 h->reserved     = 0;
 #endif
@@ -1948,7 +2182,7 @@ static void camera_tx_task(void *arg) {
                 epoch_rx_fec_rec += s_tx_fb.rx_fec_recovered;
                 epoch_rx_c_ok    += s_tx_fb.rx_chunks_ok;
                 epoch_rx_c_lost  += s_tx_fb.rx_chunks_lost;
-                if (s_tx_fb.rx_max_loss_run > epoch_rx_max_run) {
+                if (vid_bcast_multi_active() && s_tx_fb.rx_max_loss_run > epoch_rx_max_run) {
                     epoch_rx_max_run = s_tx_fb.rx_max_loss_run;
                 }
 #if !CONFIG_VIDEO_BCAST_ADAPT_LEADER
@@ -1959,8 +2193,12 @@ static void camera_tx_task(void *arg) {
                 }
 #endif
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-                /* Broadcast TPC must NOT follow a strong near leader (protects weak passive RX) */
-                (void)tx_pwr;
+                if (vid_bcast_multi_active()) {
+                    /* Broadcast TPC must NOT follow a strong near leader (protects weak passive RX) */
+                    (void)tx_pwr;
+                } else {
+                    tx_tpc_apply_target(&tx_tpc, s_tx_fb.tx_pwr_qdbm, s_tx_fb.measured_rssi, TAG, "TX");
+                }
 #else
                 tx_tpc_apply_target(&tx_tpc, s_tx_fb.tx_pwr_qdbm, s_tx_fb.measured_rssi, TAG, "TX");
 #endif
@@ -1979,34 +2217,45 @@ static void camera_tx_task(void *arg) {
                 s_cb_fail = 0;
 
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-                (void)consec_fail_sec;
-                bool leader_active = (last_fb_rx_us > 0LL && (now - last_fb_rx_us) <= 4000000LL);
-                uint32_t rx_c_tot = epoch_rx_c_ok + epoch_rx_c_lost;
-                float per_pct = (leader_active && rx_c_tot > 0)
-                    ? (100.0f * (float)epoch_rx_c_lost / (float)rx_c_tot) : 0.0f;
-#elif CONFIG_VIDEO_TX_BROADCAST
-                (void)consec_fail_sec;
-                if (now - last_fb_rx_us > 4000000LL) {
-                    ESP_LOGW(TAG, "Lost C6 RX feedback (>4s in bcast mode) -> re-negotiating on Ch %d", VID_RENDEZVOUS_CH);
-                    vid_tx_note_idle_activity(now);
-                    break;
-                }
-                uint32_t rx_c_tot = epoch_rx_c_ok + epoch_rx_c_lost;
-                float per_pct = rx_c_tot > 0 ? (100.0f * (float)epoch_rx_c_lost / (float)rx_c_tot) : 0.0f;
+                float per_pct = 0.0f;
+                bool leader_active = false;
+                if (vid_bcast_multi_active()) {
+                    (void)consec_fail_sec;
+                    leader_active = (last_fb_rx_us > 0LL && (now - last_fb_rx_us) <= 4000000LL);
+                    uint32_t rx_c_tot = epoch_rx_c_ok + epoch_rx_c_lost;
+                    per_pct = (leader_active && rx_c_tot > 0)
+                        ? (100.0f * (float)epoch_rx_c_lost / (float)rx_c_tot) : 0.0f;
+                } else
 #else
-                if (ok == 0 && fail > 0) {
-                    consec_fail_sec++;
-                    if (consec_fail_sec >= 8) { /* 8 * 500ms = 4.0s */
-                        ESP_LOGW(TAG, "Lost C6 RX (>4s) -> re-negotiating on Ch %d", VID_RENDEZVOUS_CH);
+                float per_pct = 0.0f;
+#endif
+#if CONFIG_VIDEO_TX_BROADCAST
+                {
+                    (void)consec_fail_sec;
+                    if (now - last_fb_rx_us > 4000000LL) {
+                        ESP_LOGW(TAG, "Lost C6 RX feedback (>4s in bcast mode) -> re-negotiating on Ch %d", VID_RENDEZVOUS_CH);
                         vid_tx_note_idle_activity(now);
                         break;
                     }
-                } else {
-                    consec_fail_sec = 0;
+                    uint32_t rx_c_tot = epoch_rx_c_ok + epoch_rx_c_lost;
+                    per_pct = rx_c_tot > 0 ? (100.0f * (float)epoch_rx_c_lost / (float)rx_c_tot) : 0.0f;
                 }
+#else
+                {
+                    if (ok == 0 && fail > 0) {
+                        consec_fail_sec++;
+                        if (consec_fail_sec >= 8) { /* 8 * 500ms = 4.0s */
+                            ESP_LOGW(TAG, "Lost C6 RX (>4s) -> re-negotiating on Ch %d", VID_RENDEZVOUS_CH);
+                            vid_tx_note_idle_activity(now);
+                            break;
+                        }
+                    } else {
+                        consec_fail_sec = 0;
+                    }
 
-                uint32_t total = ok + fail;
-                float per_pct = total > 0 ? (100.0f * (float)fail / (float)total) : 0.0f;
+                    uint32_t total = ok + fail;
+                    per_pct = total > 0 ? (100.0f * (float)fail / (float)total) : 0.0f;
+                }
 #endif
                 int olla_cdb = atomic_load_explicit(&s_olla_cdb, memory_order_relaxed);
                 int eff_snr = base_snr + (olla_cdb / 100);
@@ -2014,19 +2263,17 @@ static void camera_tx_task(void *arg) {
                 double dt_sec = (double)(now - last_log) / 1e6;
                 double mbps = dt_sec > 0.0 ? ((double)bytes_sent * 8.0) / (dt_sec * 1e6) : 0.0;
                 double tx_fps = vid_adapt_compute_tx_fps(frames_sent, dt_sec);
-#if CONFIG_VIDEO_TX_BROADCAST || CONFIG_VIDEO_BCAST_MULTI_RX
-                if (per_pct > 0.0f) {
+                if (vid_bcast_tx_path() && per_pct > 0.0f) {
                     double keep = 1.0 - ((double)per_pct / 100.0);
                     mbps *= (keep > 0.0) ? keep : 0.0;
                 }
-#endif
 
                 /* Unified shared rate_ctrl_step_ex + link_obs CCA/RETRY hints (500ms epoch);
                  * skip in broadcast open-loop when no leader feedback. */
                 int prev_rung = rc.rung;
 #if CONFIG_VIDEO_BCAST_MULTI_RX && CONFIG_VIDEO_BCAST_ADAPT_LEADER
                 /* Post-FEC effective PER: 0% when FEC recovered all missing chunks (zero drops) */
-                float eff_per_pct = (epoch_rx_drops == 0U) ? 0.0f : per_pct;
+                float eff_per_pct = (vid_bcast_multi_active() && epoch_rx_drops == 0U) ? 0.0f : per_pct;
 #else
                 float eff_per_pct = per_pct;
 #endif
@@ -2043,42 +2290,46 @@ static void camera_tx_task(void *arg) {
                 rate_ctrl_note_retry_regime(&rc, obs.regime == LINK_OBS_RETRY);
                 rate_ctrl_note_cca_regime(&rc, obs.regime == LINK_OBS_CCA);
                 rate_ctrl_note_tpc_probing(&rc, tx_tpc_is_probing(&tx_tpc));
+                rate_ctrl_action_t act = RATE_ACT_HOLD;
 #if CONFIG_VIDEO_BCAST_MULTI_RX
+                if (vid_bcast_multi_active()) {
 #if CONFIG_VIDEO_BCAST_ADAPT_LEADER
-                rate_ctrl_state_t rc_snap = rc;
+                    rate_ctrl_state_t rc_snap = rc;
 #endif
-                rate_ctrl_action_t act = leader_active
-                    ? rate_ctrl_step_ex(&rc, eff_snr, eff_per_pct, rc_gp_mbps,
-                                        0, 0, 0, cap_snr_equiv)
-                    : RATE_ACT_HOLD;
+                    act = leader_active
+                        ? rate_ctrl_step_ex(&rc, eff_snr, eff_per_pct, rc_gp_mbps,
+                                            0, 0, 0, cap_snr_equiv)
+                        : RATE_ACT_HOLD;
 #if CONFIG_VIDEO_BCAST_ADAPT_LEADER
-                /* Broadcast-adapt owns MCS downshifts: ONLY want_mcs_down steps rung down;
-                 * restore rc_snap on any rejected rate_ctrl_step_ex downshift so soft_cap_rung is not poisoned. */
-                if (leader_active) {
-                    if (ba_st.want_mcs_down) {
-                        ba_st.want_mcs_down = false;
-                        rc = rc_snap;
-                        if (prev_rung > 0) {
-                            rc.rung = prev_rung - 1;
-                            rc.clean_epochs = 0;
-                            rc.holdoff_epochs = 4;
-                            act = RATE_ACT_FAST_DOWN;
-                        } else {
+                    /* Broadcast-adapt owns MCS downshifts: ONLY want_mcs_down steps rung down;
+                     * restore rc_snap on any rejected rate_ctrl_step_ex downshift so soft_cap_rung is not poisoned. */
+                    if (leader_active) {
+                        if (ba_st.want_mcs_down) {
+                            ba_st.want_mcs_down = false;
+                            rc = rc_snap;
+                            if (prev_rung > 0) {
+                                rc.rung = prev_rung - 1;
+                                rc.clean_epochs = 0;
+                                rc.holdoff_epochs = 4;
+                                act = RATE_ACT_FAST_DOWN;
+                            } else {
+                                act = RATE_ACT_HOLD;
+                            }
+                            ba_st.dwell_win = 0U;
+                            async_log_info(TAG, "BCAST_ADAPT: MCS downshift rung %d -> %d (M=%u pace=%luus saturated)",
+                                           prev_rung, rc.rung, (unsigned)ba_st.fec_m, (unsigned long)ba_st.pace_us);
+                        } else if (act == RATE_ACT_FAST_DOWN || act == RATE_ACT_BW_DOWN) {
+                            rc = rc_snap;
                             act = RATE_ACT_HOLD;
                         }
-                        ba_st.dwell_win = 0U;
-                        async_log_info(TAG, "BCAST_ADAPT: MCS downshift rung %d -> %d (M=%u pace=%luus saturated)",
-                                       prev_rung, rc.rung, (unsigned)ba_st.fec_m, (unsigned long)ba_st.pace_us);
-                    } else if (act == RATE_ACT_FAST_DOWN || act == RATE_ACT_BW_DOWN) {
-                        rc = rc_snap;
-                        act = RATE_ACT_HOLD;
                     }
+#endif
+                } else
+#endif
+                {
+                    act = rate_ctrl_step_ex(&rc, eff_snr, per_pct, rc_gp_mbps,
+                                            0, 0, 0, cap_snr_equiv);
                 }
-#endif
-#else
-                rate_ctrl_action_t act = rate_ctrl_step_ex(&rc, eff_snr, per_pct, rc_gp_mbps,
-                                                           0, 0, 0, cap_snr_equiv);
-#endif
                 if (act != RATE_ACT_HOLD) {
                     if (act == RATE_ACT_SLOW_UP || act == RATE_ACT_BW_UP) {
                         pre_probe_olla_cdb = olla_cdb;
@@ -2090,10 +2341,13 @@ static void camera_tx_task(void *arg) {
                     }
                 }
 #if CONFIG_VIDEO_BCAST_MULTI_RX && CONFIG_VIDEO_BCAST_ADAPT_LEADER
-                cur_pace_us = ba_st.pace_us;
-#else
-                cur_pace_us = compute_adaptive_pace_us(rc.rung, per_pct);
+                if (vid_bcast_multi_active()) {
+                    cur_pace_us = ba_st.pace_us;
+                } else
 #endif
+                {
+                    cur_pace_us = compute_adaptive_pace_us(rc.rung, per_pct);
+                }
                 if ((epoch_cnt & 3U) == 0) {
                     hw_debug_stats_dump(TAG, "VID_TX");
                 }
@@ -2101,10 +2355,13 @@ static void camera_tx_task(void *arg) {
                 if (rc.rung != prev_rung) {
                     int new_low_wm = 6;
 #if CONFIG_VIDEO_TX_BROADCAST || CONFIG_VIDEO_BCAST_MULTI_RX
-                    vid_pacing_bcast_watermarks(rc.rung, VID_TX_BCAST_HIGH_WM, &high_wm, &new_low_wm);
-#else
-                    rate_ctrl_watermarks(rc.rung, &high_wm, &new_low_wm);
+                    if (vid_bcast_tx_path()) {
+                        vid_pacing_bcast_watermarks(rc.rung, VID_TX_BCAST_HIGH_WM, &high_wm, &new_low_wm);
+                    } else
 #endif
+                    {
+                        rate_ctrl_watermarks(rc.rung, &high_wm, &new_low_wm);
+                    }
                     s_low_wm = new_low_wm;
                     if (g_rate_ladder_meta[rc.rung].is_ht40 != g_rate_ladder_meta[prev_rung].is_ht40) {
                         cur_bw = g_rate_ladder_meta[rc.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
@@ -2118,7 +2375,9 @@ static void camera_tx_task(void *arg) {
                         set_peer_rate_only(C6_RX_MAC, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
                     }
 #if CONFIG_VIDEO_TX_BROADCAST || CONFIG_VIDEO_BCAST_MULTI_RX
-                    set_peer_rate_only(VID_BCAST_MAC, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+                    if (vid_bcast_tx_path()) {
+                        set_peer_rate_only(VID_BCAST_MAC, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+                    }
 #endif
                 }
                 tx_tpc_note_cca_regime(&tx_tpc, obs.regime == LINK_OBS_CCA);
@@ -2139,7 +2398,8 @@ static void camera_tx_task(void *arg) {
                     .saturated         = vid_adapt_is_link_saturated(per_pct, stale_drops),
                 };
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-                if (leader_active && chan_retreat_update_metrics(&ch_retreat, &vrm, &next_ch, &next_sec)) {
+                if ((!vid_bcast_multi_active() || leader_active) &&
+                    chan_retreat_update_metrics(&ch_retreat, &vrm, &next_ch, &next_sec)) {
 #else
                 if (chan_retreat_update_metrics(&ch_retreat, &vrm, &next_ch, &next_sec)) {
 #endif
@@ -2167,7 +2427,9 @@ static void camera_tx_task(void *arg) {
                         add_or_update_peer(C6_RX_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
                     }
 #if CONFIG_VIDEO_TX_BROADCAST || CONFIG_VIDEO_BCAST_MULTI_RX
-                    add_or_update_peer(VID_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+                    if (vid_bcast_tx_path()) {
+                        add_or_update_peer(VID_BCAST_MAC, cur_ch, s_phy_ladder[rc.rung].mode, s_phy_ladder[rc.rung].rate);
+                    }
 #endif
                     tx_tpc_apply_reset(&tx_tpc, TAG, "TX");
                     tx_pwr = tx_tpc_current(&tx_tpc);
@@ -2183,7 +2445,7 @@ static void camera_tx_task(void *arg) {
                     ? (uint32_t)(bytes_sent / (uint64_t)frames_sent) : 0U;
 #if CONFIG_VIDEO_DYNAMIC_QUALITY
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-                if (leader_active) {
+                if (!vid_bcast_multi_active() || leader_active) {
 #endif
                 bool rx_recording = (s_tx_fb.fb_flags & VID_FB_FLAG_RECORDING) != 0U;
                 vid_adapt_action_t vact = vid_adapt_update_mode(
@@ -2211,91 +2473,97 @@ static void camera_tx_task(void *arg) {
                 uint32_t rem_rx_drops = (epoch_rx_drops > epoch_early_fec_drops)
                     ? (epoch_rx_drops - epoch_early_fec_drops) : 0U;
 #if CONFIG_VIDEO_BCAST_MULTI_RX
+                if (vid_bcast_multi_active()) {
 #if CONFIG_VIDEO_BCAST_ADAPT_LEADER
-                ba_c_ok_1s   += epoch_rx_c_ok;
-                ba_c_lost_1s += epoch_rx_c_lost;
-                ba_fec_1s    += epoch_rx_fec_rec;
-                ba_drops_1s  += epoch_rx_drops;
-                if (epoch_rx_max_run > ba_max_run_1s) ba_max_run_1s = epoch_rx_max_run;
-                if ((epoch_cnt & 1U) == 0U) {
-                    uint32_t tot_1s = ba_c_ok_1s + ba_c_lost_1s;
-                    float loss_1s = (leader_active && tot_1s > 0U)
-                        ? (100.0f * (float)ba_c_lost_1s / (float)tot_1s) : 0.0f;
-                    uint16_t est_pkts = avg_frame_bytes
-                        ? (uint16_t)((avg_frame_bytes + VID_CHUNK_PAYLOAD_MAX - 1U) / VID_CHUNK_PAYLOAD_MAX + fec_st.fec_m * 2U)
-                        : 20U;
-                    bcast_adapt_input_t bin = {
-                        .pre_fec_loss_pct = loss_1s,
-                        .fec_recovered    = ba_fec_1s,
-                        .residual_drops   = ba_drops_1s,
-                        .rssi_dbm         = s_tx_fb.measured_rssi,
-                        .max_loss_run     = ba_max_run_1s,
-                        .est_chunks       = est_pkts,
-                        .has_feedback     = leader_active,
-                    };
-                    bool ba_changed = bcast_adapt_update(&ba_st, &bin);
-                    fec_st.fec_k = ba_st.fec_k;
-                    fec_st.fec_m = (ba_st.fec_m <= max_fec_m) ? ba_st.fec_m : max_fec_m;
-                    fec_st.interleave = (max_fec_d >= 2U) ? 2U : 1U;
-                    cur_pace_us = ba_st.pace_us;
-                    if (ba_changed) {
-                        async_log_info(TAG, "BCAST_ADAPT: RS(%u,%u)D2 pace=%luus (lvl=%u) mcs_dn=%d leader=%d loss=%.1f%% run=%u drops=%lu up=%lu dn=%lu",
-                                       (unsigned)ba_st.fec_k, (unsigned)ba_st.fec_m,
-                                       (unsigned long)ba_st.pace_us, (unsigned)ba_st.pace_level,
-                                       ba_st.want_mcs_down ? 1 : 0,
-                                       leader_active ? 1 : 0, loss_1s, (unsigned)ba_max_run_1s,
-                                       (unsigned long)ba_drops_1s,
-                                       (unsigned long)ba_st.steps_up, (unsigned long)ba_st.steps_down);
+                    ba_c_ok_1s   += epoch_rx_c_ok;
+                    ba_c_lost_1s += epoch_rx_c_lost;
+                    ba_fec_1s    += epoch_rx_fec_rec;
+                    ba_drops_1s  += epoch_rx_drops;
+                    if (epoch_rx_max_run > ba_max_run_1s) ba_max_run_1s = epoch_rx_max_run;
+                    if ((epoch_cnt & 1U) == 0U) {
+                        uint32_t tot_1s = ba_c_ok_1s + ba_c_lost_1s;
+                        float loss_1s = (leader_active && tot_1s > 0U)
+                            ? (100.0f * (float)ba_c_lost_1s / (float)tot_1s) : 0.0f;
+                        uint16_t est_pkts = avg_frame_bytes
+                            ? (uint16_t)((avg_frame_bytes + VID_CHUNK_PAYLOAD_MAX - 1U) / VID_CHUNK_PAYLOAD_MAX + fec_st.fec_m * 2U)
+                            : 20U;
+                        bcast_adapt_input_t bin = {
+                            .pre_fec_loss_pct = loss_1s,
+                            .fec_recovered    = ba_fec_1s,
+                            .residual_drops   = ba_drops_1s,
+                            .rssi_dbm         = s_tx_fb.measured_rssi,
+                            .max_loss_run     = ba_max_run_1s,
+                            .est_chunks       = est_pkts,
+                            .has_feedback     = leader_active,
+                        };
+                        bool ba_changed = bcast_adapt_update(&ba_st, &bin);
+                        fec_st.fec_k = ba_st.fec_k;
+                        fec_st.fec_m = (ba_st.fec_m <= max_fec_m) ? ba_st.fec_m : max_fec_m;
+                        fec_st.interleave = (max_fec_d >= 2U) ? 2U : 1U;
+                        cur_pace_us = ba_st.pace_us;
+                        if (ba_changed) {
+                            async_log_info(TAG, "BCAST_ADAPT: RS(%u,%u)D2 pace=%luus (lvl=%u) mcs_dn=%d leader=%d loss=%.1f%% run=%u drops=%lu up=%lu dn=%lu",
+                                           (unsigned)ba_st.fec_k, (unsigned)ba_st.fec_m,
+                                           (unsigned long)ba_st.pace_us, (unsigned)ba_st.pace_level,
+                                           ba_st.want_mcs_down ? 1 : 0,
+                                           leader_active ? 1 : 0, loss_1s, (unsigned)ba_max_run_1s,
+                                           (unsigned long)ba_drops_1s,
+                                           (unsigned long)ba_st.steps_up, (unsigned long)ba_st.steps_down);
+                        }
+                        ba_c_ok_1s = ba_c_lost_1s = ba_fec_1s = ba_drops_1s = 0U;
+                        ba_max_run_1s = 0U;
                     }
-                    ba_c_ok_1s = ba_c_lost_1s = ba_fec_1s = ba_drops_1s = 0U;
-                    ba_max_run_1s = 0U;
-                }
-                epoch_rx_max_run = 0U;
+                    epoch_rx_max_run = 0U;
 #else
-                if (leader_active) {
+                    if (leader_active) {
+                        fec_adapt_update(&fec_st, per_pct, rem_rx_drops,
+                                         epoch_rx_fec_rec, adaptive_fec);
+                    } else if (prev_leader_active) {
+                        fec_adapt_init(&fec_st, (uint8_t)CONFIG_VIDEO_FEC_K, max_fec_m, max_fec_d, false);
+                    }
+#endif
+                    prev_leader_active = leader_active;
+                    /* Periodic 1 Hz BCAST_BEACON (every 2x 500 ms epochs) */
+                    if ((epoch_cnt & 1U) == 0U) {
+                        vid_tx_send_bcast_beacon(cur_ch, cur_bw, cur_sec, rc.rung, &fec_st, cur_pace_us, leader_active, &bcn_seq);
+                    }
+                    bool have_peer_st = false;
+                    bcast_rx_stats_t pst;
+                    uint8_t pmac[6];
+                    portENTER_CRITICAL(&s_tx_bstats_mux);
+                    if (s_tx_got_bstats) {
+                        pst = s_tx_peer_bstats;
+                        memcpy(pmac, s_tx_bstats_mac, 6);
+                        s_tx_got_bstats = false;
+                        have_peer_st = true;
+                    }
+                    portEXIT_CRITICAL(&s_tx_bstats_mux);
+                    if (have_peer_st) {
+                        char pmac_s[18];
+                        rt_cfg_format_mac(pmac, pmac_s);
+                        async_log_info(TAG, "BCAST_PEER_STATS [%s grp=%u ch=%u rssi=%ddBm]: fps=%.1f ok=%lu drop=%lu c_ok=%lu c_lost=%lu fec=%lu join=%lums reasm=%u/%u/%ums up=%lus",
+                                       pmac_s, (unsigned)pst.group_id, (unsigned)pst.channel, (int)pst.rssi_dbm,
+                                       pst.fps_x10 / 10.0f, (unsigned long)pst.frames_ok, (unsigned long)pst.frames_drop,
+                                       (unsigned long)pst.chunks_ok, (unsigned long)pst.chunks_lost,
+                                       (unsigned long)pst.fec_recovered,
+                                       (unsigned long)((pst.join_ms == BCAST_STATS_JOIN_NONE) ? 0U : pst.join_ms),
+                                       (unsigned)pst.reasm_avg_ms, (unsigned)pst.reasm_p95_ms, (unsigned)pst.reasm_max_ms,
+                                       (unsigned long)pst.uptime_s);
+                    }
+                } else {
                     fec_adapt_update(&fec_st, per_pct, rem_rx_drops,
                                      epoch_rx_fec_rec, adaptive_fec);
-                } else if (prev_leader_active) {
-                    fec_adapt_init(&fec_st, (uint8_t)CONFIG_VIDEO_FEC_K, max_fec_m, max_fec_d, false);
-                }
-#endif
-                prev_leader_active = leader_active;
-                /* Periodic 1 Hz BCAST_BEACON (every 2x 500 ms epochs) */
-                if ((epoch_cnt & 1U) == 0U) {
-                    vid_tx_send_bcast_beacon(cur_ch, cur_bw, cur_sec, rc.rung, &fec_st, cur_pace_us, leader_active, &bcn_seq);
-                }
-                bool have_peer_st = false;
-                bcast_rx_stats_t pst;
-                uint8_t pmac[6];
-                portENTER_CRITICAL(&s_tx_bstats_mux);
-                if (s_tx_got_bstats) {
-                    pst = s_tx_peer_bstats;
-                    memcpy(pmac, s_tx_bstats_mac, 6);
-                    s_tx_got_bstats = false;
-                    have_peer_st = true;
-                }
-                portEXIT_CRITICAL(&s_tx_bstats_mux);
-                if (have_peer_st) {
-                    char pmac_s[18];
-                    rt_cfg_format_mac(pmac, pmac_s);
-                    async_log_info(TAG, "BCAST_PEER_STATS [%s grp=%u ch=%u rssi=%ddBm]: fps=%.1f ok=%lu drop=%lu c_ok=%lu c_lost=%lu fec=%lu join=%lums reasm=%u/%u/%ums up=%lus",
-                                   pmac_s, (unsigned)pst.group_id, (unsigned)pst.channel, (int)pst.rssi_dbm,
-                                   pst.fps_x10 / 10.0f, (unsigned long)pst.frames_ok, (unsigned long)pst.frames_drop,
-                                   (unsigned long)pst.chunks_ok, (unsigned long)pst.chunks_lost,
-                                   (unsigned long)pst.fec_recovered,
-                                   (unsigned long)((pst.join_ms == BCAST_STATS_JOIN_NONE) ? 0U : pst.join_ms),
-                                   (unsigned)pst.reasm_avg_ms, (unsigned)pst.reasm_p95_ms, (unsigned)pst.reasm_max_ms,
-                                   (unsigned long)pst.uptime_s);
                 }
 #else
                 fec_adapt_update(&fec_st, per_pct, rem_rx_drops,
                                  epoch_rx_fec_rec, adaptive_fec);
 #endif
 
-#if CONFIG_VIDEO_BCAST_MULTI_RX
-                int log_q = leader_active ? vid_st.jpeg_quality : (int)s_vid_active_q;
-#else
                 int log_q = vid_st.jpeg_quality;
+#if CONFIG_VIDEO_BCAST_MULTI_RX
+                if (vid_bcast_multi_active()) {
+                    log_q = leader_active ? vid_st.jpeg_quality : (int)s_vid_active_q;
+                }
 #endif
 #if CONFIG_VIDEO_TX_TIMING_DIAG
                 float cap_avg_ms = cap_cnt ? ((float)cap_us_sum / ((float)cap_cnt * 1000.0f)) : 0.0f;
@@ -2365,6 +2633,12 @@ static void camera_tx_task(void *arg) {
 #if CONFIG_IDF_TARGET_ESP32C3
 /* ESP32-C3 has ~400 KB internal SRAM and no PSRAM: cap RX buffer to 40 KB x2 (~82 KB); 64 KB x2 OOMed on hardware (free 161 KB, largest 114 KB, 2026-12-22) */
 #define RX_MAX_FRAME_BYTES (40 * 1024)
+#elif CONFIG_IDF_TARGET_ESP32C6
+/* ESP32-C6: 60 KB nominal -> 43 chunks = 62,178 B RX buffer. The largest block
+ * left after OTA TX release is 63,488 B (62 KB), so the ceil-rounded 64 KB
+ * setting (44 chunks = 63,624 B) failed the post-OTA restore calloc by 136 B
+ * and left RX permanently paused. 43 chunks still covers 720p/1080p MJPEG. */
+#define RX_MAX_FRAME_BYTES (60 * 1024)
 #else
 #define RX_MAX_FRAME_BYTES VID_MAX_FRAME_BYTES
 #endif
@@ -2389,11 +2663,11 @@ typedef struct {
     int64_t  ts_us;
 } rx_reasm_sample_t;
 
-typedef struct {
+typedef struct __attribute__((aligned(16))) {
+    uint8_t parity[FEC_RS_MAX_M][VID_CHUNK_PARITY_STRIDE];
     int32_t block_id;                                   /* -1 = unused */
     uint8_t p_mask;                                     /* bit0..3: P0..P3 valid */
     bool    is_rs4;                                     /* true=Cauchy RS(K,M), false=legacy RS(K,2) */
-    uint8_t parity[FEC_RS_MAX_M][VID_CHUNK_PAYLOAD_MAX];
 } rx_fec_slot_t;
 
 static uint8_t       *s_rx_buf[RX_BUF_COUNT];
@@ -2459,6 +2733,7 @@ static wifi_second_chan_t s_rx_sw_sec       = WIFI_SECOND_CHAN_NONE;
 static uint8_t           s_rx_sw_bw         = WIFI_BW_HT20;
 static uint8_t           s_peer_mac[6];
 static volatile bool     s_rx_peer_learned = false;
+static uint8_t           s_rx_bonded_peer[6] = {0};
 static uint8_t           s_agreed_ch        = VID_RENDEZVOUS_CH;
 static uint8_t           s_rx_fixed_ch      = 0U;
 static wifi_second_chan_t s_agreed_sec      = WIFI_SECOND_CHAN_BELOW;
@@ -2685,17 +2960,24 @@ static void vid_rx_build_bstats(int64_t now_us, bcast_rx_stats_t *out) {
 #if CONFIG_VIDEO_RX_NULL_SINK
     flags |= BCAST_STATS_FLAG_NULL_SINK;
 #endif
-#if CONFIG_VIDEO_BCAST_MULTI_RX && !CONFIG_VIDEO_BCAST_LEADER_FB
-    flags |= BCAST_STATS_FLAG_PASSIVE;
+#if CONFIG_VIDEO_BCAST_MULTI_RX
+    if (vid_bcast_multi_active()) {
+#if !CONFIG_VIDEO_BCAST_LEADER_FB
+        flags |= BCAST_STATS_FLAG_PASSIVE;
+#endif
+    }
 #endif
     out->flags         = flags;
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-    out->group_id      = (uint16_t)CONFIG_VIDEO_BCAST_GROUP_ID;
-    out->stream_id     = (uint16_t)CONFIG_VIDEO_BCAST_STREAM_ID;
-#else
-    out->group_id      = 0U;
-    out->stream_id     = BCAST_STREAM_VIDEO;
+    if (vid_bcast_multi_active()) {
+        out->group_id      = (uint16_t)CONFIG_VIDEO_BCAST_GROUP_ID;
+        out->stream_id     = (uint16_t)CONFIG_VIDEO_BCAST_STREAM_ID;
+    } else
 #endif
+    {
+        out->group_id      = 0U;
+        out->stream_id     = BCAST_STREAM_VIDEO;
+    }
     out->channel       = chan_select_is_valid_jp(s_agreed_ch) ? s_agreed_ch : VID_RENDEZVOUS_CH;
     out->rssi_dbm      = (int8_t)s_last_rssi;
     out->fps_x10       = s_rx_fps_x10;
@@ -2846,6 +3128,10 @@ static bool vid_rx_bstats_handle_cmd(const char *line) {
     }
     return true;
 }
+
+static bool vid_rx_custom_cmd(const char *line) {
+    return vid_bcast_handle_cmd(line) || vid_rx_bstats_handle_cmd(line);
+}
 #endif
 
 static bool vid_rx_ota_get_peer(uint8_t out_mac[6]) {
@@ -2861,10 +3147,11 @@ static bool vid_rx_ota_get_peer(uint8_t out_mac[6]) {
 
 static uint8_t vid_rx_ota_get_channel(void) {
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-    return chan_select_is_valid_jp(s_agreed_ch) ? s_agreed_ch : VID_RENDEZVOUS_CH;
-#else
-    return s_rx_linked ? s_agreed_ch : VID_RENDEZVOUS_CH;
+    if (vid_bcast_multi_active()) {
+        return chan_select_is_valid_jp(s_agreed_ch) ? s_agreed_ch : VID_RENDEZVOUS_CH;
+    }
 #endif
+    return s_rx_linked ? s_agreed_ch : VID_RENDEZVOUS_CH;
 }
 
 static void vid_rx_ota_on_activity(void) {
@@ -2879,6 +3166,7 @@ static atomic_bool       s_rx_rcfg_busy     = false;
 static mega_auth_state_t s_rx_rcfg_auth;
 static uint64_t          s_rx_rcfg_exp_nonce = 0U;
 static volatile bool     s_rx_rcfg_req_pending = false;
+static volatile bool     s_remote_tx_stopped   = false;
 static uint8_t           s_rx_rcfg_req_src[6];
 static uint8_t           s_rx_rcfg_req_buf[sizeof(remote_cfg_auth_req_t)];
 static int               s_rx_rcfg_req_len = 0;
@@ -2936,11 +3224,54 @@ static esp_err_t vid_rx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
     }
 
     if (!got) {
-        rt_cfg_console_reply_ext('W', "Remote cfg '%s' TIMEOUT (no ACK on Ch %u)",
-                                 remote_cfg_op_name((remote_cfg_op_t)op), (unsigned)cur_ch);
-        atomic_store_explicit(&s_rx_rcfg_busy, false, memory_order_release);
-        return ESP_ERR_TIMEOUT;
+        /* Unlinked RX sits on the rendezvous channel; retry on the configured fixed channel
+         * (e.g. TX paused on Ch1 after `remote stop` and the RX watchdog already reset). */
+        if (!s_rx_linked && s_rx_fixed_ch >= 1U && s_rx_fixed_ch <= 13U && s_rx_fixed_ch != cur_ch) {
+            uint8_t fb_ch = s_rx_fixed_ch;
+            vid_set_wifi_bw_ch(fb_ch, WIFI_BW_HT40,
+                               (wifi_second_chan_t)chan_select_ht40_secondary(fb_ch, true));
+            add_or_update_peer(dst_mac, fb_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            for (int attempt = 0; attempt < 5 && !got; attempt++) {
+                portENTER_CRITICAL(&s_rx_rcfg_mux);
+                s_rx_rcfg_got_ack = false;
+                portEXIT_CRITICAL(&s_rx_rcfg_mux);
+                (void)esp_now_send(dst_mac, wire, wire_len);
+                for (int w = 0; w < 20; w++) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                    portENTER_CRITICAL(&s_rx_rcfg_mux);
+                    if (s_rx_rcfg_got_ack && s_rx_rcfg_last_ack.seq == seq) {
+                        ack = s_rx_rcfg_last_ack;
+                        got = true;
+                    }
+                    portEXIT_CRITICAL(&s_rx_rcfg_mux);
+                    if (got) break;
+                }
+            }
+            if (got) {
+                uint8_t ok_ch = chan_select_is_valid_jp(ack.active_ch) ? ack.active_ch : fb_ch;
+                wifi_second_chan_t sec = (wifi_second_chan_t)chan_select_ht40_secondary(ok_ch, true);
+                vid_set_wifi_bw_ch(ok_ch, WIFI_BW_HT40, sec);
+                s_agreed_ch = ok_ch;
+                s_rx_linked = true;
+                s_last_rx_us = esp_timer_get_time();
+                cur_ch = ok_ch;
+                add_or_update_peer(dst_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            } else {
+                vid_set_wifi_bw_ch(cur_ch, WIFI_BW_HT40,
+                                   (wifi_second_chan_t)chan_select_ht40_secondary(cur_ch, true));
+                add_or_update_peer(dst_mac, cur_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            }
+        }
+        if (got) {
+            s_remote_tx_stopped = (ack.vid_cfg_packed & 0x1000U) != 0U;
+        } else {
+            rt_cfg_console_reply_ext('W', "Remote cfg '%s' TIMEOUT (no ACK on Ch %u)",
+                                     remote_cfg_op_name((remote_cfg_op_t)op), (unsigned)cur_ch);
+            atomic_store_explicit(&s_rx_rcfg_busy, false, memory_order_release);
+            return ESP_ERR_TIMEOUT;
+        }
     }
+    s_remote_tx_stopped = (ack.vid_cfg_packed & 0x1000U) != 0U;
 
     char next_ch_s[8];
     uint8_t vres = 0U, vq = 0U, vfb = 0U;
@@ -3248,7 +3579,7 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
         }
     }
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-    if (len >= (int)sizeof(bcast_beacon_t)) {
+    if (vid_bcast_multi_active() && len >= (int)sizeof(bcast_beacon_t)) {
         uint32_t bmagic = 0U;
         memcpy(&bmagic, data, sizeof(bmagic));
         if (bmagic == BCAST_BEACON_MAGIC) {
@@ -3296,20 +3627,22 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             h->fec_k <= FEC_RS_MAX_K && h->fec_m <= FEC_RS_MAX_M &&
             clen_chk <= VID_CHUNK_PAYLOAD_MAX) {
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-            if (!bcast_chunk_group_matches(h->reserved, &s_rx_bcast_filter)) {
-                return;
-            }
-            if (!s_rx_linked) {
-                if (info && info->src_addr) {
-                    if (!s_rx_peer_learned || memcmp(s_peer_mac, info->src_addr, 6) != 0) {
-                        memcpy(s_peer_mac, info->src_addr, 6);
-                        s_rx_peer_learned = true;
-                        rt_cfg_console_reply_ext('I', "BCAST RX learned TX MAC %02X:%02X:**:**:%02X:%02X (chunk, RAM-only)",
-                                                 s_peer_mac[0], s_peer_mac[1], s_peer_mac[4], s_peer_mac[5]);
-                    }
+            if (vid_bcast_multi_active()) {
+                if (!bcast_chunk_group_matches(h->reserved, &s_rx_bcast_filter)) {
+                    return;
                 }
-                s_rx_linked = true;
-                s_rx_bcast_locked = true;
+                if (!s_rx_linked) {
+                    if (info && info->src_addr) {
+                        if (!s_rx_peer_learned || memcmp(s_peer_mac, info->src_addr, 6) != 0) {
+                            memcpy(s_peer_mac, info->src_addr, 6);
+                            s_rx_peer_learned = true;
+                            rt_cfg_console_reply_ext('I', "BCAST RX learned TX MAC %02X:%02X:**:**:%02X:%02X (chunk, RAM-only)",
+                                                     s_peer_mac[0], s_peer_mac[1], s_peer_mac[4], s_peer_mac[5]);
+                        }
+                    }
+                    s_rx_linked = true;
+                    s_rx_bcast_locked = true;
+                }
             }
 #endif
 
@@ -3365,8 +3698,7 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
         }
     }
 #endif
-#if !CONFIG_VIDEO_BCAST_MULTI_RX
-    if (len >= (int)offsetof(vid_ctrl_pkt_t, rx_fec_recovered)) {
+    if (!vid_bcast_multi_active() && len >= (int)offsetof(vid_ctrl_pkt_t, rx_fec_recovered)) {
         const vid_ctrl_pkt_t *cp = (const vid_ctrl_pkt_t *)data;
         if (cp->magic == VID_CTRL_MAGIC && cp->msg_type == VID_MSG_HELLO) {
             int8_t rssi = info && info->rx_ctrl ? (int8_t)info->rx_ctrl->rssi : -45;
@@ -3404,7 +3736,6 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             }
         }
     }
-#endif
 }
 
 static void vid_rx_ota_release_buf(void) {
@@ -3421,10 +3752,31 @@ static void vid_rx_ota_release_buf(void) {
 #endif
 }
 
+static bool s_rx_ota_restart_pending = false;
+
+static void vid_rx_ota_restart_task(void *arg) {
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
+}
+
 static void vid_rx_ota_restore_buf(void) {
 #if RX_BUF_COUNT > 1
     if (!s_rx_buf[1]) {
         s_rx_buf[1] = calloc(1, RX_FRAME_BUF_SIZE);
+        if (!s_rx_buf[1]) {
+            ESP_LOGE("vid_rx", "OTA RX buffer restore failed (%u B, free=%lu, largest=%lu); restarting",
+                     (unsigned)RX_FRAME_BUF_SIZE,
+                     (unsigned long)esp_get_free_heap_size(),
+                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+            if (!s_rx_ota_restart_pending) {
+                s_rx_ota_restart_pending = true;
+                if (xTaskCreate(vid_rx_ota_restart_task, "ota_rs_rst", 2048, NULL, 5, NULL) != pdPASS) {
+                    esp_restart();
+                }
+            }
+            return;
+        }
     }
     if (s_rx_buf[0] && s_rx_buf[1]) {
         atomic_store_explicit(&s_rx_ota_mem_paused, false, memory_order_release);
@@ -3479,7 +3831,9 @@ static void usb_video_tx_task(void *arg) {
     vid_flash_rec_init(s_usb_task, s_rx_ctrl_task);
     simd_ab_metrics_init();
 #if !defined(CONFIG_VIDEO_FLASH_REC)
-    rt_cfg_console_set_custom_cmd_hook(vid_rx_bstats_handle_cmd);
+    rt_cfg_console_set_custom_cmd_hook(vid_rx_custom_cmd);
+#else
+    rt_cfg_console_set_custom_cmd_hook(vid_bcast_handle_cmd);
 #endif
 
     int64_t last_wait_hb_us = 0;
@@ -3624,31 +3978,34 @@ static void usb_video_tx_task(void *arg) {
                                  (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
                 } else {
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-                    n = snprintf(hb, sizeof(hb),
-                                 "VID_RX [BCAST WAIT]: ch=%u (fixed=%u, grp=%u, bcn=%lu, %s, fec=%s, ok=%lu, drop=%lu, cli=%s, heap=%lu, max=%lu)\n",
-                                 (unsigned)s_agreed_ch, (unsigned)s_rx_fixed_ch,
-                                 (unsigned)CONFIG_VIDEO_BCAST_GROUP_ID,
-                                 (unsigned long)s_rx_bcast_bcn_cnt,
+                    if (vid_bcast_multi_active()) {
+                        n = snprintf(hb, sizeof(hb),
+                                     "VID_RX [BCAST WAIT]: ch=%u (fixed=%u, grp=%u, bcn=%lu, %s, fec=%s, ok=%lu, drop=%lu, cli=%s, heap=%lu, max=%lu)\n",
+                                     (unsigned)s_agreed_ch, (unsigned)s_rx_fixed_ch,
+                                     (unsigned)CONFIG_VIDEO_BCAST_GROUP_ID,
+                                     (unsigned long)s_rx_bcast_bcn_cnt,
 #if CONFIG_VIDEO_BCAST_LEADER_FB
-                                 "leader",
+                                     "leader",
 #else
-                                 "passive",
+                                     "passive",
 #endif
-                                 s_rx_fec_enabled ? "ON" : "OFF",
-                                 (unsigned long)s_rx_frames_ok, (unsigned long)s_rx_frames_drop,
-                                 rt_cfg_console_is_running() ? "OK" : "FAIL",
-                                 (unsigned long)esp_get_free_heap_size(),
-                                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-#else
-                    n = snprintf(hb, sizeof(hb),
-                                 "VID_RX [WAIT]: listening Ch %u (fixed=%u, fec=%s, ok=%lu, drop=%lu, cli=%s, heap=%lu, max=%lu)\n",
-                                 (unsigned)VID_RENDEZVOUS_CH, (unsigned)s_rx_fixed_ch,
-                                 s_rx_fec_enabled ? "ON" : "OFF",
-                                 (unsigned long)s_rx_frames_ok, (unsigned long)s_rx_frames_drop,
-                                 rt_cfg_console_is_running() ? "OK" : "FAIL",
-                                 (unsigned long)esp_get_free_heap_size(),
-                                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+                                     s_rx_fec_enabled ? "ON" : "OFF",
+                                     (unsigned long)s_rx_frames_ok, (unsigned long)s_rx_frames_drop,
+                                     rt_cfg_console_is_running() ? "OK" : "FAIL",
+                                     (unsigned long)esp_get_free_heap_size(),
+                                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+                    } else
 #endif
+                    {
+                        n = snprintf(hb, sizeof(hb),
+                                     "VID_RX [WAIT]: listening Ch %u (fixed=%u, fec=%s, ok=%lu, drop=%lu, cli=%s, heap=%lu, max=%lu)\n",
+                                     (unsigned)VID_RENDEZVOUS_CH, (unsigned)s_rx_fixed_ch,
+                                     s_rx_fec_enabled ? "ON" : "OFF",
+                                     (unsigned long)s_rx_frames_ok, (unsigned long)s_rx_frames_drop,
+                                     rt_cfg_console_is_running() ? "OK" : "FAIL",
+                                     (unsigned long)esp_get_free_heap_size(),
+                                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+                    }
                 }
                 if (n > 0) {
                     size_t wlen = ((size_t)n < sizeof(hb)) ? (size_t)n : (sizeof(hb) - 1U);
@@ -3687,7 +4044,16 @@ static void rx_ctrl_task(void *arg) {
     s_rx_ctrl_task = xTaskGetCurrentTaskHandle();
     vid_flash_rec_set_rx_ctrl_task(s_rx_ctrl_task);
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-    vid_rx_apply_initial_bcast_channel();
+    if (vid_bcast_multi_active()) {
+        vid_rx_apply_initial_bcast_channel();
+    } else {
+        if (s_rx_fixed_ch > 0U) {
+            memset(s_local_scores, 0, sizeof(s_local_scores));
+        } else {
+            scan_channel_scores(s_local_scores);
+        }
+        vid_set_wifi_bw_ch(VID_RENDEZVOUS_CH, WIFI_BW_HT40, WIFI_SECOND_CHAN_BELOW);
+    }
     size_t scan_idx = 0U;
     int64_t last_hop_us = esp_timer_get_time();
 #else
@@ -3723,10 +4089,22 @@ static void rx_ctrl_task(void *arg) {
     uint32_t last_c_lost = 0;
 
     while (1) {
+        if (vid_bcast_multi_active() && s_rx_peer_learned &&
+            memcmp(s_rx_bonded_peer, s_peer_mac, 6) != 0) {
+            if (rt_cfg_save_last_peer_mac(s_peer_mac) == ESP_OK) {
+                memcpy(s_rx_bonded_peer, s_peer_mac, 6);
+            }
+        }
         if (s_rx_pending_hop) {
             s_rx_pending_hop = false;
             simd_ab_metrics_reset_session();
-            add_or_update_peer(s_peer_mac, VID_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+            uint8_t ack_ch = VID_RENDEZVOUS_CH;
+            wifi_second_chan_t ack_sec = WIFI_SECOND_CHAN_NONE;
+            if (esp_wifi_get_channel(&ack_ch, &ack_sec) != ESP_OK ||
+                !chan_select_is_valid_jp(ack_ch)) {
+                ack_ch = VID_RENDEZVOUS_CH;
+            }
+            add_or_update_peer(s_peer_mac, ack_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
             vid_ctrl_pkt_t ack = {
                 .magic         = VID_CTRL_MAGIC,
                 .msg_type      = VID_MSG_HELLO_ACK,
@@ -3870,61 +4248,66 @@ static void rx_ctrl_task(void *arg) {
 
         int64_t now = esp_timer_get_time();
 #if CONFIG_VIDEO_BCAST_MULTI_RX
-        if (s_rx_bcast_ht40_warn) {
-            s_rx_bcast_ht40_warn = false;
-            rt_cfg_console_reply_ext('W', "Broadcast beacon advertises HT40 but this target is HT20-only; enable CONFIG_VIDEO_BCAST_FORCE_HT20 on TX");
-        }
-        if (s_rx_bcast_pending_tune) {
-            s_rx_bcast_pending_tune = false;
-            s_agreed_ch  = s_rx_bcast_ch;
-            s_agreed_bw  = s_rx_bcast_bw;
-            s_agreed_sec = s_rx_bcast_sec;
-            vid_set_wifi_bw_ch(s_agreed_ch, (wifi_bandwidth_t)s_agreed_bw, s_agreed_sec);
+        if (vid_bcast_multi_active()) {
+            if (s_rx_bcast_ht40_warn) {
+                s_rx_bcast_ht40_warn = false;
+                rt_cfg_console_reply_ext('W', "Broadcast beacon advertises HT40 but this target is HT20-only; enable CONFIG_VIDEO_BCAST_FORCE_HT20 on TX");
+            }
+            if (s_rx_bcast_pending_tune) {
+                s_rx_bcast_pending_tune = false;
+                s_agreed_ch  = s_rx_bcast_ch;
+                s_agreed_bw  = s_rx_bcast_bw;
+                s_agreed_sec = s_rx_bcast_sec;
+                vid_set_wifi_bw_ch(s_agreed_ch, (wifi_bandwidth_t)s_agreed_bw, s_agreed_sec);
 #if CONFIG_VIDEO_BCAST_LEADER_FB
-            add_or_update_peer(s_peer_mac, s_agreed_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
+                add_or_update_peer(s_peer_mac, s_agreed_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
 #endif
-            s_rx_bcast_locked = true;
-            s_rx_linked = true;
-            last_fb_us = now;
-        }
-        if (!s_rx_bcast_locked && s_rx_fixed_ch == 0U && (now - last_hop_us) >= 1200000LL) {
-            scan_idx = (scan_idx + 1U) % CHAN_SELECT_NUM_CANDS;
-            wifi_bandwidth_t bw_s = vid_clamp_bw(WIFI_BW_HT40);
-            wifi_second_chan_t sec_s = vid_clamp_sec(bw_s, (wifi_second_chan_t)g_chan_cands[scan_idx].sec);
-            s_agreed_ch  = g_chan_cands[scan_idx].ch;
-            s_agreed_bw  = (uint8_t)bw_s;
-            s_agreed_sec = sec_s;
-            vid_set_wifi_bw_ch(s_agreed_ch, bw_s, sec_s);
-            last_hop_us = now;
-        }
-        int64_t rx_wd_us = (ota_service_is_busy() || vid_flash_rec_is_busy()) ? 15000000LL : 4000000LL;
-        if (s_rx_linked && (now - s_last_rx_us > rx_wd_us)) {
+                s_rx_bcast_locked = true;
+                s_rx_linked = true;
+                last_fb_us = now;
+            }
+            if (!s_rx_bcast_locked && s_rx_fixed_ch == 0U && (now - last_hop_us) >= 1200000LL) {
+                scan_idx = (scan_idx + 1U) % CHAN_SELECT_NUM_CANDS;
+                wifi_bandwidth_t bw_s = vid_clamp_bw(WIFI_BW_HT40);
+                wifi_second_chan_t sec_s = vid_clamp_sec(bw_s, (wifi_second_chan_t)g_chan_cands[scan_idx].sec);
+                s_agreed_ch  = g_chan_cands[scan_idx].ch;
+                s_agreed_bw  = (uint8_t)bw_s;
+                s_agreed_sec = sec_s;
+                vid_set_wifi_bw_ch(s_agreed_ch, bw_s, sec_s);
+                last_hop_us = now;
+            }
+            int64_t rx_wd_us = (ota_service_is_busy() || vid_flash_rec_is_busy()) ? 15000000LL
+                : (s_remote_tx_stopped ? 600000000LL : 4000000LL);
+            if (s_rx_linked && (now - s_last_rx_us > rx_wd_us)) {
 #if CONFIG_VIDEO_BCAST_STATS_NVS
-            if (s_rx_frames_ok > bs_nvs_last_ok) {
-                bcast_rx_stats_t drop_st;
-                vid_rx_build_bstats(now, &drop_st);
-                vid_rx_save_bstats_nvs(&drop_st);
-                bs_nvs_last_ok = drop_st.frames_ok;
-                last_bstats_nvs_us = now;
-            }
+                if (s_rx_frames_ok > bs_nvs_last_ok) {
+                    bcast_rx_stats_t drop_st;
+                    vid_rx_build_bstats(now, &drop_st);
+                    vid_rx_save_bstats_nvs(&drop_st);
+                    bs_nvs_last_ok = drop_st.frames_ok;
+                    last_bstats_nvs_us = now;
+                }
 #endif
-            ota_service_rx_abort();
-            s_rx_linked = false;
-            s_rx_bcast_locked = false;
-            if (s_rx_fixed_ch > 0U && s_agreed_ch != s_rx_fixed_ch) {
-                vid_rx_apply_initial_bcast_channel();
+                ota_service_rx_abort();
+                s_rx_linked = false;
+                s_rx_bcast_locked = false;
+                if (s_rx_fixed_ch > 0U && s_agreed_ch != s_rx_fixed_ch) {
+                    vid_rx_apply_initial_bcast_channel();
+                }
+                last_hop_us = now;
             }
-            last_hop_us = now;
-        }
-#else
-        int64_t rx_wd_us = (ota_service_is_busy() || vid_flash_rec_is_busy()) ? 15000000LL : 4000000LL;
-        if (s_rx_linked && (now - s_last_rx_us > rx_wd_us)) {
-            ota_service_rx_abort();
-            s_rx_linked = false;
-            vid_set_wifi_bw_ch(VID_RENDEZVOUS_CH, WIFI_BW_HT40, WIFI_SECOND_CHAN_BELOW);
-            tx_tpc_apply_reset(&s_rx_tpc, TAG, "RX");
-        }
+        } else
 #endif
+        {
+            int64_t rx_wd_us = (ota_service_is_busy() || vid_flash_rec_is_busy()) ? 15000000LL
+                : (s_remote_tx_stopped ? 600000000LL : 4000000LL);
+            if (s_rx_linked && (now - s_last_rx_us > rx_wd_us)) {
+                ota_service_rx_abort();
+                s_rx_linked = false;
+                vid_set_wifi_bw_ch(VID_RENDEZVOUS_CH, WIFI_BW_HT40, WIFI_SECOND_CHAN_BELOW);
+                tx_tpc_apply_reset(&s_rx_tpc, TAG, "RX");
+            }
+        }
 
         bool fb_urgent = false;
         bool fb_due = false;
@@ -3984,8 +4367,12 @@ static void rx_ctrl_task(void *arg) {
             last_c_ok = c_ok;
             last_c_lost = c_lost;
 #if CONFIG_VIDEO_BCAST_MULTI_RX && !CONFIG_VIDEO_BCAST_LEADER_FB
-            /* Passive broadcast RX: zero RF transmission (FPS updated above) */
-            (void)fb;
+            if (vid_bcast_multi_active()) {
+                /* Passive broadcast RX: zero RF transmission (FPS updated above) */
+                (void)fb;
+            } else {
+                esp_now_send(s_peer_mac, (const uint8_t *)&fb, sizeof(fb));
+            }
 #else
             esp_now_send(s_peer_mac, (const uint8_t *)&fb, sizeof(fb));
 #endif
@@ -4039,7 +4426,8 @@ static void rx_ctrl_task(void *arg) {
             }
 #endif
 #if CONFIG_VIDEO_BCAST_MULTI_RX && CONFIG_VIDEO_BCAST_STATS_TX_SEC > 0
-            if ((now - last_bstats_tx_us) >= ((int64_t)CONFIG_VIDEO_BCAST_STATS_TX_SEC * 1000000LL)) {
+            if (vid_bcast_multi_active() &&
+                (now - last_bstats_tx_us) >= ((int64_t)CONFIG_VIDEO_BCAST_STATS_TX_SEC * 1000000LL)) {
                 if (!s_rx_bstats_peer_added || s_rx_bstats_peer_ch != s_agreed_ch) {
                     add_or_update_peer(VID_RX_BCAST_MAC, s_agreed_ch, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
                     s_rx_bstats_peer_added = true;
@@ -4072,6 +4460,10 @@ void video_app_main(void) {
 #endif
     ota_mgr_init_boot_health();
     wifi_init_common();
+    s_vid_bcast_mode = vid_bcast_load_cfg(NULL);
+    ESP_LOGI(TAG, "Video data mode: %s (%s; console: 'bcast <on|off|show|reset>')",
+             vid_bcast_mode_name(vid_bcast_multi_active()),
+             vid_bcast_multi_active() ? "open-loop multi-RX broadcast" : "unicast 1:1 handshake");
     ESP_ERROR_CHECK(esp_now_init());
 
 #if CONFIG_VIDEO_ROLE_TX
@@ -4134,7 +4526,9 @@ void video_app_main(void) {
     s_rx_fixed_ch = rt_cfg_load_fixed_ch((uint8_t)CONFIG_FIXED_CHANNEL, NULL);
 #if CONFIG_VIDEO_BCAST_MULTI_RX
     /* Tune radio and s_agreed_ch synchronously BEFORE recv_cb/usb_vid so passive RX never parks on Ch 11 */
-    vid_rx_apply_initial_bcast_channel();
+    if (vid_bcast_multi_active()) {
+        vid_rx_apply_initial_bcast_channel();
+    }
 #endif
     /* rt_cfg_console_start() and ota_service_start() start inside usb_video_tx_task() after usb_serial_jtag_driver_install() */
 #if CONFIG_VIDEO_RX_DEFERRED_FEC

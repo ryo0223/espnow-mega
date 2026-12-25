@@ -330,3 +330,86 @@ mega_vec_s3_gf256_mul_acc2_unaligned:
 
     retw.n
     .size   mega_vec_s3_gf256_mul_acc2_unaligned, . - mega_vec_s3_gf256_mul_acc2_unaligned
+
+/* -------------------------------------------------------------------------
+ * void mega_vec_s3_gf256_lincomb2_aligned(
+ *      uint8_t *dst0, uint8_t *dst1,
+ *      const mega_vec_s3_lc2_desc_t *descs, size_t nsrcs,
+ *      size_t n16, const uint8_t *consts)
+ *
+ * Output-stationary 2-output GF(256) linear combination over nsrcs:
+ *   dst0[0..16*n16) = XOR_j c0[j] * src[j]
+ *   dst1[0..16*n16) = XOR_j c1[j] * src[j]
+ *
+ * descs points to 8-byte descriptors: { const uint8_t *src; uint32_t packed; }
+ * where packed = c0 | (c1 << 8) | (msb_max << 16), msb_max = max(msb(c0),msb(c1)).
+ * The src pointers and dst0/dst1 are assumed 16-byte-aligned here; callers peel
+ * unaligned destinations and guarantee src bounds for unaligned 16-byte loads.
+ * Accumulators q4/q3 stay in PIE registers across all sources, so each dst is
+ * stored once and each source is read once (shared xtime chain for both coeffs).
+ * a2=dst0, a3=dst1, a4=descs, a5=nsrcs, a6=n16, a7=consts.
+ * ------------------------------------------------------------------------- */
+    .global mega_vec_s3_gf256_lincomb2_aligned
+    .type   mega_vec_s3_gf256_lincomb2_aligned, @function
+    .align  4
+mega_vec_s3_gf256_lincomb2_aligned:
+    entry   a1, 32
+    ee.zero.q       q7
+    ee.vld.128.ip   q6, a7, 16          /* 0xFE */
+    ee.vld.128.ip   q5, a7, 0           /* 0x1D */
+    movi            a8, 1
+    wsr.sar         a8
+    rsync
+    movi            a8, 16              /* C wrapper owns [0,16) head; start block offset=16 */
+.Llc2_block:
+    ee.zero.q       q4                  /* acc0 = 0 */
+    ee.zero.q       q3                  /* acc1 = 0 */
+    mov             a9, a4              /* desc cursor */
+    mov             a15, a5             /* inner source count */
+.Llc2_src:
+    l32i            a10, a9, 0          /* source base pointer */
+    l32i            a11, a9, 4          /* packed coeffs */
+    addi            a9, a9, 8
+    add             a10, a10, a8        /* + current block byte offset */
+    extui           a12, a10, 0, 4      /* alignment test */
+    beqz            a12, .Llc2_al
+    ee.ld.128.usar.ip q0, a10, 16       /* unaligned source window */
+    ee.vld.128.ip   q1, a10, 16
+    ee.src.q        q2, q0, q1
+    j               .Llc2_loaded
+.Llc2_al:
+    ee.vld.128.ip   q2, a10, 0
+.Llc2_loaded:
+    extui           a12, a11, 0, 8      /* c0 */
+    extui           a13, a11, 8, 8      /* c1 */
+    extui           a14, a11, 16, 8     /* msb_max */
+    loopgtz         a14, .Llc2_bits_end
+    bbci            a12, 0, .Llc2_skip0
+    ee.xorq         q4, q4, q2
+.Llc2_skip0:
+    bbci            a13, 0, .Llc2_skip1
+    ee.xorq         q3, q3, q2
+.Llc2_skip1:
+    ee.vcmp.lt.s8   q1, q2, q7
+    ee.vsl.32       q2, q2
+    ee.andq         q1, q1, q5
+    ee.andq         q2, q2, q6
+    ee.xorq         q2, q2, q1
+    srli            a12, a12, 1
+    srli            a13, a13, 1
+.Llc2_bits_end:
+    bbci            a12, 0, .Llc2_last0
+    ee.xorq         q4, q4, q2
+.Llc2_last0:
+    bbci            a13, 0, .Llc2_last1
+    ee.xorq         q3, q3, q2
+.Llc2_last1:
+    addi            a15, a15, -1
+    bnez            a15, .Llc2_src
+    ee.vst.128.ip   q4, a2, 16
+    ee.vst.128.ip   q3, a3, 16
+    addi            a8, a8, 16
+    addi            a6, a6, -1
+    bnez            a6, .Llc2_block
+    retw.n
+    .size   mega_vec_s3_gf256_lincomb2_aligned, . - mega_vec_s3_gf256_lincomb2_aligned

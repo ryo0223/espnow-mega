@@ -50,6 +50,22 @@ void mega_vec_gf256_mul_acc_multi(uint8_t *const *dsts, const uint8_t *coeffs,
                                   size_t m, const uint8_t *src, size_t len);
 
 /*
+ * Output-stationary GF(2^8) linear combination:
+ *   dsts[r][i] = XOR_{j=0..nsrcs-1} gf256_mul(coeffs[j*m + r], srcs[j][i])
+ * for r in [0, m), i in [0, len).
+ *
+ * Unlike calling mega_vec_gf256_mul_acc_multi per source, each non-NULL dst is
+ * written once (no dst read-modify-write) and each source is read once, which
+ * lets backends keep the m accumulators in SIMD registers across all sources.
+ * `coeffs` is row-major source-major: coeffs[j * m + r]. NULL dst entries are
+ * skipped; NULL srcs[j] or zero coefficients contribute nothing.
+ */
+void mega_vec_gf256_lincomb(uint8_t *const *dsts,
+                            const uint8_t *const *srcs,
+                            const uint8_t *coeffs,
+                            size_t nsrcs, size_t m, size_t len);
+
+/*
  * Always-compiled portable C reference implementations for differential
  * self-tests (on-device SIMD vs C bit-exact verification) and host tests.
  */
@@ -57,6 +73,10 @@ void mega_vec_xor_acc_ref(uint8_t *dst, const uint8_t *src, size_t len);
 void mega_vec_gf256_mul_acc_ref(uint8_t *dst, const uint8_t *src, uint8_t coeff, size_t len);
 void mega_vec_gf256_mul_acc_multi_ref(uint8_t *const *dsts, const uint8_t *coeffs,
                                       size_t m, const uint8_t *src, size_t len);
+void mega_vec_gf256_lincomb_ref(uint8_t *const *dsts,
+                                const uint8_t *const *srcs,
+                                const uint8_t *coeffs,
+                                size_t nsrcs, size_t m, size_t len);
 
 #ifdef __cplusplus
 }

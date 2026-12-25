@@ -55,6 +55,17 @@ menu "ESP-NOW Mega Core"
             architecture-specific PIE SIMD backend is available. Useful for
             on-device A/B cycle benchmarks and troubleshooting.
 
+    config ESPNOW_MEGA_SIMD_STATIONARY
+        bool "Use output-stationary 2-output PIE lincomb kernel (S3)"
+        depends on ESPNOW_MEGA_SIMD
+        default n
+        help
+            Enables the 2-output output-stationary GF(2^8) lincomb assembly
+            kernel on ESP32-S3 (registers hold both accumulators across all
+            sources). Disable to fall back to the legacy paired per-source PIE
+            sequence for on-device A/B benchmarking or debugging. Default n
+            pending ESP32-S3 hardware validation of the new assembly path.
+
 
     config ESPNOW_MEGA_AB_METRICS
         bool "Enable periodic SIMD A/B telemetry log line (CPU/temp/FEC timing)"

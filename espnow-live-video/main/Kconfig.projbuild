@@ -85,14 +85,16 @@ menu "ESP-NOW Live Video Config"
             Control packets (HELLO/FEEDBACK/CH_SWITCH) remain unicast.
 
     config VIDEO_BCAST_MULTI_RX
-        bool "Enable open-loop multi-receiver broadcast mode (1 TX -> N passive RX)"
+        bool "Enable open-loop multi-receiver broadcast capability (runtime 'bcast on|off')"
         default n
         help
-            When enabled, TX broadcasts periodic 1 Hz BCAST_BEACON packets and streams
-            FVI2 chunks to FF:FF:FF:FF:FF:FF without waiting for HELLO_ACK and without
-            the >4 s feedback-loss abort. Passive RX nodes join from BCAST_BEACON (or
-            fixed channel) and decode with zero RF feedback transmission. Disabled by
-            default (preserves existing 1:1 unicast and 1:1 broadcast behaviour).
+            Compiles both the open-loop multi-receiver broadcast path and the
+            standard 1:1 unicast handshake path into one firmware. The active
+            data mode is selected at runtime with the console command
+            'bcast <on|off|show|reset>' (persisted in NVS 'mega_cfg/vid_bcast',
+            defaulting to broadcast when enabled) and takes effect after reboot.
+            When disabled, only unicast is compiled and 'bcast on/off' reports
+            unsupported. Disabled by default (preserves unicast-only builds).
 
     config VIDEO_BCAST_GROUP_ID
         int "Broadcast group ID (1..255; 0=RX accept any group)"

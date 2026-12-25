@@ -12,6 +12,8 @@ CLI_OUT  = espnow-cli
 
 TEST_OUT     = test_core
 TEST_SAN_OUT = test_core_san
+TEST_CODEC_OUT = test_codec_vec
+TEST_CODEC_SRCS = tests/test_codec_vec.c components/codec_vec/src/codec_vec.c
 TEST_SRCS    = tests/test_core.c \
                components/espnow_mega_core/src/mega_vec_c.c \
                components/espnow_mega_core/src/fec_rs2.c \
@@ -40,7 +42,7 @@ TEST_SRCS    = tests/test_core.c \
                esp32-p2p-bench/main/tx_probe_acct.c \
                examples/still-photo-test/main/still_session.c
 
-.PHONY: all test test-san clean
+.PHONY: all test test-san test-codec test-codec-san clean
 
 all: $(LIB_OUT) $(CLI_OUT)
 
@@ -53,13 +55,21 @@ $(CLI_OUT): $(CLI_SRC) $(LIB_OUT)
 %.o: %.c legacy/include/espnow.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-test: $(TEST_SRCS)
+test: test-codec $(TEST_SRCS)
 	$(CC) $(CFLAGS) -Icomponents/espnow_mega_core/include -Iespnow-live-video/main -Iesp32-p2p-bench/main -Iexamples/still-photo-test/main $(TEST_SRCS) -o $(TEST_OUT)
 	./$(TEST_OUT)
 
-test-san: $(TEST_SRCS)
+test-san: test-codec-san $(TEST_SRCS)
 	$(CC) $(SAN_FLAGS) -Icomponents/espnow_mega_core/include -Iespnow-live-video/main -Iesp32-p2p-bench/main -Iexamples/still-photo-test/main $(TEST_SRCS) -o $(TEST_SAN_OUT)
 	./$(TEST_SAN_OUT)
 
+test-codec: $(TEST_CODEC_SRCS)
+	$(CC) $(CFLAGS) -Icomponents/codec_vec/include $(TEST_CODEC_SRCS) -o $(TEST_CODEC_OUT)
+	./$(TEST_CODEC_OUT)
+
+test-codec-san: $(TEST_CODEC_SRCS)
+	$(CC) $(SAN_FLAGS) -Icomponents/codec_vec/include $(TEST_CODEC_SRCS) -o $(TEST_CODEC_OUT)_san
+	./$(TEST_CODEC_OUT)_san
+
 clean:
-	rm -f $(LIB_OBJ) $(LIB_OUT) $(CLI_OUT) $(TEST_OUT) $(TEST_SAN_OUT)
+	rm -f $(LIB_OBJ) $(LIB_OUT) $(CLI_OUT) $(TEST_OUT) $(TEST_SAN_OUT) $(TEST_CODEC_OUT) $(TEST_CODEC_OUT)_san

@@ -118,6 +118,33 @@ void mega_vec_gf256_mul_acc_multi_ref(uint8_t *const *dsts, const uint8_t *coeff
     }
 }
 
+void mega_vec_gf256_lincomb_ref(uint8_t *const *dsts,
+                                const uint8_t *const *srcs,
+                                const uint8_t *coeffs,
+                                size_t nsrcs, size_t m, size_t len) {
+    if (!dsts || m == 0U || len == 0U) {
+        return;
+    }
+    for (size_t r = 0; r < m; r++) {
+        if (dsts[r]) {
+            memset(dsts[r], 0, len);
+        }
+    }
+    if (!srcs || !coeffs || nsrcs == 0U) {
+        return;
+    }
+    for (size_t j = 0; j < nsrcs; j++) {
+        if (!srcs[j]) {
+            continue;
+        }
+        for (size_t r = 0; r < m; r++) {
+            if (dsts[r] && coeffs[j * m + r] != 0U) {
+                mega_vec_gf256_mul_acc_ref(dsts[r], srcs[j], coeffs[j * m + r], len);
+            }
+        }
+    }
+}
+
 /* ---- Optimized portable C kernels ---- */
 
 void mega_vec_xor_acc_c(uint8_t *MEGA_VEC_RESTRICT dst,
@@ -358,6 +385,34 @@ void mega_vec_gf256_mul_acc(uint8_t *dst, const uint8_t *src, uint8_t coeff, siz
 void mega_vec_gf256_mul_acc_multi(uint8_t *const *dsts, const uint8_t *coeffs,
                                   size_t m, const uint8_t *src, size_t len) {
     mega_vec_gf256_mul_acc_multi_c(dsts, coeffs, m, src, len);
+}
+
+/*
+ * Portable C fallback for the stationary API.  Unlike a SIMD backend (where
+ * accumulators live in vector registers), scalar C-opt is table-lookup bound
+ * and its existing paired source-major kernels are measurably faster than a
+ * stack-accumulator loop, so keep the proven per-source sequence here.
+ */
+void mega_vec_gf256_lincomb(uint8_t *const *dsts,
+                            const uint8_t *const *srcs,
+                            const uint8_t *coeffs,
+                            size_t nsrcs, size_t m, size_t len) {
+    if (!dsts || m == 0U || len == 0U) {
+        return;
+    }
+    for (size_t r = 0; r < m; r++) {
+        if (dsts[r]) {
+            memset(dsts[r], 0, len);
+        }
+    }
+    if (!srcs || !coeffs || nsrcs == 0U) {
+        return;
+    }
+    for (size_t j = 0; j < nsrcs; j++) {
+        if (srcs[j]) {
+            mega_vec_gf256_mul_acc_multi_c(dsts, coeffs + j * m, m, srcs[j], len);
+        }
+    }
 }
 
 #endif

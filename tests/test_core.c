@@ -4305,6 +4305,88 @@ static void test_mega_vec(void) {
     free(dst_ref_buf);
 }
 
+/* Output-stationary linear combination: alignment, NULLs, m=1..6, tail guards */
+static void test_mega_vec_lincomb(void) {
+    const size_t lens[] = { 0U, 1U, 2U, 3U, 15U, 16U, 17U, 31U, 32U, 33U, 63U, 64U, 65U, 1446U, 1456U };
+    const size_t n_lens = sizeof(lens) / sizeof(lens[0]);
+    const size_t guard = 32U;
+    const size_t max_len = 1456U;
+    const size_t buf_sz = guard + 16U + max_len + guard;
+    const size_t max_srcs = 4U;
+    const size_t max_m = 6U;
+
+    uint8_t *out_opt[6];
+    uint8_t *out_ref[6];
+    for (size_t r = 0; r < max_m; r++) {
+        out_opt[r] = (uint8_t *)malloc(buf_sz);
+        out_ref[r] = (uint8_t *)malloc(buf_sz);
+        assert(out_opt[r] && out_ref[r]);
+    }
+
+    for (size_t li = 0; li < n_lens; li++) {
+        size_t len = lens[li];
+        for (size_t nsrcs = 1U; nsrcs <= max_srcs; nsrcs++) {
+            const uint8_t *src_exact[4];
+            uint8_t *src_raw[4];
+            for (size_t j = 0; j < nsrcs; j++) {
+                size_t src_off = (li * 3U + j * 5U) & 15U;
+                size_t exact_sz = (src_off + len > 0U) ? (src_off + len) : 1U;
+                uint8_t *raw = (uint8_t *)malloc(exact_sz);
+                assert(raw);
+                for (size_t b = 0; b < exact_sz; b++) {
+                    raw[b] = (uint8_t)((b * 71U + j * 29U + li * 7U) & 0xFFU);
+                }
+                src_raw[j] = raw;
+                src_exact[j] = raw + src_off;
+            }
+            const uint8_t *srcs[4] = { src_exact[0], src_exact[1], src_exact[2], src_exact[3] };
+            if (nsrcs >= 2U && (li & 3U) == 1U) {
+                srcs[1] = NULL;
+            }
+            for (size_t m = 1U; m <= max_m; m++) {
+                uint8_t coeffs[4 * 6];
+                for (size_t j = 0; j < nsrcs; j++) {
+                    for (size_t r = 0; r < m; r++) {
+                        uint8_t c = (uint8_t)((j * 53U + r * 97U + li * 13U + 0x37U) & 0xFFU);
+                        if (j == 0U && r == 0U) c = 0U;
+                        else if (j == 1U && r == 0U) c = 1U;
+                        else if ((j + r) % 5U == 3U) c = 1U;
+                        else if ((j + r) % 5U == 4U) c = 0x37U;
+                        else if (j + 1U == nsrcs && r + 1U == m) c = 0x99U;
+                        coeffs[j * m + r] = c;
+                    }
+                }
+                uint8_t *d_opt_ptrs[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+                uint8_t *d_ref_ptrs[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+                for (size_t r = 0; r < m; r++) {
+                    size_t dst_off = (r * 3U + li + nsrcs) & 15U;
+                    memset(out_opt[r], 0x5A, buf_sz);
+                    memset(out_ref[r], 0x5A, buf_sz);
+                    d_opt_ptrs[r] = out_opt[r] + guard + dst_off;
+                    d_ref_ptrs[r] = out_ref[r] + guard + dst_off;
+                }
+                if (m >= 3U && (li & 1U) == 0U) {
+                    d_opt_ptrs[m - 1U] = NULL;
+                    d_ref_ptrs[m - 1U] = NULL;
+                }
+                mega_vec_gf256_lincomb(d_opt_ptrs, srcs, coeffs, nsrcs, m, len);
+                mega_vec_gf256_lincomb_ref(d_ref_ptrs, srcs, coeffs, nsrcs, m, len);
+                for (size_t r = 0; r < m; r++) {
+                    assert(memcmp(out_opt[r], out_ref[r], buf_sz) == 0);
+                }
+            }
+            for (size_t j = 0; j < nsrcs; j++) {
+                free(src_raw[j]);
+            }
+        }
+    }
+
+    for (size_t r = 0; r < max_m; r++) {
+        free(out_opt[r]);
+        free(out_ref[r]);
+    }
+}
+
 /* Verify fec_rs_encode / fec_rs_decode on realistic unaligned contiguous frame slices (1446 B, 1456 B) */
 static void test_fec_rs_chunk_boundaries(void) {
     const size_t chunk_lens[] = { 1446U, 1456U };
@@ -4967,6 +5049,7 @@ static void test_bcast_adapt(void) {
 int main(void) {
     test_simd_ab_metrics();
     test_mega_vec();
+    test_mega_vec_lincomb();
     test_fec_rs_exhaustive_multi_loss();
     test_fec_rs_chunk_boundaries();
     test_fec_rs2_block(8, 256);

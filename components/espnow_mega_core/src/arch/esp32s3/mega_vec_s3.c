@@ -2,6 +2,8 @@
 #include "mega_vec.h"
 #include "../../mega_vec_internal.h"
 
+#include "sdkconfig.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -295,5 +297,161 @@ void mega_vec_gf256_mul_acc_multi(uint8_t *const *dsts, const uint8_t *coeffs,
 
     if (n_pair == 1U) {
         mega_vec_gf256_mul_acc(pair_dst[0], src, pair_c[0], len);
+    }
+}
+
+#if CONFIG_ESPNOW_MEGA_SIMD_STATIONARY
+typedef struct __attribute__((aligned(4))) {
+    const uint8_t *src;
+    uint32_t packed;
+} mega_vec_s3_lc2_desc_t;
+_Static_assert(sizeof(mega_vec_s3_lc2_desc_t) == 8U,
+               "mega_vec_s3_gf256_lincomb2_aligned expects 8-byte descriptors");
+
+extern void mega_vec_s3_gf256_lincomb2_aligned(uint8_t *dst0, uint8_t *dst1,
+                                               const mega_vec_s3_lc2_desc_t *descs,
+                                               size_t nsrcs, size_t n16,
+                                               const uint8_t *consts);
+
+#define MEGA_S3_LC2_MAX_SRCS 16U
+
+static inline uint32_t mega_s3_gf_msb(uint8_t c) {
+    return (c >= 2U) ? (31U - (uint32_t)__builtin_clz((unsigned)c)) : 0U;
+}
+
+/* Scalar/S3 PIE helper for the head (16 B) and unaligned tail of lincomb2. */
+static void mega_vec_s3_lincomb2_range(uint8_t *d0, uint8_t *d1,
+                                       const uint8_t *const *srcs,
+                                       const uint8_t *coeffs,
+                                       size_t nsrcs, size_t m,
+                                       size_t r0, size_t r1,
+                                       size_t start, size_t n) {
+    if (n == 0U) {
+        return;
+    }
+    memset(d0 + start, 0, n);
+    memset(d1 + start, 0, n);
+    for (size_t j = 0; j < nsrcs; j++) {
+        const uint8_t *src = srcs[j];
+        if (!src) {
+            continue;
+        }
+        uint8_t c0 = coeffs[j * m + r0];
+        uint8_t c1 = coeffs[j * m + r1];
+        if (c0 != 0U) {
+            mega_vec_gf256_mul_acc(d0 + start, src + start, c0, n);
+        }
+        if (c1 != 0U) {
+            mega_vec_gf256_mul_acc(d1 + start, src + start, c1, n);
+        }
+    }
+}
+
+/*
+ * Output-stationary 2-output fast path.  Returns false without writing if the
+ * run is too short, exceeds the descriptor limit, or any destination is not
+ * 16-byte aligned; callers then use the legacy per-source sequence.
+ */
+static bool mega_vec_s3_lincomb2_fast(uint8_t *d0, uint8_t *d1,
+                                      const uint8_t *const *srcs,
+                                      const uint8_t *coeffs,
+                                      size_t nsrcs, size_t m,
+                                      size_t r0, size_t r1, size_t len) {
+    if (!d0 || !d1 || (((uintptr_t)d0 | (uintptr_t)d1) & 15U) != 0U ||
+        len < 64U || !srcs || !coeffs || nsrcs == 0U ||
+        nsrcs > MEGA_S3_LC2_MAX_SRCS) {
+        return false;
+    }
+
+    mega_vec_s3_lc2_desc_t desc[MEGA_S3_LC2_MAX_SRCS];
+    size_t nd = 0U;
+    size_t avail = len - 16U;
+    size_t n16 = avail >> 4;
+    for (size_t j = 0; j < nsrcs; j++) {
+        const uint8_t *src = srcs[j];
+        uint8_t c0 = coeffs[j * m + r0];
+        uint8_t c1 = coeffs[j * m + r1];
+        if (!src || (c0 == 0U && c1 == 0U)) {
+            continue;
+        }
+        size_t off = (size_t)((uintptr_t)(src + 16U) & 15U);
+        if (off != 0U) {
+            size_t guard = 16U - off;
+            if (avail < 16U + guard) {
+                return false;
+            }
+            size_t safe = (avail - guard) >> 4;
+            if (safe < n16) {
+                n16 = safe;
+            }
+        }
+        uint32_t m0 = mega_s3_gf_msb(c0);
+        uint32_t m1 = mega_s3_gf_msb(c1);
+        uint32_t mm = (m0 > m1) ? m0 : m1;
+        desc[nd].src = src;
+        desc[nd].packed = (uint32_t)c0 | ((uint32_t)c1 << 8) | (mm << 16);
+        nd++;
+    }
+    if (n16 == 0U) {
+        return false;
+    }
+
+    if (nd == 0U) {
+        memset(d0, 0, len);
+        memset(d1, 0, len);
+        return true;
+    }
+
+    /* Head [0,16): avoids any unaligned-load under-read before src. */
+    mega_vec_s3_lincomb2_range(d0, d1, srcs, coeffs, nsrcs, m, r0, r1, 0U, 16U);
+
+    mega_vec_s3_gf256_lincomb2_aligned(d0 + 16U, d1 + 16U, desc, nd, n16,
+                                       s_pie_gf_consts);
+
+    size_t tail_start = 16U + (n16 << 4);
+    if (tail_start < len) {
+        mega_vec_s3_lincomb2_range(d0, d1, srcs, coeffs, nsrcs, m, r0, r1,
+                                   tail_start, len - tail_start);
+    }
+    return true;
+}
+#endif /* CONFIG_ESPNOW_MEGA_SIMD_STATIONARY */
+
+void mega_vec_gf256_lincomb(uint8_t *const *dsts,
+                            const uint8_t *const *srcs,
+                            const uint8_t *coeffs,
+                            size_t nsrcs, size_t m, size_t len) {
+    if (!dsts || m == 0U || len == 0U) {
+        return;
+    }
+#if CONFIG_ESPNOW_MEGA_SIMD_STATIONARY
+    if (srcs && coeffs && nsrcs > 0U) {
+        if (m == 2U && dsts[0] && dsts[1]) {
+            if (mega_vec_s3_lincomb2_fast(dsts[0], dsts[1], srcs, coeffs,
+                                          nsrcs, m, 0U, 1U, len)) {
+                return;
+            }
+        } else if (m == 4U && dsts[0] && dsts[1] && dsts[2] && dsts[3]) {
+            if (mega_vec_s3_lincomb2_fast(dsts[0], dsts[1], srcs, coeffs,
+                                          nsrcs, m, 0U, 1U, len) &&
+                mega_vec_s3_lincomb2_fast(dsts[2], dsts[3], srcs, coeffs,
+                                          nsrcs, m, 2U, 3U, len)) {
+                return;
+            }
+        }
+    }
+#endif
+    for (size_t r = 0; r < m; r++) {
+        if (dsts[r]) {
+            memset(dsts[r], 0, len);
+        }
+    }
+    if (!srcs || !coeffs || nsrcs == 0U) {
+        return;
+    }
+    for (size_t j = 0; j < nsrcs; j++) {
+        if (srcs[j]) {
+            mega_vec_gf256_mul_acc_multi(dsts, coeffs + j * m, m, srcs[j], len);
+        }
     }
 }

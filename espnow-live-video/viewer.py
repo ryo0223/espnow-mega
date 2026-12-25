@@ -308,8 +308,8 @@ HTML_PAGE = b"""<!doctype html>
 <title>ESP-NOW v2.0 Zero-AP Live Video</title>
 <style>
   body { margin:0; background:#0d1117; color:#e6edf3; font-family:system-ui,sans-serif; display:flex; flex-direction:column; align-items:center; justify-content:center; min-height:100vh; }
-  .wrap { position:relative; border:1px solid #30363d; border-radius:12px; overflow:hidden; box-shadow:0 12px 40px rgba(0,0,0,0.5); }
-  img { display:block; max-width:92vw; max-height:80vh; background:#000; }
+  .wrap { position:relative; width:min(92vw, calc(78vh * 16 / 9), 1280px); aspect-ratio:16/9; background:#000; border:1px solid #30363d; border-radius:12px; overflow:hidden; box-shadow:0 12px 40px rgba(0,0,0,0.5); }
+  img { display:block; width:100%; height:100%; object-fit:contain; background:#000; }
   .hud { position:absolute; top:10px; left:10px; background:rgba(13,17,23,0.78); padding:6px 12px; border-radius:8px; font-family:monospace; font-size:13px; border:1px solid rgba(255,255,255,0.12); }
   h2 { margin:0 0 12px 0; font-size:16px; color:#58a6ff; }
 </style>
