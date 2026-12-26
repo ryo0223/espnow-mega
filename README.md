@@ -24,7 +24,7 @@ Default ESP-NOW is convenient, but slow (`~0.65 Mbps` even on v2.0) and fragile 
 - **Linux macro-diversity RX ([`tools/pi-rx/`](tools/pi-rx/))** — fragment-level aggregator merges chunks from 2–8 RX nodes before RS decode, with VRRP-style warm-`VICE` election (`DIV1` / `DIV_HB` v2) and zero extra RF airtime.
 - **Fast, signed wireless OTA** — update remote battery/headless nodes over ESP-NOW at **`285–306 KB/s`** (`~2.7 s` for an `832 KB` image) with dual-slot rollback, SHA-256 verification, and 64 KB block-skip pre-erase.
 - **Authenticated control plane** — optional pure-C **HMAC-SHA256 + 64-entry anti-replay window** (`mega_auth`) protects `remote_cfg` and `ota_proto` control frames with near-zero overhead.
-- **Reusable ESP-IDF component** — the core algorithms live in [`components/espnow_mega_core`](components/espnow_mega_core/), published on the **ESP-IDF Component Registry** as [`ryo0223/espnow_mega_core`](https://components.espressif.com/components/ryo0223/espnow_mega_core/versions/0.1.0), and host-unit-tested with ASan/UBSan.
+- **Reusable ESP-IDF component** — the core algorithms live in [`components/espnow_mega_core`](components/espnow_mega_core/), published on the **ESP-IDF Component Registry** as [`ryo0223/espnow_mega_core`](https://components.espressif.com/components/ryo0223/espnow_mega_core/versions/0.2.0), and host-unit-tested with ASan/UBSan.
 
 ```text
 Zero-AP Live Video
@@ -77,7 +77,7 @@ Full methodology, historical baselines, SIMD FEC microbenchmarks, and 5-minute r
 Published on the ESP-IDF Component Registry (`ESP-IDF >= 5.4`, hardware-verified on `esp32s3` and `esp32c6`):
 
 ```sh
-idf.py add-dependency "ryo0223/espnow_mega_core^0.1.0"
+idf.py add-dependency "ryo0223/espnow_mega_core^0.2.0"
 ```
 
 See [`components/espnow_mega_core/README.md`](components/espnow_mega_core/README.md) for the module list, Kconfig options, and integration notes.

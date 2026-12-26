@@ -2,9 +2,11 @@
 
 All notable changes to `espnow-mega` are documented in this file.
 
-## Unreleased (`main`, 2026-12-24)
+## v0.2.0 (2026-12-26)
 
 ### Added
+- **ESP-IDF v6.1.1 + v5.4.5 dual compatibility**: Added `psa_crypto_init()` in `ota_mgr.c` for MbedTLS 4 / PSA Crypto on IDF 6.x, guarded `esp_hal_usb` in `CMakeLists.txt` (`IDF_VERSION_MAJOR >= 6`), and guarded `tx_send_cb` signature across IDF 5.4/6.1 (`esp_now_send_info_t`).
+- **ESP-NOW send serialization (`espnow_mega_send`)**: Added `espnow_mega_send()` (`CONFIG_ESPNOW_MEGA_WIFI_GLOBAL_LOCK_WA`, default `y`, `SOC_WIFI_SUPPORTED`-guarded) serializing all `esp_now_send()` calls with `g_wifi_global_lock` to resolve the ESP-IDF `#19405`/`#19783` dual-core S3 TX callback freeze (verified 787 s TX uptime / 125 s captured soak at 29.74 FPS / 5.90 Mbps, plus 65 s both-ends IDF 6.1.1 at 29.84 FPS / 5.40 Mbps).
 - **SIMD-accelerated `GF(2^8)` FEC (`mega_vec`)**:
   - Added `mega_vec.h`, portable `c_opt` nibble-LUT + word-wide XOR backend (`mega_vec_c.c`), and ESP32-S3 128-bit PIE SIMD assembly backend (`arch/esp32s3/mega_vec_s3.c`, `mega_vec_s3.S`) featuring 2× unrolled `ee.xorq`, Anvin parallel `xtime` bit-slice GF(256) multiply-accumulate, and 2-way simultaneous scan (`mega_vec_s3_gf256_mul_acc2_{aligned,unaligned}`).
   - Wired `mega_vec` into `fec_rs2.c`, accelerating all Cauchy `RS(K, M)` encode/decode paths (measured up to `49.0×` on `RS(12,1)`, `9.1×` on `RS(10,2)`, and `5.2×` on `RS(8,4)` on ESP32-S3 PIE; up to `5.0×` on ESP32-C6 `c_opt`).
@@ -47,6 +49,7 @@ All notable changes to `espnow-mega` are documented in this file.
   - Duration resolves via `idle_sleep_resolve_now_sec()` in priority order: explicit arg (`10..3600 s`) → NVS saved `sleep` timeout → default `IDLE_SLEEP_WAKE_PERIOD_S` (`15 s`), without modifying the NVS `sleep` setting. Pauses TX (and deinitializes the camera on Video TX), sends ACK + 150 ms grace wait on remote triggers, then enters deep sleep.
 
 ### Fixed
+- **C6 RX USB backoff & lock-free RX ring wakeup**: Fixed the 250 ms USB TX backoff re-arm in `usb_video_tx_task` and restored `xTaskNotifyGive` wakeup for the lock-free RX ring.
 - **Video TX FPS display**: Added `vid_adapt_compute_tx_fps()` to divide 500 ms epoch `frames_sent` by `dt_sec` and print `%.1f FPS`, fixing the halving bug where `30 FPS` displayed as `15–16 FPS`.
 - **Non-saturated video down-probe suppression**: Added `vid_adapt_rate_ctrl_goodput_mbps()` so goodput is passed to `rate_ctrl_step_ex()` only on actual congestion/loss (`stale_drops > 0 || per_pct >= 2.0f`), returning `0.0f` when clean/unsaturated to prevent false `HT20 MCS7L -> MCS5L` down-probes at ~5 Mbps 720p30.
 - **Video HT40 promotion alignment**: Enabled `allow_ht40 = true` on Video TX and aligned C6 RX channel hop with `WIFI_BW_HT40` + `chan_select_ht40_secondary(s_agreed_ch, true)` so links starting in HT20 (initial SNR < 32 dB) can promote to HT40 via `RATE_ACT_BW_UP` without RX bandwidth mismatch.

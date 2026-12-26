@@ -6,7 +6,7 @@ Most modules are pure C with no ESP-IDF dependency and can be compiled and unit-
 
 ## Tested Targets & Requirements
 
-- **ESP-IDF:** `>= 5.4`
+- **ESP-IDF:** `>= 5.4` (dual-tested on v5.4.5 and v6.1.1)
 - **Targets:** `esp32s3`, `esp32c6`, `esp32c3` (hardware-verified on `esp32s3`, `esp32c6`; ESP32-C3 is HT20-only and supported as a passive broadcast / null-sink RX)
 - **License:** Apache-2.0
 
@@ -57,7 +57,9 @@ All options live under **Component config → ESP-NOW Mega Core**:
 - `CONFIG_ESPNOW_MEGA_TPC` (default `y`): Enable near-range adaptive TPC.
 - `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` (default `""`): Optional 256-bit pre-shared key (64 hex chars) for HMAC-SHA256 authentication on `remote_cfg` and `ota_proto` control frames.
 - `CONFIG_ESPNOW_MEGA_AUTH_REQUIRED` (default `y`): Reject unauthenticated legacy `remote_cfg` v1 and unsigned OTA control frames when a PSK is configured.
-- `CONFIG_ESPNOW_MEGA_SIMD_FORCE_C` (default `n`): Force the portable `c_opt` backend instead of ESP32-S3 PIE SIMD assembly in `mega_vec` (for A/B benchmarking on ESP32-S3).
+- `CONFIG_ESPNOW_MEGA_SIMD` (default `y`, depends on `IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4`): Enable architecture-specific PIE SIMD kernels in `mega_vec`.
+- `CONFIG_ESPNOW_MEGA_SIMD_FORCE_C` (default `n`, depends on `ESPNOW_MEGA_SIMD`): Force the portable `c_opt` backend instead of ESP32-S3 PIE SIMD assembly in `mega_vec` (for A/B benchmarking on ESP32-S3).
+- `CONFIG_ESPNOW_MEGA_SIMD_STATIONARY` (default `n`, depends on `ESPNOW_MEGA_SIMD`): Enable the experimental 2-output output-stationary `GF(2^8)` PIE lincomb kernel on ESP32-S3.
 - `CONFIG_ESPNOW_MEGA_AB_METRICS` (default `y`): Enable periodic `SIMD_AB` CPU/temperature/FEC timing telemetry lines.
 - `CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG` (default `n`, depends on `SOC_WIFI_HE_SUPPORT`): Enable Wi-Fi HE MAC/PHY debug statistics. Leave disabled during throughput measurements because per-frame hooks add ISR overhead.
 - `CONFIG_ESPNOW_MEGA_WIFI_GLOBAL_LOCK_WA` (default `y`, depends on `SOC_WIFI_SUPPORTED`): Serialize `esp_now_send()` with `g_wifi_global_lock` (ESP-IDF #19405/#19783 WA). All `esp_now_send()` calls in the application should go through `espnow_mega_send()`.
