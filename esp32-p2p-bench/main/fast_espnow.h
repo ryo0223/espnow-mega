@@ -61,7 +61,7 @@ typedef struct __attribute__((packed)) {
     int8_t             tx_pwr_qdbm;      /* Current TX power (HELLO) or target TX power (ACK/FB) in 0.25 dBm */
     int8_t             measured_rssi;    /* RX measured RSSI (dBm) */
     int8_t             noise_floor;      /* RX noise floor (dBm) */
-    uint8_t            agreed_bw;        /* WIFI_BW_HT20 or WIFI_BW_HT40 */
+    uint8_t            agreed_bw;        /* WIFI_BW20 or WIFI_BW40 */
     uint16_t           rx_mbps_x100;     /* Live RX goodput * 100 (FEEDBACK) */
     uint16_t           rx_drops;         /* Drops in last 500ms window (FEEDBACK) */
     uint16_t           ch_scores[6];     /* Per-candidate interference: [Ch1+, Ch6+, Ch6-, Ch11-, Ch12-, Ch13-] */

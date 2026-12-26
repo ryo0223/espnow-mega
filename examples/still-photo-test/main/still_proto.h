@@ -50,7 +50,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  msg_type;      /* still_msg_type_t */
     uint8_t  primary_ch;    /* Requested fixed ch (READY) or agreed/target ch (START/CH_SWITCH) */
     uint8_t  second_ch;     /* wifi_second_chan_t */
-    uint8_t  agreed_bw;     /* WIFI_BW_HT20 / WIFI_BW_HT40 */
+    uint8_t  agreed_bw;     /* WIFI_BW20 / WIFI_BW40 */
     uint8_t  agreed_rung;   /* 0..12 */
     int8_t   tx_pwr_qdbm;   /* 0.25 dBm units */
     int8_t   measured_rssi; /* dBm */

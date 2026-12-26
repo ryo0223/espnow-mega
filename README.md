@@ -34,6 +34,11 @@ Zero-AP Live Video
 └──────────────────────┘   Feedback / Remote / OTA └──────────────────────┘                     └──────────────────────┘
 ```
 
+## ESP-IDF Version Support
+
+- **ESP-IDF v5.4.5 is recommended for production ESP32-S3 TX:** verified with the 5-minute 720p30 benchmark and zero ESP-NOW TX completion deadlocks (Wi-Fi firmware `f0e6f40`).
+- **ESP-IDF v6.1.1:** the codebase compiles cleanly on both v5.4.5 and v6.1.1, but the ESP32-S3 Wi-Fi firmware (`5bb751d`) has a known ESP-NOW v2.0 TX completion deadlock with Octal 80 MHz PSRAM: `esp_now_send_cb` stops firing at `PER=0.00%` with `inflight` pinned at the high-water mark (4–15 s in the zero-camera reproducer), and later sends fail permanently with `ESP_ERR_ESPNOW_NO_MEM`. See [`examples/espnow-video-repro/README.md`](examples/espnow-video-repro/README.md) for the minimal reproducer and verified Stage A/B/C A/B matrix, and [`docs/espressif-idf611-s3-espnow-tx-freeze-issue.md`](docs/espressif-idf611-s3-espnow-tx-freeze-issue.md) for the drafted upstream Espressif bug report.
+
 ---
 
 ## Performance Snapshot
@@ -88,8 +93,10 @@ See [`components/espnow_mega_core/README.md`](components/espnow_mega_core/README
 | [`tools/pi-rx/`](tools/pi-rx/) | Linux fragment-level macro-diversity RX aggregator (`DIV1` UDP) + VRRP/Warm-`VICE` election (`DIV_HB` v2), UDP forwarder, C/Python host tests ([README](tools/pi-rx/README.md)) |
 | [`examples/still-photo-test/`](examples/still-photo-test/) | Periodic `2048×1536` (QXGA) still-photo transfer demo + [`receiver.py`](examples/still-photo-test/receiver.py) |
 | [`examples/simd-step0-bench/`](examples/simd-step0-bench/) | Standalone FEC `RS(K, M)` & crypto microbenchmark firmware for ESP32-S3 PIE vs `c_opt` A/B profiling |
+| [`examples/espnow-video-repro/`](examples/espnow-video-repro/) | Minimal zero-camera ESP-NOW TX completion stall reproducer + ESP-IDF v5.4.5 vs v6.1.1 Stage A/B/C A/B evidence |
 | [`espnow-mega-unified/`](espnow-mega-unified/) | Bench + live-video + still-photo in one firmware, NVS-persisted mode switching (`mode bench\|video\|still`, `remote mode ...`) |
 | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | Wire formats (`FNOW`, `FDAT`, `FVI2`, `RCFG`, `OTA1`, `MQ`/`MCAT`), FEC, rate control, remote config, and telemetry specification |
+| [`docs/espressif-idf611-s3-espnow-tx-freeze-issue.md`](docs/espressif-idf611-s3-espnow-tx-freeze-issue.md) | Upstream bug-report draft for the ESP-IDF v6.1.1 ESP32-S3 ESP-NOW TX completion deadlock |
 | [`BENCHMARKS.md`](BENCHMARKS.md) | Full verified benchmark tables, SIMD FEC microbenchmarks, and historical progression |
 | [`CHANGELOG.md`](CHANGELOG.md) | Detailed release and unreleased change history |
 | [`tools/`](tools/) | `ota_push.py` (pipelined binary wireless OTA), `serial_safe.py` (DTR/RTS-safe open), `video_flash_dump.py` |

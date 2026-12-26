@@ -9,12 +9,19 @@
 #include <string.h>
 #include "sdkconfig.h"
 #include "esp_log.h"
+#include "esp_idf_version.h"
+#if ESP_IDF_VERSION_MAJOR >= 6
+#include "esp_efuse.h"
+#define OTA_FLASH_ENCRYPTION_ENABLED() esp_efuse_is_flash_encryption_enabled()
+#else
 #include "esp_flash_encrypt.h"
+#define OTA_FLASH_ENCRYPTION_ENABLED() esp_flash_encryption_enabled()
+#endif
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_app_format.h"
 #include "esp_wifi.h"
-#include "mbedtls/sha256.h"
+#include "psa/crypto.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -178,7 +185,7 @@ esp_err_t ota_mgr_confirm_boot_health(void) {
         if (err == ESP_OK) {
             s_boot_confirmed = true;
             ESP_LOGI(TAG, "OTA boot health verified -> marked '%s' VALID (rollback cancelled)", running->label);
-            if (s_preerase_enabled && !esp_flash_encryption_enabled()) {
+            if (s_preerase_enabled && !OTA_FLASH_ENCRYPTION_ENABLED()) {
                 /* One-time post-OTA pre-erase of superseded inactive slot so next OTA skips ~2.4s erase */
                 (void)ota_mgr_preerase_inactive(OTA_POST_OTA_PREERASE, NULL, NULL);
             }
@@ -251,9 +258,16 @@ static esp_err_t ota_rx_write_buf(ota_mgr_rx_state_t *st, const void *buf, size_
 
 static esp_err_t verify_partition_sha256(const esp_partition_t *part, uint32_t size,
                                          uint8_t out_hash[ESPNOW_OTA_SHA256_LEN]) {
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);
+    psa_status_t init_ps = psa_crypto_init();
+    if (init_ps != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "PSA crypto init failed (%d)", (int)init_ps);
+        return ESP_FAIL;
+    }
+    psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
+    psa_status_t ps = psa_hash_setup(&op, PSA_ALG_SHA_256);
+    if (ps != PSA_SUCCESS) {
+        return ESP_FAIL;
+    }
 
     uint32_t rem = size;
     uint32_t off = 0U;
@@ -261,15 +275,24 @@ static esp_err_t verify_partition_sha256(const esp_partition_t *part, uint32_t s
         size_t n = (rem > sizeof(s_sha_buf)) ? sizeof(s_sha_buf) : (size_t)rem;
         esp_err_t err = esp_partition_read(part, off, s_sha_buf, n);
         if (err != ESP_OK) {
-            mbedtls_sha256_free(&ctx);
+            psa_hash_abort(&op);
             return err;
         }
-        mbedtls_sha256_update(&ctx, s_sha_buf, n);
+        ps = psa_hash_update(&op, s_sha_buf, n);
+        if (ps != PSA_SUCCESS) {
+            psa_hash_abort(&op);
+            return ESP_FAIL;
+        }
         off += (uint32_t)n;
         rem -= (uint32_t)n;
     }
-    mbedtls_sha256_finish(&ctx, out_hash);
-    mbedtls_sha256_free(&ctx);
+
+    size_t hash_len = 0U;
+    ps = psa_hash_finish(&op, out_hash, ESPNOW_OTA_SHA256_LEN, &hash_len);
+    if (ps != PSA_SUCCESS || hash_len != ESPNOW_OTA_SHA256_LEN) {
+        psa_hash_abort(&op);
+        return ESP_FAIL;
+    }
     return ESP_OK;
 }
 
@@ -389,7 +412,7 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
          */
         int64_t t_erase0 = esp_timer_get_time();
         uint32_t erased_blks = 0U, skipped_blks = 0U;
-        bool use_direct = !esp_flash_encryption_enabled();
+        bool use_direct = !OTA_FLASH_ENCRYPTION_ENABLED();
         esp_err_t ferr;
         if (use_direct) {
             ferr = ota_smart_erase_range(target, b->image_size, &erased_blks, &skipped_blks);
@@ -811,6 +834,7 @@ esp_err_t ota_mgr_tx_begin_ex(ota_mgr_tx_state_t *st,
      */
     espnow_ota_ctrl_retry_t retry;
     int64_t t_begin0 = esp_timer_get_time();
+    int64_t t_nomem_log = 0;
     espnow_ota_ctrl_retry_init(&retry, t_begin0, ESPNOW_OTA_BEGIN_RETRY_US, ESPNOW_OTA_BEGIN_TIMEOUT_US);
     bool ctrl_rate_fallback = false;
 
@@ -836,6 +860,12 @@ esp_err_t ota_mgr_tx_begin_ex(ota_mgr_tx_state_t *st,
             }
             esp_err_t serr = esp_now_send(peer_mac, begin_wire, begin_len);
             if (serr == ESP_ERR_ESPNOW_NO_MEM) {
+                int64_t nomem_now = esp_timer_get_time();
+                if (t_nomem_log == 0 || nomem_now - t_nomem_log >= 1000000) {
+                    ESP_LOGW(TAG, "OTA BEGIN esp_now_send NO_MEM (elapsed=%lldms attempts=%" PRIu32 ")",
+                             (long long)((nomem_now - t_begin0) / 1000), retry.attempts);
+                    t_nomem_log = nomem_now;
+                }
                 vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
             }
@@ -881,9 +911,14 @@ esp_err_t ota_mgr_tx_begin_ex(ota_mgr_tx_state_t *st,
     int64_t elapsed_ms = (esp_timer_get_time() - t_begin0) / 1000LL;
     ESP_LOGE(TAG, "OTA BEGIN timed out (attempts=%" PRIu32 ", %lldms, ctrl_fb=%d)",
              retry.attempts, (long long)elapsed_ms, (int)ctrl_rate_fallback);
-    st->active = false;
-    tx_cleanup_window(st);
-    return st->abort_requested ? ESP_ERR_INVALID_STATE : ESP_ERR_TIMEOUT;
+    bool was_aborted = st->abort_requested;
+    if (!was_aborted && st->active) {
+        ota_mgr_tx_abort(st); /* also sends OTA ABORT to release a peer left in OTA RX */
+    } else {
+        st->active = false;
+        tx_cleanup_window(st);
+    }
+    return was_aborted ? ESP_ERR_INVALID_STATE : ESP_ERR_TIMEOUT;
 }
 
 esp_err_t ota_mgr_tx_begin(ota_mgr_tx_state_t *st,

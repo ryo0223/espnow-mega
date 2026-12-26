@@ -209,7 +209,7 @@ static void scan_channel_scores(uint16_t out_scores[CHAN_SELECT_NUM_CANDS]) {
 
     chan_airtime_summary_t pass_sums[CHAN_SELECT_NUM_CANDS][CHAN_AIRTIME_SCAN_PASSES];
     memset(pass_sums, 0, sizeof(pass_sums));
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
     for (size_t pass = 0; pass < CHAN_AIRTIME_SCAN_PASSES; pass++) {
         for (size_t c = 0; c < CHAN_SELECT_NUM_CANDS; c++) {
             esp_wifi_set_channel(g_chan_cands[c].ch, (wifi_second_chan_t)g_chan_cands[c].sec);
@@ -760,7 +760,7 @@ static esp_err_t fast_espnow_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
 
     uint8_t cur_ch = FAST_ESPNOW_RENDEZVOUS_CH;
     wifi_second_chan_t cur_sec = WIFI_SECOND_CHAN_NONE;
-    wifi_bandwidth_t cur_bw = WIFI_BW_HT40;
+    wifi_bandwidth_t cur_bw = WIFI_BW40;
     if (esp_wifi_get_channel(&cur_ch, &cur_sec) != ESP_OK || cur_ch < 1U || cur_ch > 13U) {
         cur_ch = FAST_ESPNOW_RENDEZVOUS_CH;
         cur_sec = WIFI_SECOND_CHAN_BELOW;
@@ -801,7 +801,7 @@ static esp_err_t fast_espnow_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
 
     if (remote_cfg_should_try_rendezvous(cur_ch, FAST_ESPNOW_RENDEZVOUS_CH, got)) {
         /* Fallback to Rendezvous Ch 11 in case peer rebooted or is waiting in another unified mode */
-        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
         esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
         add_or_update_peer(dst_mac, FAST_ESPNOW_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
         for (int attempt = 0; attempt < 3 && !got; attempt++) {
@@ -1041,7 +1041,7 @@ static void rx_espnow_cb(const esp_now_recv_info_t *info, const uint8_t *data, i
             s_rx.agreed_ch     = ch_res.primary_ch;
             s_rx.agreed_rung   = (uint8_t)init_rung;
             s_rx.agreed_sec    = (wifi_second_chan_t)ch_res.second_ch;
-            s_rx.agreed_bw     = use_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
+            s_rx.agreed_bw     = use_ht40 ? WIFI_BW40 : WIFI_BW20;
             s_rx.ch_src        = ch_res.source;
             s_rx.ch_mismatch   = ch_res.fixed_mismatch;
             s_rx.tx_req_ch     = cp->primary_ch;
@@ -1085,7 +1085,7 @@ static void rx_ctrl_task(void *arg) {
     } else {
         scan_channel_scores(s_rx.local_ch_scores);
     }
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
     esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
     /* Start listen window AFTER scan completes so full listen_s is spent on Rendezvous Ch */
     fast_espnow_reset_idle_window(esp_timer_get_time());
@@ -1166,7 +1166,7 @@ static void rx_ctrl_task(void *arg) {
             ESP_LOGI(TAG, "LINK NEGOTIATED with %s (v%u, %uB): RSSI=%d dBm (SNR=%d dB) -> Ch %u (%s, src=%s, sec=%u) | Rate=%s | TargetTX=%.2f dBm",
                      chip_model_name(s_rx.peer_caps.chip_model), s_rx.peer_caps.espnow_ver, s_rx.peer_caps.max_mtu,
                      s_rx.last_rssi, snr, s_rx.agreed_ch,
-                     s_rx.agreed_bw == WIFI_BW_HT40 ? "HT40" : "HT20",
+                     s_rx.agreed_bw == WIFI_BW40 ? "HT40" : "HT20",
                      chan_select_src_name(s_rx.ch_src), (unsigned)s_rx.agreed_sec,
                      g_rate_ladder_meta[s_rx.agreed_rung].name, s_rx.target_tx_pwr / 4.0f);
         }
@@ -1184,7 +1184,7 @@ static void rx_ctrl_task(void *arg) {
             s_rx.target_tx_pwr = tx_tpc_current(&s_rx.tpc);
             s_rx.last_rx_us = esp_timer_get_time();
             ESP_LOGW(TAG, "RX runtime channel switch -> Ch %u (%s, sec=%u)",
-                     s_rx.agreed_ch, s_rx.agreed_bw == WIFI_BW_HT40 ? "HT40" : "HT20",
+                     s_rx.agreed_ch, s_rx.agreed_bw == WIFI_BW40 ? "HT40" : "HT20",
                      (unsigned)s_rx.agreed_sec);
         }
 
@@ -1201,7 +1201,7 @@ static void rx_ctrl_task(void *arg) {
             fast_espnow_set_linked_peer(NULL, false);
             fast_espnow_note_idle_activity(now);
             if (s_rx.fec_rx) bench_fec_rx_reset(s_rx.fec_rx);
-            esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+            esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
             esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
             tx_tpc_apply_reset(&s_rx.tpc, TAG, "RX");
         }
@@ -1265,7 +1265,7 @@ static void rx_ctrl_task(void *arg) {
             double mbps = ((double)(b - last_bytes) * 8.0) / 1e6;
             if (s_rx.linked) {
                 ESP_LOGI(TAG, "RX [Ch %u %s]: %.2f Mbps | %lu pkt/s | drops=%lu | fec_recov=%lu | rssi=%d dBm | nf=%d dBm | cwb=%lu",
-                         s_rx.agreed_ch, s_rx.agreed_bw == WIFI_BW_HT40 ? "HT40" : "HT20",
+                         s_rx.agreed_ch, s_rx.agreed_bw == WIFI_BW40 ? "HT40" : "HT20",
                          mbps, (unsigned long)(p - last_pkts), (unsigned long)(d - last_drops),
                          (unsigned long)(rc - last_recov),
                          s_rx.last_rssi, s_rx.last_nf, (unsigned long)s_rx.last_cwb);
@@ -1320,7 +1320,7 @@ void fast_espnow_start_rx(void) {
             ESP_LOGW(TAG, "bench_fec_rx_t alloc failed; FEC RX disabled");
         }
     }
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
     esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
     ESP_ERROR_CHECK(esp_now_init());
 #ifdef CONFIG_BENCH_RETRY_COUNTER_ZERO
@@ -1438,7 +1438,8 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
     }
 }
 
-static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
+static void tx_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
+    const uint8_t *mac_addr = tx_info ? tx_info->des_addr : NULL;
     if (ota_service_is_busy() || atomic_load_explicit(&s_rcfg_tx_busy, memory_order_acquire)) {
         return; /* Do not decrement bench s_tx.inflight or pollute s_tx.acct during OTA/rcfg */
     }
@@ -1507,7 +1508,7 @@ static void tx_main_task(void *arg) {
         }
 
         /* STEP 2: Rendezvous Handshake (HELLO -> HELLO_ACK) on Ch 11 at 6 Mbps */
-        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
         esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
         /* Start listen window AFTER scan completes so full listen_s is spent sending HELLO */
         fast_espnow_reset_idle_window(esp_timer_get_time());
@@ -1549,7 +1550,7 @@ static void tx_main_task(void *arg) {
         fast_ctrl_pkt_t ack = s_tx.ack_pkt;
         /* Initial HT20 sessions (e.g., SNR < 35 dB) intentionally cap max_rung = 6
          * because RX configures its radio for 20 MHz and cannot decode HT40 frames. */
-        bool allow_ht40 = (ack.agreed_bw == WIFI_BW_HT40);
+        bool allow_ht40 = (ack.agreed_bw == WIFI_BW40);
 #if CONFIG_BENCH_RTT_PROBE && !CONFIG_BENCH_TX_BROADCAST
         bool peer_rtt_probe = (ack.caps.cap_flags & FAST_CAP_RTT_PROBE) != 0;
 #else
@@ -1609,8 +1610,8 @@ static void tx_main_task(void *arg) {
 
         vTaskDelay(pdMS_TO_TICKS(45));
         uint8_t cur_ch = ack.primary_ch;
-        wifi_bandwidth_t cur_bw = g_rate_ladder_meta[rc_state.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
-        wifi_second_chan_t cur_sec = (cur_bw == WIFI_BW_HT40) ? (wifi_second_chan_t)ack.second_ch : WIFI_SECOND_CHAN_NONE;
+        wifi_bandwidth_t cur_bw = g_rate_ladder_meta[rc_state.rung].is_ht40 ? WIFI_BW40 : WIFI_BW20;
+        wifi_second_chan_t cur_sec = (cur_bw == WIFI_BW40) ? (wifi_second_chan_t)ack.second_ch : WIFI_SECOND_CHAN_NONE;
         esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
         esp_wifi_set_channel(cur_ch, cur_sec);
         if (cur_ch == FAST_ESPNOW_RENDEZVOUS_CH) {
@@ -1638,7 +1639,9 @@ static void tx_main_task(void *arg) {
 #if CONFIG_BENCH_CHAN_RETREAT
         retreat_en = (s_tx.fixed_ch == 0U);
 #endif
-        chan_retreat_init(&retreat, tx_ch_scores, ack.ch_scores,
+        uint16_t ack_scores[CHAN_SELECT_NUM_CANDS];
+        memcpy(ack_scores, ack.ch_scores, sizeof(ack_scores));
+        chan_retreat_init(&retreat, tx_ch_scores, ack_scores,
                           cur_ch, (chan_sec_t)cur_sec, allow_ht40, retreat_en,
                           CHAN_RETREAT_DEFAULT_TRIGGER_EPOCHS,
                           CHAN_RETREAT_DEFAULT_COOLDOWN_EPOCHS);

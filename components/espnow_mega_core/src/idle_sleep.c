@@ -208,7 +208,7 @@ bool idle_sleep_is_usb_host_connected(void) {
 }
 
 bool idle_sleep_woke_from_timer(void) {
-    return esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
+    return (esp_sleep_get_wakeup_causes() & (1U << ESP_SLEEP_WAKEUP_TIMER)) != 0U;
 }
 
 void idle_sleep_enter_deep_sleep(uint32_t sleep_sec, int wake_gpio) {

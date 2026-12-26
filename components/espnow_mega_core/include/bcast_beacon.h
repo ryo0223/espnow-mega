@@ -31,7 +31,7 @@ extern "C" {
 
 #define BCAST_BEACON_DOMAIN       "BCST-BCN"
 
-/* Matches ESP-IDF wifi_bandwidth_t values (WIFI_BW_HT20=1, WIFI_BW_HT40=2) without IDF header dep */
+/* Matches ESP-IDF wifi_bandwidth_t values (WIFI_BW20=1, WIFI_BW40=2) without IDF header dep */
 #define BCAST_BW_HT20             1U
 #define BCAST_BW_HT40             2U
 

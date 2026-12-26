@@ -39,7 +39,7 @@ typedef struct __attribute__((packed)) {
     int8_t   tx_pwr_qdbm;      /* 0.25 dBm units */
     int8_t   measured_rssi;    /* dBm */
     int8_t   noise_floor;      /* dBm */
-    uint8_t  agreed_bw;        /* WIFI_BW_HT20 / HT40 */
+    uint8_t  agreed_bw;        /* WIFI_BW20 / HT40 */
     uint16_t ch_scores[6];     /* Dual-end scores: [Ch1+, Ch6+, Ch6-, Ch11-, Ch12-, Ch13-] */
     uint16_t rx_fps_x10;       /* Live RX FPS * 10 */
     uint16_t rx_fec_recovered; /* Chunks recovered by FEC in last 500ms */

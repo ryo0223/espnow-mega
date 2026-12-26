@@ -167,7 +167,7 @@ static void scan_channel_scores(uint16_t out_scores[CHAN_SELECT_NUM_CANDS]) {
     }
     chan_airtime_summary_t pass_sums[CHAN_SELECT_NUM_CANDS][CHAN_AIRTIME_SCAN_PASSES];
     memset(pass_sums, 0, sizeof(pass_sums));
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
     for (size_t pass = 0; pass < CHAN_AIRTIME_SCAN_PASSES; pass++) {
         for (size_t c = 0; c < CHAN_SELECT_NUM_CANDS; c++) {
             esp_wifi_set_channel(g_chan_cands[c].ch, (wifi_second_chan_t)g_chan_cands[c].sec);
@@ -464,7 +464,7 @@ static esp_err_t still_tx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
 
     uint8_t cur_ch = STILL_RENDEZVOUS_CH;
     wifi_second_chan_t cur_sec = WIFI_SECOND_CHAN_NONE;
-    wifi_bandwidth_t cur_bw = WIFI_BW_HT40;
+    wifi_bandwidth_t cur_bw = WIFI_BW40;
     if (esp_wifi_get_channel(&cur_ch, &cur_sec) != ESP_OK || cur_ch < 1U || cur_ch > 13U) {
         cur_ch = STILL_RENDEZVOUS_CH;
         cur_sec = WIFI_SECOND_CHAN_BELOW;
@@ -493,7 +493,7 @@ static esp_err_t still_tx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
         }
     }
     if (remote_cfg_should_try_rendezvous(cur_ch, STILL_RENDEZVOUS_CH, got)) {
-        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
         esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
         add_or_update_peer(s_rx_mac, STILL_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
         for (int attempt = 0; attempt < 3 && !got; attempt++) {
@@ -594,8 +594,8 @@ static void tx_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int
     }
 }
 
-static void tx_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
-    (void)mac_addr;
+static void tx_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
+    (void)tx_info;
     if (ota_service_is_busy() || atomic_load_explicit(&s_still_tx_rcfg_busy, memory_order_acquire)) {
         return;
     }
@@ -745,7 +745,7 @@ static void still_tx_task(void *arg) {
     /* 1. Rendezvous on Ch 11: send STILL_MSG_READY until C6 RX sends STILL_MSG_START */
     atomic_store_explicit(&s_still_tx_rung, -1, memory_order_release);
     atomic_store_explicit(&s_still_tx_rehandshake, false, memory_order_release);
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
     esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
     int8_t hello_pwr = 72; /* 18.0 dBm */
     esp_wifi_set_max_tx_power(hello_pwr);
@@ -785,7 +785,7 @@ static void still_tx_task(void *arg) {
         if (s) s->set_quality(s, start.jpeg_quality);
     }
 
-    bool allow_ht40 = (start.agreed_bw == WIFI_BW_HT40);
+    bool allow_ht40 = (start.agreed_bw == WIFI_BW40);
     rate_ctrl_state_t rc;
     rate_ctrl_init(&rc, start.agreed_rung, allow_ht40);
     tx_tpc_state_t tx_tpc;
@@ -804,8 +804,8 @@ static void still_tx_task(void *arg) {
 
     vTaskDelay(pdMS_TO_TICKS(45));
     uint8_t cur_ch = start.primary_ch;
-    wifi_bandwidth_t cur_bw = g_rate_ladder_meta[rc.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
-    wifi_second_chan_t cur_sec = (cur_bw == WIFI_BW_HT40) ? (wifi_second_chan_t)start.second_ch : WIFI_SECOND_CHAN_NONE;
+    wifi_bandwidth_t cur_bw = g_rate_ladder_meta[rc.rung].is_ht40 ? WIFI_BW40 : WIFI_BW20;
+    wifi_second_chan_t cur_sec = (cur_bw == WIFI_BW40) ? (wifi_second_chan_t)start.second_ch : WIFI_SECOND_CHAN_NONE;
     esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
     esp_wifi_set_channel(cur_ch, cur_sec);
     if (cur_ch == STILL_RENDEZVOUS_CH) {
@@ -827,7 +827,9 @@ static void still_tx_task(void *arg) {
 #else
     const bool retreat_en = false;
 #endif
-    chan_retreat_init(&ch_retreat, tx_scores, start.ch_scores, cur_ch, (chan_sec_t)cur_sec,
+    uint16_t start_scores[CHAN_SELECT_NUM_CANDS];
+    memcpy(start_scores, start.ch_scores, sizeof(start_scores));
+    chan_retreat_init(&ch_retreat, tx_scores, start_scores, cur_ch, (chan_sec_t)cur_sec,
                       allow_ht40, retreat_en, 2U, 2U);
 
     /* 3. Capture & send 2048x1536 JPEG every interval_sec until STILL_MSG_STOP */
@@ -1179,8 +1181,8 @@ static void still_tx_task(void *arg) {
                 }
             }
             if (act == RATE_ACT_BW_DOWN || act == RATE_ACT_BW_UP) {
-                cur_bw = g_rate_ladder_meta[rc.rung].is_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20;
-                cur_sec = (cur_bw == WIFI_BW_HT40)
+                cur_bw = g_rate_ladder_meta[rc.rung].is_ht40 ? WIFI_BW40 : WIFI_BW20;
+                cur_sec = (cur_bw == WIFI_BW40)
                     ? (wifi_second_chan_t)chan_select_ht40_secondary(cur_ch, true)
                     : WIFI_SECOND_CHAN_NONE;
                 esp_wifi_set_bandwidth(WIFI_IF_STA, cur_bw);
@@ -1214,7 +1216,7 @@ static void still_tx_task(void *arg) {
         };
         if (!ota_service_is_busy() &&
             chan_retreat_update_metrics(&ch_retreat, &srm, &next_ch, &next_sec)) {
-            wifi_second_chan_t next_wsec = (cur_bw == WIFI_BW_HT40)
+            wifi_second_chan_t next_wsec = (cur_bw == WIFI_BW40)
                 ? (wifi_second_chan_t)next_sec : WIFI_SECOND_CHAN_NONE;
             still_ctrl_pkt_t sw = {
                 .magic      = STILL_CTRL_MAGIC,
@@ -1244,7 +1246,7 @@ static void still_tx_task(void *arg) {
             ESP_LOGW(TAG, "CHANNEL RETREAT #%lu (%s) -> Ch %u (%s, sec=%u) (PER=%.1f%%, %.2f Mbps)",
                      (unsigned long)ch_retreat.switch_count,
                      chan_retreat_reason_name(ch_retreat.last_reason),
-                     cur_ch, cur_bw == WIFI_BW_HT40 ? "HT40" : "HT20",
+                     cur_ch, cur_bw == WIFI_BW40 ? "HT40" : "HT20",
                      (unsigned)cur_sec, per_pct, mbps);
         }
 
@@ -1288,7 +1290,7 @@ static void still_tx_task(void *arg) {
     s_got_start = false;
     s_got_stop = false;
     atomic_store_explicit(&s_still_tx_rehandshake, false, memory_order_release);
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
     esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
     add_or_update_peer(s_rx_mac, STILL_RENDEZVOUS_CH, WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
     atomic_store_explicit(&s_still_tx_rung, -1, memory_order_release);
@@ -1325,7 +1327,7 @@ static int8_t             s_target_pwr  = 78;
 static volatile bool      s_pending_sw  = false;
 static uint8_t            s_sw_ch       = STILL_RENDEZVOUS_CH;
 static wifi_second_chan_t s_sw_sec      = WIFI_SECOND_CHAN_NONE;
-static uint8_t            s_sw_bw       = WIFI_BW_HT20;
+static uint8_t            s_sw_bw       = WIFI_BW20;
 
 static tx_tpc_state_t    s_rx_tpc;
 static portMUX_TYPE      s_still_rx_rcfg_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -1673,7 +1675,7 @@ static void still_rx_task(void *arg) {
         s_reasm = NULL;
     }
 
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
     esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
 
     /* Always start CLI/OTA/RCFG even on OOM so remote mode switch and wireless OTA stay reachable */
@@ -1706,7 +1708,7 @@ static void still_rx_task(void *arg) {
     s_agreed_ch = STILL_RENDEZVOUS_CH;
     s_session_up = false;
     s_got_ready = false;
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
     esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
 
     ESP_LOGI(TAG, "RX Controller ready on Ch %d. Waiting for S3 TX READY...", STILL_RENDEZVOUS_CH);
@@ -1758,7 +1760,7 @@ static void still_rx_task(void *arg) {
         .msg_type      = STILL_MSG_START,
         .primary_ch    = ch_res.primary_ch,
         .second_ch     = ch_res.second_ch,
-        .agreed_bw     = use_ht40 ? WIFI_BW_HT40 : WIFI_BW_HT20,
+        .agreed_bw     = use_ht40 ? WIFI_BW40 : WIFI_BW20,
         .agreed_rung   = (uint8_t)init_rung,
         .tx_pwr_qdbm   = s_target_pwr,
         .measured_rssi = (int8_t)rssi,
@@ -2021,7 +2023,7 @@ static void still_rx_task(void *arg) {
     portEXIT_CRITICAL(&s_rx_mux);
     s_got_ready = false;
     s_agreed_ch = STILL_RENDEZVOUS_CH;
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40);
     esp_wifi_set_channel(STILL_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW);
     uint8_t idle_peer[6];
     if (still_rx_ota_get_peer(idle_peer)) {

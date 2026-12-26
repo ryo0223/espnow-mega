@@ -1,0 +1,146 @@
+menu "ESP-NOW video stall repro"
+
+    choice REPRO_ROLE
+        prompt "Role"
+        default REPRO_ROLE_TX
+        config REPRO_ROLE_TX
+            bool "TX burst sender"
+        config REPRO_ROLE_RX
+            bool "RX callback load receiver"
+    endchoice
+
+    config REPRO_PEER_MAC
+        string "Peer MAC address"
+        default "10:bd:a3:a0:c4:48" if REPRO_ROLE_TX
+        default "90:70:69:10:c9:d4" if REPRO_ROLE_RX
+        help
+            TX sends unicast ESP-NOW frames to this MAC.
+            RX adds this TX MAC as a peer.
+
+    config REPRO_CHANNEL
+        int "802.11 channel"
+        range 1 13
+        default 11
+
+    config REPRO_HT40
+        bool "Use HT40 bandwidth"
+        default y
+
+    config REPRO_MCS7S
+        bool "Configure peer rate HT40 MCS7S"
+        default y
+
+    config REPRO_MCS6L
+        bool "Configure peer rate HT40/HT20 MCS6L"
+        default n
+        help
+            Uses WIFI_PHY_RATE_MCS6_LGI instead of MCS7_SGI for the peer
+            rate. Compatible with REPRO_MCS7S: when both are enabled MCS6L
+            takes precedence.
+
+    config REPRO_TX_PACE_US
+        int "Inter-packet TX pacing inside send_paced (us, 0=off)"
+        depends on REPRO_ROLE_TX
+        range 0 10000
+        default 0
+        help
+            Matches espnow-live-video send_paced_packet pacing: each
+            successful enqueue advances a per-packet schedule by this many
+            microseconds. 0 disables pacing.
+
+    config REPRO_TX_FEC_2BLOCK
+        bool "Run two 8+4 RS FEC blocks per frame (S3 PIE path)"
+        depends on REPRO_ROLE_TX
+        default y
+        help
+            Mirrors a ~720p frame split into two RS(8,4) blocks and exercises
+            espnow_mega_core fec_rs_encode + mega_vec PIE on ESP32-S3.
+
+    config REPRO_FEC_FORCE_C
+        bool "Force portable C mega_vec backend (disable ESP32-S3 PIE FEC)"
+        depends on REPRO_ROLE_TX && REPRO_TX_FEC_2BLOCK
+        default n
+        help
+            Compiles only the portable C mega_vec backend (no ESP32-S3 PIE
+            assembly) so the FEC encode and PSRAM read path can be A/B tested
+            without PIE kernels. Mirrors CONFIG_ESPNOW_MEGA_SIMD_FORCE_C in
+            espnow_mega_core.
+
+    config REPRO_TX_PSRAM_STRESS
+        bool "Read 23 KB PSRAM buffer 8x per frame instead of FEC"
+        depends on REPRO_ROLE_TX
+        default n
+        help
+            Allocates a 23 KB buffer (16 x 1446 B) and performs 8 volatile
+            checksum read passes over it before each frame's sends, without
+            FEC/PIE or a camera. Isolates plain PSRAM read traffic. Disable
+            REPRO_TX_FEC_2BLOCK when enabling this.
+
+    config REPRO_PKTS_PER_FRAME
+        int "Data packets per video-like frame"
+        range 1 64
+        default 23
+        help
+            720p RS(8,4) D2 sends about 15 data + 8 parity packets per frame.
+
+    config REPRO_FPS
+        int "Frame rate"
+        range 1 120
+        default 30
+
+    config REPRO_FRAME_DEADLINE_MS
+        int "Per-frame deadline (ms)"
+        range 20 500
+        default 120
+
+    config REPRO_HIGH_WM
+        int "Max in-flight TX packets"
+        range 1 32
+        default 20
+
+    config REPRO_TX_CB_NOTIFY
+        bool "Wake TX task via xTaskNotifyGive from send callback"
+        default y
+
+    config REPRO_TX_INFLIGHT_RESET
+        bool "Reset in-flight count after 20 ms without callbacks"
+        default n
+
+    config REPRO_RX_HEAVY
+        bool "RX callback copies each 1470 B payload into a 16-slot ring"
+        default y
+
+    config REPRO_RX_CRITICAL
+        bool "Heavy RX ring push uses critical section + xTaskNotifyGive"
+        depends on REPRO_RX_HEAVY
+        default y
+
+    config REPRO_TX_PIN_CORE1
+        bool "Pin TX task to Core 1 at priority 10 (cam_tx parity)"
+        depends on REPRO_ROLE_TX
+        default n
+        help
+            Mirrors espnow-live-video camera_tx_task ("cam_tx") which runs
+            pinned to Core 1 at priority 10 instead of unpinned priority 5.
+
+    config REPRO_WIFI_JP_CAL
+        bool "Match JP country + 19.5 dBm max TX power init"
+        default n
+        help
+            Calls esp_netif_create_default_wifi_sta(), esp_wifi_set_country(JP)
+            (schan=1, nchan=13, max_tx_power=20, MANUAL policy) and
+            esp_wifi_set_max_tx_power(78), matching espnow-live-video.
+
+    config REPRO_TX_CAMERA
+        bool "Capture frames from XIAO ESP32-S3 Sense OV3660 camera"
+        depends on REPRO_ROLE_TX
+        depends on IDF_TARGET_ESP32S3
+        default n
+        help
+            Initializes the XIAO ESP32-S3 Sense OV3660 camera (720p JPEG,
+            fb_count=6, CAMERA_FB_IN_PSRAM, CAMERA_GRAB_LATEST) with a cam_cap
+            producer task on Core 0 priority 18 feeding tx_task through a
+            depth-1 queue. Needs local espressif/esp32-camera + esp_jpeg from
+            espnow-live-video/managed_components and Octal PSRAM enabled.
+
+endmenu

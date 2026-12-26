@@ -1,0 +1,5 @@
+CONFIG_REPRO_ROLE_TX=y
+CONFIG_REPRO_PEER_MAC="10:bd:a3:a0:c4:48"
+# TX workaround candidate: no callback notification + inflight timeout reset
+# CONFIG_REPRO_TX_CB_NOTIFY is not set
+CONFIG_REPRO_TX_INFLIGHT_RESET=y

@@ -1,0 +1,12 @@
+dependencies:
+  idf: ">=5.4"
+  espressif/esp32-camera:
+    version: "*"
+    override_path: "../../../espnow-live-video/managed_components/espressif__esp32-camera"
+    rules:
+      - if: "target in [esp32s3]"
+  espressif/esp_jpeg:
+    version: "*"
+    override_path: "../../../espnow-live-video/managed_components/espressif__esp_jpeg"
+    rules:
+      - if: "target in [esp32s3]"

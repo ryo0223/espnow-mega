@@ -29,6 +29,7 @@ bool ota_service_is_ota_frame(const uint8_t *data, int len, uint8_t *msg_type_ou
 #include "esp_now.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "soc/soc_caps.h"
 #if SOC_USB_SERIAL_JTAG_SUPPORTED
@@ -39,6 +40,7 @@ bool ota_service_is_ota_frame(const uint8_t *data, int len, uint8_t *msg_type_ou
 #include "rt_cfg.h"
 
 static const char *OTA_SVC_TAG = "ota_svc";
+#define OTA_RX_STALE_TIMEOUT_US (20000000LL)
 
 static ota_service_cfg_t    s_cfg = {0};
 static ota_mgr_rx_state_t   s_ota_rx = {0};
@@ -49,6 +51,7 @@ static atomic_bool          s_ota_rx_overflow = false;
 static atomic_bool          s_ota_rx_busy = false;
 static atomic_bool          s_ota_tx_starting = false;
 static uint8_t              s_ota_rx_ovf_mac[6];
+static int64_t              s_ota_rx_last_rx_us = 0;
 static TaskHandle_t         s_ota_rx_task = NULL;
 static bool                 s_started = false;
 
@@ -117,6 +120,21 @@ static void ota_svc_rx_worker_task(void *arg) {
     static espnow_ota_rx_item_t item;
     while (1) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+
+        portENTER_CRITICAL(&s_ota_rx_mux);
+        int64_t stale_last_us = s_ota_rx_last_rx_us;
+        portEXIT_CRITICAL(&s_ota_rx_mux);
+        if (s_ota_rx.active && stale_last_us != 0 &&
+            (esp_timer_get_time() - stale_last_us) > OTA_RX_STALE_TIMEOUT_US) {
+            ESP_LOGW(OTA_SVC_TAG, "OTA RX stale timeout (20s) -> aborting and resuming link");
+            ota_mgr_rx_abort(&s_ota_rx);
+            portENTER_CRITICAL(&s_ota_rx_mux);
+            s_ota_rx_last_rx_us = 0;
+            portEXIT_CRITICAL(&s_ota_rx_mux);
+            (void)atomic_exchange_explicit(&s_ota_rx_overflow, false, memory_order_acq_rel);
+            continue;
+        }
+
         bool has_deferred_ack = false;
         uint32_t coalesced_cnt = 0U;
         uint64_t deferred_nonce = 0U;
@@ -437,7 +455,9 @@ bool ota_service_on_rx_frame(const uint8_t *src_mac, const uint8_t *data, int le
         bool pushed = false;
         portENTER_CRITICAL(&s_ota_rx_mux);
         pushed = espnow_ota_rx_ring_push(&s_ota_rx_ring, src_mac, data, (size_t)len);
-        if (!pushed) {
+        if (pushed) {
+            s_ota_rx_last_rx_us = esp_timer_get_time();
+        } else {
             memcpy(s_ota_rx_ovf_mac, src_mac, 6);
         }
         portEXIT_CRITICAL(&s_ota_rx_mux);

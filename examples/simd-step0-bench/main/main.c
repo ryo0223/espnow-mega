@@ -29,9 +29,7 @@
 #include "esp_rom_sys.h"
 #include "esp_system.h"
 
-#include "mbedtls/aes.h"
-#include "mbedtls/gcm.h"
-#include "mbedtls/md.h"
+#include "psa/crypto.h"
 
 #include "fec_rs2.h"
 #include "mega_vec.h"
@@ -209,9 +207,67 @@ static void bench_fec_decode_case(const char *label,
     vTaskDelay(1);
 }
 
+static psa_status_t psa_bench_import_key(psa_key_type_t type, size_t bits,
+                                        psa_key_usage_t usage, psa_algorithm_t alg,
+                                        const uint8_t *key, size_t key_len,
+                                        psa_key_id_t *out_key) {
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr, type);
+    psa_set_key_bits(&attr, bits);
+    psa_set_key_usage_flags(&attr, usage);
+    psa_set_key_algorithm(&attr, alg);
+    psa_status_t st = psa_import_key(&attr, key, key_len, out_key);
+    psa_reset_key_attributes(&attr);
+    return st;
+}
+
+static bool psa_bench_ctr(psa_key_id_t key, const uint8_t *in, size_t len,
+                          uint8_t iv_seed, uint8_t *out) {
+    uint8_t iv[16] = { 0 };
+    iv[15] = iv_seed;
+    psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
+    psa_status_t st = psa_cipher_encrypt_setup(&op, key, PSA_ALG_CTR);
+    if (st == PSA_SUCCESS) st = psa_cipher_set_iv(&op, iv, sizeof(iv));
+    size_t out_len = 0, fin_len = 0;
+    if (st == PSA_SUCCESS) st = psa_cipher_update(&op, in, len, out, len, &out_len);
+    if (st == PSA_SUCCESS) st = psa_cipher_finish(&op, out + out_len, len - out_len, &fin_len);
+    if (st != PSA_SUCCESS) {
+        psa_cipher_abort(&op);
+        return false;
+    }
+    return (out_len + fin_len) == len;
+}
+
+static bool psa_bench_hmac(psa_key_id_t key, const uint8_t *aad, size_t aad_len,
+                           const uint8_t *msg, size_t msg_len, uint8_t *tag) {
+    psa_mac_operation_t op = PSA_MAC_OPERATION_INIT;
+    psa_status_t st = psa_mac_sign_setup(&op, key, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+    if (st == PSA_SUCCESS) st = psa_mac_update(&op, aad, aad_len);
+    if (st == PSA_SUCCESS) st = psa_mac_update(&op, msg, msg_len);
+    size_t tag_len = 0;
+    if (st == PSA_SUCCESS) st = psa_mac_sign_finish(&op, tag, 32, &tag_len);
+    if (st != PSA_SUCCESS) {
+        psa_mac_abort(&op);
+        return false;
+    }
+    return tag_len == 32U;
+}
+
+static bool psa_bench_gcm(psa_key_id_t key, uint8_t iv_seed,
+                          const uint8_t *aad, size_t aad_len,
+                          const uint8_t *pt, size_t pt_len,
+                          uint8_t *out, size_t out_cap, size_t *out_len) {
+    uint8_t iv[12] = { 0 };
+    iv[11] = iv_seed;
+    psa_status_t st = psa_aead_encrypt(key, PSA_ALG_GCM, iv, sizeof(iv),
+                                       aad, aad_len, pt, pt_len,
+                                       out, out_cap, out_len);
+    return st == PSA_SUCCESS && *out_len == pt_len + 16U;
+}
+
 static void bench_crypto_suite(uint32_t cpu_mhz, uint32_t *samples) {
     static uint8_t pt[BENCH_CHUNK_LEN];
-    static uint8_t ct[BENCH_CHUNK_LEN];
+    static uint8_t ct[BENCH_CHUNK_LEN + 16U];
     static uint8_t aad[BENCH_AAD_LEN];
     static uint8_t key16[16];
     static uint8_t hmac_key[32];
@@ -222,146 +278,109 @@ static void bench_crypto_suite(uint32_t cpu_mhz, uint32_t *samples) {
     fill_deterministic(key16, sizeof(key16), 0x11223344U);
     fill_deterministic(hmac_key, sizeof(hmac_key), 0x99AABBCCU);
 
-    /* 1. HW AES-128-CTR (reused context) */
+    bool base_ok = (psa_crypto_init() == PSA_SUCCESS);
+    const psa_algorithm_t hmac_alg = PSA_ALG_HMAC(PSA_ALG_SHA_256);
+
+    /* 1. AES-128-CTR (key imported once, operation per packet) */
     {
-        mbedtls_aes_context aes;
-        mbedtls_aes_init(&aes);
-        int rc = mbedtls_aes_setkey_enc(&aes, key16, 128);
-        bool ok = (rc == 0);
+        psa_key_id_t key_ctr = PSA_KEY_ID_NULL;
+        bool ok = base_ok &&
+                  (psa_bench_import_key(PSA_KEY_TYPE_AES, 128, PSA_KEY_USAGE_ENCRYPT,
+                                        PSA_ALG_CTR, key16, sizeof(key16), &key_ctr) == PSA_SUCCESS);
         for (uint32_t i = 0; i < BENCH_WARMUP + BENCH_ITERS; i++) {
-            size_t nc_off = 0;
-            uint8_t nonce_ctr[16] = { 0 };
-            uint8_t stream_blk[16] = { 0 };
-            nonce_ctr[15] = (uint8_t)i;
             uint32_t c0 = esp_cpu_get_cycle_count();
-            rc = mbedtls_aes_crypt_ctr(&aes, BENCH_CHUNK_LEN, &nc_off,
-                                       nonce_ctr, stream_blk, pt, ct);
+            bool r = psa_bench_ctr(key_ctr, pt, BENCH_CHUNK_LEN, (uint8_t)i, ct);
             uint32_t c1 = esp_cpu_get_cycle_count();
-            if (rc != 0) ok = false;
+            if (!r) ok = false;
             if (i >= BENCH_WARMUP) samples[i - BENCH_WARMUP] = c1 - c0;
             s_sink ^= ct[i % BENCH_CHUNK_LEN];
         }
-        mbedtls_aes_free(&aes);
+        if (key_ctr != PSA_KEY_ID_NULL) psa_destroy_key(key_ctr);
         bench_stat_t st = summarize_samples(samples, BENCH_ITERS, cpu_mhz);
-        print_row("AES-128-CTR 1446B (reused)", "SRAM", BENCH_CHUNK_LEN, &st, ok ? "OK" : "FAIL");
+        print_row("AES-128-CTR 1446B (PSA reuse)", "SRAM", BENCH_CHUNK_LEN, &st, ok ? "OK" : "FAIL");
         vTaskDelay(1);
     }
 
-    /* 2. HW AES-128-CTR (per-pkt init/setkey/free) */
+    /* 2. AES-128-CTR (per-packet key import + destroy) */
     {
-        bool ok = true;
+        bool ok = base_ok;
         for (uint32_t i = 0; i < BENCH_WARMUP + BENCH_ITERS; i++) {
-            size_t nc_off = 0;
-            uint8_t nonce_ctr[16] = { 0 };
-            uint8_t stream_blk[16] = { 0 };
-            nonce_ctr[15] = (uint8_t)i;
-            mbedtls_aes_context aes;
+            psa_key_id_t key_ctr = PSA_KEY_ID_NULL;
             uint32_t c0 = esp_cpu_get_cycle_count();
-            mbedtls_aes_init(&aes);
-            int rc = mbedtls_aes_setkey_enc(&aes, key16, 128);
-            if (rc == 0) {
-                rc = mbedtls_aes_crypt_ctr(&aes, BENCH_CHUNK_LEN, &nc_off,
-                                           nonce_ctr, stream_blk, pt, ct);
-            }
-            mbedtls_aes_free(&aes);
+            bool r = (psa_bench_import_key(PSA_KEY_TYPE_AES, 128, PSA_KEY_USAGE_ENCRYPT,
+                                           PSA_ALG_CTR, key16, sizeof(key16), &key_ctr) == PSA_SUCCESS) &&
+                     psa_bench_ctr(key_ctr, pt, BENCH_CHUNK_LEN, (uint8_t)i, ct);
+            if (key_ctr != PSA_KEY_ID_NULL) psa_destroy_key(key_ctr);
             uint32_t c1 = esp_cpu_get_cycle_count();
-            if (rc != 0) ok = false;
+            if (!r) ok = false;
             if (i >= BENCH_WARMUP) samples[i - BENCH_WARMUP] = c1 - c0;
             s_sink ^= ct[i % BENCH_CHUNK_LEN];
         }
         bench_stat_t st = summarize_samples(samples, BENCH_ITERS, cpu_mhz);
-        print_row("AES-128-CTR 1446B (per-pkt)", "SRAM", BENCH_CHUNK_LEN, &st, ok ? "OK" : "FAIL");
+        print_row("AES-128-CTR 1446B (PSA per-pkt)", "SRAM", BENCH_CHUNK_LEN, &st, ok ? "OK" : "FAIL");
         vTaskDelay(1);
     }
 
-    /* 3. HW HMAC-SHA256 (reused md context) */
+    /* 3. HMAC-SHA256 (key imported once, operation per packet) */
     {
-        const mbedtls_md_info_t *md_info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-        mbedtls_md_context_t md;
-        mbedtls_md_init(&md);
-        bool ok = (md_info != NULL) &&
-                  (mbedtls_md_setup(&md, md_info, 1) == 0) &&
-                  (mbedtls_md_hmac_starts(&md, hmac_key, sizeof(hmac_key)) == 0);
+        psa_key_id_t key_hmac = PSA_KEY_ID_NULL;
+        bool ok = base_ok &&
+                  (psa_bench_import_key(PSA_KEY_TYPE_HMAC, 256, PSA_KEY_USAGE_SIGN_MESSAGE,
+                                        hmac_alg, hmac_key, sizeof(hmac_key), &key_hmac) == PSA_SUCCESS);
         for (uint32_t i = 0; i < BENCH_WARMUP + BENCH_ITERS; i++) {
             uint32_t c0 = esp_cpu_get_cycle_count();
-            int rc = mbedtls_md_hmac_reset(&md);
-            if (rc == 0) rc = mbedtls_md_hmac_update(&md, aad, sizeof(aad));
-            if (rc == 0) rc = mbedtls_md_hmac_update(&md, ct, BENCH_CHUNK_LEN);
-            if (rc == 0) rc = mbedtls_md_hmac_finish(&md, tag);
+            bool r = psa_bench_hmac(key_hmac, aad, sizeof(aad), ct, BENCH_CHUNK_LEN, tag);
             uint32_t c1 = esp_cpu_get_cycle_count();
-            if (rc != 0) ok = false;
+            if (!r) ok = false;
             if (i >= BENCH_WARMUP) samples[i - BENCH_WARMUP] = c1 - c0;
             s_sink ^= tag[i & 31U];
         }
-        mbedtls_md_free(&md);
+        if (key_hmac != PSA_KEY_ID_NULL) psa_destroy_key(key_hmac);
         bench_stat_t st = summarize_samples(samples, BENCH_ITERS, cpu_mhz);
-        print_row("HMAC-SHA256 1446B (mbedtls reuse)", "SRAM", BENCH_CHUNK_LEN, &st, ok ? "OK" : "FAIL");
+        print_row("HMAC-SHA256 1446B (PSA reuse)", "SRAM", BENCH_CHUNK_LEN, &st, ok ? "OK" : "FAIL");
         vTaskDelay(1);
     }
 
-    /* 4. HW AES-128-CTR + HMAC-SHA256 Encrypt-then-MAC (reused contexts) */
+    /* 4. AES-128-CTR + HMAC-SHA256 Encrypt-then-MAC (reused keys) */
     {
-        mbedtls_aes_context aes;
-        mbedtls_aes_init(&aes);
-        const mbedtls_md_info_t *md_info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-        mbedtls_md_context_t md;
-        mbedtls_md_init(&md);
-        bool ok = (mbedtls_aes_setkey_enc(&aes, key16, 128) == 0) &&
-                  (md_info != NULL) &&
-                  (mbedtls_md_setup(&md, md_info, 1) == 0) &&
-                  (mbedtls_md_hmac_starts(&md, hmac_key, sizeof(hmac_key)) == 0);
+        psa_key_id_t key_ctr = PSA_KEY_ID_NULL, key_hmac = PSA_KEY_ID_NULL;
+        bool ok = base_ok &&
+                  (psa_bench_import_key(PSA_KEY_TYPE_AES, 128, PSA_KEY_USAGE_ENCRYPT,
+                                        PSA_ALG_CTR, key16, sizeof(key16), &key_ctr) == PSA_SUCCESS) &&
+                  (psa_bench_import_key(PSA_KEY_TYPE_HMAC, 256, PSA_KEY_USAGE_SIGN_MESSAGE,
+                                        hmac_alg, hmac_key, sizeof(hmac_key), &key_hmac) == PSA_SUCCESS);
         for (uint32_t i = 0; i < BENCH_WARMUP + BENCH_ITERS; i++) {
-            size_t nc_off = 0;
-            uint8_t nonce_ctr[16] = { 0 };
-            uint8_t stream_blk[16] = { 0 };
-            nonce_ctr[15] = (uint8_t)i;
             uint32_t c0 = esp_cpu_get_cycle_count();
-            int rc = mbedtls_aes_crypt_ctr(&aes, BENCH_CHUNK_LEN, &nc_off,
-                                           nonce_ctr, stream_blk, pt, ct);
-            if (rc == 0) rc = mbedtls_md_hmac_reset(&md);
-            if (rc == 0) rc = mbedtls_md_hmac_update(&md, aad, sizeof(aad));
-            if (rc == 0) rc = mbedtls_md_hmac_update(&md, ct, BENCH_CHUNK_LEN);
-            if (rc == 0) rc = mbedtls_md_hmac_finish(&md, tag);
+            bool r = psa_bench_ctr(key_ctr, pt, BENCH_CHUNK_LEN, (uint8_t)i, ct) &&
+                     psa_bench_hmac(key_hmac, aad, sizeof(aad), ct, BENCH_CHUNK_LEN, tag);
             uint32_t c1 = esp_cpu_get_cycle_count();
-            if (rc != 0) ok = false;
+            if (!r) ok = false;
             if (i >= BENCH_WARMUP) samples[i - BENCH_WARMUP] = c1 - c0;
             s_sink ^= tag[i & 31U];
         }
-        mbedtls_md_free(&md);
-        mbedtls_aes_free(&aes);
+        if (key_ctr != PSA_KEY_ID_NULL) psa_destroy_key(key_ctr);
+        if (key_hmac != PSA_KEY_ID_NULL) psa_destroy_key(key_hmac);
         bench_stat_t st = summarize_samples(samples, BENCH_ITERS, cpu_mhz);
         print_row("AES-CTR+HMAC-SHA256 1446B (reuse)", "SRAM", BENCH_CHUNK_LEN, &st, ok ? "OK" : "FAIL");
         vTaskDelay(1);
     }
 
-    /* 5. HW AES-128-CTR + HMAC-SHA256 Encrypt-then-MAC (per-pkt init) */
+    /* 5. AES-128-CTR + HMAC-SHA256 Encrypt-then-MAC (per-packet keys) */
     {
-        const mbedtls_md_info_t *md_info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-        bool ok = (md_info != NULL);
+        bool ok = base_ok;
         for (uint32_t i = 0; i < BENCH_WARMUP + BENCH_ITERS; i++) {
-            size_t nc_off = 0;
-            uint8_t nonce_ctr[16] = { 0 };
-            uint8_t stream_blk[16] = { 0 };
-            nonce_ctr[15] = (uint8_t)i;
-            mbedtls_aes_context aes;
-            mbedtls_md_context_t md;
+            psa_key_id_t key_ctr = PSA_KEY_ID_NULL, key_hmac = PSA_KEY_ID_NULL;
             uint32_t c0 = esp_cpu_get_cycle_count();
-            mbedtls_aes_init(&aes);
-            int rc = mbedtls_aes_setkey_enc(&aes, key16, 128);
-            if (rc == 0) {
-                rc = mbedtls_aes_crypt_ctr(&aes, BENCH_CHUNK_LEN, &nc_off,
-                                           nonce_ctr, stream_blk, pt, ct);
-            }
-            mbedtls_aes_free(&aes);
-            mbedtls_md_init(&md);
-            if (rc == 0) rc = mbedtls_md_setup(&md, md_info, 1);
-            if (rc == 0) rc = mbedtls_md_hmac_starts(&md, hmac_key, sizeof(hmac_key));
-            if (rc == 0) rc = mbedtls_md_hmac_update(&md, aad, sizeof(aad));
-            if (rc == 0) rc = mbedtls_md_hmac_update(&md, ct, BENCH_CHUNK_LEN);
-            if (rc == 0) rc = mbedtls_md_hmac_finish(&md, tag);
-            mbedtls_md_free(&md);
+            bool r = (psa_bench_import_key(PSA_KEY_TYPE_AES, 128, PSA_KEY_USAGE_ENCRYPT,
+                                           PSA_ALG_CTR, key16, sizeof(key16), &key_ctr) == PSA_SUCCESS) &&
+                     (psa_bench_import_key(PSA_KEY_TYPE_HMAC, 256, PSA_KEY_USAGE_SIGN_MESSAGE,
+                                           hmac_alg, hmac_key, sizeof(hmac_key), &key_hmac) == PSA_SUCCESS) &&
+                     psa_bench_ctr(key_ctr, pt, BENCH_CHUNK_LEN, (uint8_t)i, ct) &&
+                     psa_bench_hmac(key_hmac, aad, sizeof(aad), ct, BENCH_CHUNK_LEN, tag);
+            if (key_ctr != PSA_KEY_ID_NULL) psa_destroy_key(key_ctr);
+            if (key_hmac != PSA_KEY_ID_NULL) psa_destroy_key(key_hmac);
             uint32_t c1 = esp_cpu_get_cycle_count();
-            if (rc != 0) ok = false;
+            if (!r) ok = false;
             if (i >= BENCH_WARMUP) samples[i - BENCH_WARMUP] = c1 - c0;
             s_sink ^= tag[i & 31U];
         }
@@ -370,58 +389,47 @@ static void bench_crypto_suite(uint32_t cpu_mhz, uint32_t *samples) {
         vTaskDelay(1);
     }
 
-    /* 6. AES-128-GCM (reused context: HW AES + SW GHASH on S3/C6) */
+    /* 6. AES-128-GCM (key imported once, one-shot AEAD per packet) */
     {
-        mbedtls_gcm_context gcm;
-        mbedtls_gcm_init(&gcm);
-        bool ok = (mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key16, 128) == 0);
+        psa_key_id_t key_gcm = PSA_KEY_ID_NULL;
+        bool ok = base_ok &&
+                  (psa_bench_import_key(PSA_KEY_TYPE_AES, 128, PSA_KEY_USAGE_ENCRYPT,
+                                        PSA_ALG_GCM, key16, sizeof(key16), &key_gcm) == PSA_SUCCESS);
         for (uint32_t i = 0; i < BENCH_WARMUP + BENCH_ITERS; i++) {
-            uint8_t iv[12] = { 0 };
-            iv[11] = (uint8_t)i;
+            size_t out_len = 0;
             uint32_t c0 = esp_cpu_get_cycle_count();
-            int rc = mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT,
-                                               BENCH_CHUNK_LEN,
-                                               iv, sizeof(iv),
-                                               aad, sizeof(aad),
-                                               pt, ct,
-                                               16U, tag);
+            bool r = psa_bench_gcm(key_gcm, (uint8_t)i, aad, sizeof(aad),
+                                   pt, BENCH_CHUNK_LEN, ct, sizeof(ct), &out_len);
             uint32_t c1 = esp_cpu_get_cycle_count();
-            if (rc != 0) ok = false;
+            if (!r) ok = false;
             if (i >= BENCH_WARMUP) samples[i - BENCH_WARMUP] = c1 - c0;
-            s_sink ^= tag[i & 15U];
+            s_sink ^= ct[BENCH_CHUNK_LEN + (i & 15U)];
         }
-        mbedtls_gcm_free(&gcm);
+        if (key_gcm != PSA_KEY_ID_NULL) psa_destroy_key(key_gcm);
         bench_stat_t st = summarize_samples(samples, BENCH_ITERS, cpu_mhz);
-        print_row("AES-128-GCM 1446B (reused)", "SRAM", BENCH_CHUNK_LEN, &st, ok ? "OK" : "FAIL");
+        print_row("AES-128-GCM 1446B (PSA reuse)", "SRAM", BENCH_CHUNK_LEN, &st, ok ? "OK" : "FAIL");
         vTaskDelay(1);
     }
 
-    /* 7. AES-128-GCM (per-pkt init/setkey/free) */
+    /* 7. AES-128-GCM (per-packet key import + destroy) */
     {
-        bool ok = true;
+        bool ok = base_ok;
         for (uint32_t i = 0; i < BENCH_WARMUP + BENCH_ITERS; i++) {
-            uint8_t iv[12] = { 0 };
-            iv[11] = (uint8_t)i;
-            mbedtls_gcm_context gcm;
+            psa_key_id_t key_gcm = PSA_KEY_ID_NULL;
+            size_t out_len = 0;
             uint32_t c0 = esp_cpu_get_cycle_count();
-            mbedtls_gcm_init(&gcm);
-            int rc = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key16, 128);
-            if (rc == 0) {
-                rc = mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT,
-                                               BENCH_CHUNK_LEN,
-                                               iv, sizeof(iv),
-                                               aad, sizeof(aad),
-                                               pt, ct,
-                                               16U, tag);
-            }
-            mbedtls_gcm_free(&gcm);
+            bool r = (psa_bench_import_key(PSA_KEY_TYPE_AES, 128, PSA_KEY_USAGE_ENCRYPT,
+                                           PSA_ALG_GCM, key16, sizeof(key16), &key_gcm) == PSA_SUCCESS) &&
+                     psa_bench_gcm(key_gcm, (uint8_t)i, aad, sizeof(aad),
+                                   pt, BENCH_CHUNK_LEN, ct, sizeof(ct), &out_len);
+            if (key_gcm != PSA_KEY_ID_NULL) psa_destroy_key(key_gcm);
             uint32_t c1 = esp_cpu_get_cycle_count();
-            if (rc != 0) ok = false;
+            if (!r) ok = false;
             if (i >= BENCH_WARMUP) samples[i - BENCH_WARMUP] = c1 - c0;
-            s_sink ^= tag[i & 15U];
+            s_sink ^= ct[BENCH_CHUNK_LEN + (i & 15U)];
         }
         bench_stat_t st = summarize_samples(samples, BENCH_ITERS, cpu_mhz);
-        print_row("AES-128-GCM 1446B (per-pkt)", "SRAM", BENCH_CHUNK_LEN, &st, ok ? "OK" : "FAIL");
+        print_row("AES-128-GCM 1446B (PSA per-pkt)", "SRAM", BENCH_CHUNK_LEN, &st, ok ? "OK" : "FAIL");
         vTaskDelay(1);
     }
 
@@ -439,7 +447,6 @@ static void bench_crypto_suite(uint32_t cpu_mhz, uint32_t *samples) {
         vTaskDelay(1);
     }
 }
-
 
 #define ST_CANARY_LEN  16U
 #define ST_CANARY_PRE  0xA5U

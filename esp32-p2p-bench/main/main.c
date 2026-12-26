@@ -82,7 +82,7 @@ static const char *sec_chan_str(wifi_second_chan_t sec) {
 }
 
 static const char *bw_str(wifi_bandwidth_t bw) {
-    return (bw == WIFI_BW_HT40) ? "HT40" : "HT20";
+    return (bw == WIFI_BW40) ? "HT40" : "HT20";
 }
 #endif
 
@@ -462,7 +462,7 @@ static void wifi_init_common(void) {
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     /* Exclude 11AX on C6/C5 so 2.4GHz HT40 (150 Mbps) is permitted */
     ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N));
-    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT40));
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW40));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_cfg));
 #else
 #if !CONFIG_BENCH_MODE_RAW_L2
@@ -482,7 +482,7 @@ static void wifi_init_common(void) {
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     /* Exclude 11AX on C6/C5 so 2.4GHz HT40 (150 Mbps) is permitted */
     ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N));
-    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40));
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
 #endif
 #endif
@@ -501,7 +501,7 @@ static void wifi_init_common(void) {
     raw_l2_apply_fix_rate("wifi_start");
 #endif
 #if CONFIG_BENCH_MODE_ESPNOW
-    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40));
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40));
     ESP_ERROR_CHECK(esp_wifi_set_channel(FAST_ESPNOW_RENDEZVOUS_CH, WIFI_SECOND_CHAN_BELOW));
 #elif CONFIG_BENCH_ROLE_AP
     wifi_second_chan_t sec = (BENCH_CHANNEL >= 8) ? WIFI_SECOND_CHAN_BELOW : WIFI_SECOND_CHAN_ABOVE;
@@ -511,7 +511,7 @@ static void wifi_init_common(void) {
                  BENCH_CHANNEL, sec_chan_str(sec), esp_err_to_name(ch_err));
     }
     uint8_t proto = 0, pri = 0;
-    wifi_bandwidth_t bw = WIFI_BW_HT20;
+    wifi_bandwidth_t bw = WIFI_BW20;
     wifi_second_chan_t cur_sec = WIFI_SECOND_CHAN_NONE;
     esp_wifi_get_protocol(WIFI_IF_AP, &proto);
     esp_wifi_get_bandwidth(WIFI_IF_AP, &bw);
@@ -520,7 +520,7 @@ static void wifi_init_common(void) {
              BENCH_SSID, (unsigned)pri, sec_chan_str(cur_sec), bw_str(bw), (unsigned)proto);
 #else
     uint8_t proto = 0;
-    wifi_bandwidth_t bw = WIFI_BW_HT20;
+    wifi_bandwidth_t bw = WIFI_BW20;
     esp_wifi_get_protocol(WIFI_IF_STA, &proto);
     esp_wifi_get_bandwidth(WIFI_IF_STA, &bw);
     ESP_LOGI(TAG, "STA ready: target_ssid=%s ch=%d bw=%s proto=0x%02x (11b/g/n, 11ax disabled)",
@@ -716,7 +716,7 @@ static void raw_tx_task(void *arg) {
                     tx_log_secs++;
                     uint8_t ch = 0;
                     wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
-                    wifi_bandwidth_t bw = WIFI_BW_HT20;
+                    wifi_bandwidth_t bw = WIFI_BW20;
                     esp_wifi_get_channel(&ch, &sec);
                     esp_wifi_get_bandwidth(RAW_L2_IFX, &bw);
                     ESP_LOGI(TAG, "TX: %.2f Mbps | %lu pkt/s | nomem: %lu sleep: %lu err: %lu | ch: %u(%s) bw: %s",
@@ -817,7 +817,7 @@ static void stats_task(void *arg) {
         bool has_rssi = (esp_wifi_sta_get_rssi(&rssi) == ESP_OK);
         wifi_phy_mode_t pm = WIFI_PHY_MODE_HT20;
         const char *pm_s = (esp_wifi_sta_get_negotiated_phymode(&pm) == ESP_OK) ? phymode_str(pm) : "NONE";
-        wifi_bandwidth_t bw = WIFI_BW_HT20;
+        wifi_bandwidth_t bw = WIFI_BW20;
         esp_wifi_get_bandwidth(WIFI_IF_STA, &bw);
         ESP_LOGI(TAG, "RX: %.2f Mbps (avg %.2f) | %lu pkt/s | drops: %lu | rssi: %d dBm | ch: %u(%s) bw: %s phy: %s",
                  mbps, avg_mbps, (unsigned long)pps, (unsigned long)drops,

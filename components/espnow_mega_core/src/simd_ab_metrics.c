@@ -218,6 +218,9 @@ typedef struct {
     bool    stk_valid;
     char    stk_name[SIMD_AB_TASK_NAME_LEN];
     uint32_t stk_bytes;
+    bool    wifi_valid;
+    float   wifi_pct;
+    uint32_t wifi_stk_bytes;
     uint8_t ntop;
     simd_ab_top_task_t top[SIMD_AB_TOP_TASKS];
 } simd_ab_task_snap_t;
@@ -343,6 +346,11 @@ static void sample_task_deltas(uint32_t d_total) {
             continue;
         }
         float pct = clamp_pct((100.0f * (float)delta) / (float)d_total);
+        if (strncmp(name, "wifi", 4) == 0) {
+            s_task_snap.wifi_valid = true;
+            s_task_snap.wifi_pct = pct;
+            s_task_snap.wifi_stk_bytes = (uint32_t)s_task_buf[i].usStackHighWaterMark;
+        }
         if (pct >= SIMD_AB_TASK_MIN_PCT) {
             task_insert_top(name, pct);
         }
@@ -372,11 +380,16 @@ static int simd_ab_format_task_line(char *buf, size_t buf_len, const char *role)
         }
         pos += (size_t)wrote;
     }
-    char stk[40];
+    char stk[80];
     stk[0] = '\0';
     if (s_task_snap.stk_valid) {
         snprintf(stk, sizeof(stk), " | stk=%.15s:%luB",
                  s_task_snap.stk_name, (unsigned long)s_task_snap.stk_bytes);
+    }
+    if (s_task_snap.wifi_valid) {
+        size_t sl = strlen(stk);
+        snprintf(stk + sl, sizeof(stk) - sl, " | wifi=%.1f%%/%luB",
+                 (double)s_task_snap.wifi_pct, (unsigned long)s_task_snap.wifi_stk_bytes);
     }
     uint32_t free_k = (uint32_t)(esp_get_free_heap_size() / 1024U);
     uint32_t min_k  = (uint32_t)(esp_get_minimum_free_heap_size() / 1024U);

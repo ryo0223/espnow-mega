@@ -1,0 +1,5 @@
+CONFIG_REPRO_ROLE_RX=y
+CONFIG_REPRO_PEER_MAC="90:70:69:10:c9:d4"
+CONFIG_REPRO_RX_HEAVY=y
+# Lock-free RX ring (no critical section / no xTaskNotifyGive per packet)
+# CONFIG_REPRO_RX_CRITICAL is not set

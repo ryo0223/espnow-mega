@@ -40,11 +40,19 @@ if(CONFIG_ESPNOW_MEGA_SIMD AND NOT CONFIG_ESPNOW_MEGA_SIMD_FORCE_C)
     endif()
 endif()
 
+set(MEGA_CORE_PRIV_REQUIRES
+    log nvs_flash hal bootloader_support efuse mbedtls esp_timer
+    esp_driver_gpio esp_driver_usb_serial_jtag esp_driver_tsens
+)
+if(IDF_VERSION_MAJOR GREATER_EQUAL 6)
+    list(APPEND MEGA_CORE_PRIV_REQUIRES esp_hal_usb)
+endif()
+
 idf_component_register(
     SRCS ${MEGA_CORE_SRCS}
     INCLUDE_DIRS "include"
     REQUIRES esp_wifi app_update esp_partition
-    PRIV_REQUIRES log nvs_flash hal mbedtls esp_timer esp_driver_gpio esp_driver_usb_serial_jtag esp_driver_tsens
+    PRIV_REQUIRES ${MEGA_CORE_PRIV_REQUIRES}
 )
 
 if(MEGA_VEC_ARCH_DEFS)
