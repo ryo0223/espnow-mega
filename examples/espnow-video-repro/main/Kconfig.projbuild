@@ -131,6 +131,17 @@ menu "ESP-NOW video stall repro"
             (schan=1, nchan=13, max_tx_power=20, MANUAL policy) and
             esp_wifi_set_max_tx_power(78), matching espnow-live-video.
 
+    config REPRO_TX_GLOBAL_LOCK_WA
+        bool "Wrap esp_now_send() in g_wifi_global_lock recursive mutex (ESP-IDF #19405 WA)"
+        depends on REPRO_ROLE_TX
+        default n
+        help
+            Wraps esp_now_send() in send_paced() with the Wi-Fi global recursive
+            mutex (g_wifi_global_lock) to work around the unprotected
+            STAILQ_INSERT_TAIL(&s_tx_cacheq, ...) race in
+            ieee80211_post_hmac_tx() (espressif/esp-idf#19405 / IDFGH-18668).
+            Active only on ESP-IDF >= 6; compiled out on ESP-IDF 5.4.x.
+
     config REPRO_TX_CAMERA
         bool "Capture frames from XIAO ESP32-S3 Sense OV3660 camera"
         depends on REPRO_ROLE_TX

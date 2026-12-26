@@ -29,6 +29,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "nvs_flash.h"
 #if CONFIG_REPRO_WIFI_JP_CAL
 #include "esp_wifi_default.h"
@@ -51,6 +52,10 @@
 
 static const char *TAG = "repro";
 static uint8_t s_peer_mac[6];
+
+#if CONFIG_REPRO_TX_GLOBAL_LOCK_WA && (ESP_IDF_VERSION_MAJOR >= 6)
+extern void *g_wifi_global_lock;
+#endif
 
 #ifdef CONFIG_REPRO_HT40
 #define REPRO_HT40_ON 1
@@ -291,7 +296,18 @@ static bool send_paced(const uint8_t *buf, size_t len, int64_t deadline_us,
         if (esp_timer_get_time() > deadline_us) return false;
         int cur = atomic_fetch_add_explicit(&s_inflight, 1, memory_order_seq_cst) + 1;
         update_u32_max(&s_inflight_max, (uint32_t)cur);
+#if CONFIG_REPRO_TX_GLOBAL_LOCK_WA && (ESP_IDF_VERSION_MAJOR >= 6)
+        SemaphoreHandle_t lock = (SemaphoreHandle_t)g_wifi_global_lock;
+        if (lock != NULL) {
+            xSemaphoreTakeRecursive(lock, portMAX_DELAY);
+        }
         esp_err_t err = esp_now_send(s_peer_mac, buf, len);
+        if (lock != NULL) {
+            xSemaphoreGiveRecursive(lock);
+        }
+#else
+        esp_err_t err = esp_now_send(s_peer_mac, buf, len);
+#endif
         if (err == ESP_OK) {
             s_sent++;
 #if CONFIG_REPRO_TX_PACE_US > 0
@@ -621,6 +637,14 @@ static void tx_task(void *arg) {
 
 void app_main(void) {
     init_wifi_and_espnow();
+#if CONFIG_REPRO_TX_GLOBAL_LOCK_WA && (ESP_IDF_VERSION_MAJOR >= 6)
+    ESP_LOGI(TAG, "TX g_wifi_global_lock WA: enabled (lock=%p)", g_wifi_global_lock);
+#elif CONFIG_REPRO_TX_GLOBAL_LOCK_WA
+    ESP_LOGI(TAG, "TX g_wifi_global_lock WA: configured but inactive on IDF %d.%d (requires IDF >= 6)",
+             ESP_IDF_VERSION_MAJOR, ESP_IDF_VERSION_MINOR);
+#else
+    ESP_LOGI(TAG, "TX g_wifi_global_lock WA: disabled");
+#endif
     ESP_ERROR_CHECK(esp_now_register_send_cb(repro_send_cb));
 #if CONFIG_REPRO_TX_CAMERA
     s_cam_cap_q = xQueueCreate(1, sizeof(camera_fb_t *));

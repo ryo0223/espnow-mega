@@ -21,6 +21,7 @@
 #include "esp_timer.h"
 #include "esp_app_format.h"
 #include "esp_wifi.h"
+#include "espnow_mega_send.h"
 #include "psa/crypto.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -402,7 +403,7 @@ void ota_mgr_rx_on_packet(ota_mgr_rx_state_t *st,
             uint8_t pwire[sizeof(prog) + ESPNOW_OTA_AUTH_TRAILER_LEN];
             size_t plen = ota_mgr_sign_ack_nonce(begin_nonce, &prog, pwire, sizeof(pwire));
             if (plen > 0U) {
-                (void)esp_now_send(peer_mac, pwire, plen);
+                (void)espnow_mega_send(peer_mac, pwire, plen);
             }
         }
         /*
@@ -747,7 +748,7 @@ static esp_err_t send_slot_wire(ota_mgr_tx_state_t *st, espnow_ota_tx_slot_t *sl
     size_t wire_len = offsetof(espnow_ota_data_pkt_t, payload) + slot->payload_len;
 
     for (int tries = 0; tries < 10; tries++) {
-        esp_err_t serr = esp_now_send(st->peer_mac, (const uint8_t *)&s_tx_pkt, wire_len);
+        esp_err_t serr = espnow_mega_send(st->peer_mac, (const uint8_t *)&s_tx_pkt, wire_len);
         if (serr == ESP_OK) {
             slot->last_tx_us = esp_timer_get_time();
             return ESP_OK;
@@ -858,7 +859,7 @@ esp_err_t ota_mgr_tx_begin_ex(ota_mgr_tx_state_t *st,
                 ESP_LOGW(TAG, "OTA BEGIN: no ACK after %" PRIu32 " attempts -> 6 Mbps ctrl fallback (%s)",
                          retry.attempts, esp_err_to_name(rerr));
             }
-            esp_err_t serr = esp_now_send(peer_mac, begin_wire, begin_len);
+            esp_err_t serr = espnow_mega_send(peer_mac, begin_wire, begin_len);
             if (serr == ESP_ERR_ESPNOW_NO_MEM) {
                 int64_t nomem_now = esp_timer_get_time();
                 if (t_nomem_log == 0 || nomem_now - t_nomem_log >= 1000000) {
@@ -1141,7 +1142,7 @@ esp_err_t ota_mgr_tx_commit(ota_mgr_tx_state_t *st) {
             break;
         }
         if (espnow_ota_ctrl_retry_should_tx(&retry, now_us)) {
-            esp_err_t serr = esp_now_send(st->peer_mac, commit_wire, commit_len);
+            esp_err_t serr = espnow_mega_send(st->peer_mac, commit_wire, commit_len);
             if (serr == ESP_ERR_ESPNOW_NO_MEM) {
                 vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
@@ -1195,7 +1196,7 @@ void ota_mgr_tx_abort(ota_mgr_tx_state_t *st) {
                                                  st->auth_nonce);
             if (slen > 0U) abort_len = slen;
         }
-        esp_now_send(st->peer_mac, abort_wire, abort_len);
+        espnow_mega_send(st->peer_mac, abort_wire, abort_len);
         st->active = false;
     }
     tx_cleanup_window(st);

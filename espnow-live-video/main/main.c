@@ -37,6 +37,7 @@
 #include "async_log.h"
 #include "ota_mgr.h"
 #include "ota_service.h"
+#include "espnow_mega_send.h"
 #include "rx_fb_trig.h"
 #include "simd_ab_metrics.h"
 #include "vid_flash_rec.h" /* Optional (CONFIG_VIDEO_FLASH_REC=n by default); removal guide in vid_flash_rec.h */
@@ -1142,7 +1143,7 @@ static void vid_tx_rcfg_worker_task(void *arg) {
             atomic_store_explicit(&s_vid_rcfg_tx_pause, true, memory_order_release);
             vTaskDelay(pdMS_TO_TICKS(25));
             add_or_update_peer(src_mac, vid_tx_current_channel(), WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
-            esp_now_send(src_mac, ack_wire, ack_len);
+            espnow_mega_send(src_mac, ack_wire, ack_len);
             vTaskDelay(pdMS_TO_TICKS(25));
             if (!will_reboot && !will_sleep_now) {
                 atomic_store_explicit(&s_vid_rcfg_tx_pause, false, memory_order_release);
@@ -1207,7 +1208,7 @@ static esp_err_t vid_tx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
         portENTER_CRITICAL(&s_vid_rcfg_mux);
         s_vid_tx_rcfg_got_ack = false;
         portEXIT_CRITICAL(&s_vid_rcfg_mux);
-        (void)esp_now_send(C6_RX_MAC, wire, wire_len);
+        (void)espnow_mega_send(C6_RX_MAC, wire, wire_len);
         for (int w = 0; w < 25; w++) {
             vTaskDelay(pdMS_TO_TICKS(10));
             portENTER_CRITICAL(&s_vid_rcfg_mux);
@@ -1229,7 +1230,7 @@ static esp_err_t vid_tx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
             portENTER_CRITICAL(&s_vid_rcfg_mux);
             s_vid_tx_rcfg_got_ack = false;
             portEXIT_CRITICAL(&s_vid_rcfg_mux);
-            (void)esp_now_send(C6_RX_MAC, wire, wire_len);
+            (void)espnow_mega_send(C6_RX_MAC, wire, wire_len);
             for (int w = 0; w < 25; w++) {
                 vTaskDelay(pdMS_TO_TICKS(10));
                 portENTER_CRITICAL(&s_vid_rcfg_mux);
@@ -1401,7 +1402,7 @@ static uint32_t compute_adaptive_pace_us(int rung, float per_pct) {
 }
 
 static void vid_clamp_tx_watermarks(int *high_wm, int *low_wm) {
-#if ESP_IDF_VERSION_MAJOR >= 6 && CONFIG_IDF_TARGET_ESP32S3
+#if ESP_IDF_VERSION_MAJOR >= 6 && CONFIG_IDF_TARGET_ESP32S3 && (!defined(CONFIG_ESPNOW_MEGA_WIFI_GLOBAL_LOCK_WA) || !CONFIG_ESPNOW_MEGA_WIFI_GLOBAL_LOCK_WA)
     /* ESP-IDF 6.1.1 Wi-Fi FW (5bb751d) on ESP32-S3 with Octal PSRAM deadlocks
      * TX completion callbacks when >=~18-20 ESP-NOW frames are simultaneously
      * in flight. Clamping high_wm <= 6 eliminated the freeze over 60s soak. */
@@ -1454,9 +1455,9 @@ static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
         atomic_fetch_add_explicit(&s_inflight, 1, memory_order_acq_rel);
 #if CONFIG_VIDEO_TX_BROADCAST || CONFIG_VIDEO_BCAST_MULTI_RX
         const uint8_t *dst_mac = vid_bcast_tx_path() ? VID_BCAST_MAC : C6_RX_MAC;
-        esp_err_t err = esp_now_send(dst_mac, pkt, pkt_len);
+        esp_err_t err = espnow_mega_send(dst_mac, pkt, pkt_len);
 #else
-        esp_err_t err = esp_now_send(C6_RX_MAC, pkt, pkt_len);
+        esp_err_t err = espnow_mega_send(C6_RX_MAC, pkt, pkt_len);
 #endif
         if (err == ESP_OK) {
             break;
@@ -1504,7 +1505,7 @@ static void vid_tx_send_bcast_beacon(uint8_t cur_ch, wifi_bandwidth_t cur_bw, wi
     if (wlen == 0U) return;
     /* Keep s_inflight balanced with tx_send_cb() */
     atomic_fetch_add_explicit(&s_inflight, 1, memory_order_acq_rel);
-    if (esp_now_send(VID_BCAST_MAC, wire, wlen) != ESP_OK) {
+    if (espnow_mega_send(VID_BCAST_MAC, wire, wlen) != ESP_OK) {
         atomic_fetch_sub_explicit(&s_inflight, 1, memory_order_acq_rel);
     }
 }
@@ -1844,7 +1845,7 @@ static void camera_tx_task(void *arg) {
                 if (!s_tx_got_ack && !ota_service_is_busy() &&
                     !atomic_load_explicit(&s_vid_rcfg_tx_pause, memory_order_acquire)) {
                     atomic_fetch_add_explicit(&s_inflight, 1, memory_order_acq_rel);
-                    if (esp_now_send(C6_RX_MAC, (const uint8_t *)&hello, sizeof(hello)) != ESP_OK) {
+                    if (espnow_mega_send(C6_RX_MAC, (const uint8_t *)&hello, sizeof(hello)) != ESP_OK) {
                         atomic_fetch_sub_explicit(&s_inflight, 1, memory_order_acq_rel);
                     }
                 }
@@ -2472,7 +2473,7 @@ static void camera_tx_task(void *arg) {
                     if (peer_ok) {
                         for (int rep = 0; rep < 3; rep++) {
                             atomic_fetch_add_explicit(&s_inflight, 1, memory_order_acq_rel);
-                            if (esp_now_send(C6_RX_MAC, (const uint8_t *)&sw, sizeof(sw)) != ESP_OK) {
+                            if (espnow_mega_send(C6_RX_MAC, (const uint8_t *)&sw, sizeof(sw)) != ESP_OK) {
                                 atomic_fetch_sub_explicit(&s_inflight, 1, memory_order_acq_rel);
                             }
                             vTaskDelay(pdMS_TO_TICKS(10));
@@ -2652,7 +2653,7 @@ static void camera_tx_task(void *arg) {
                         .rung = (uint8_t)prev_rung, .fec_m = fec_st.fec_m,
                     };
                     atomic_fetch_add_explicit(&s_inflight, 1, memory_order_acq_rel);
-                    if (esp_now_send(C6_RX_MAC, (const uint8_t *)&diag, sizeof(diag)) != ESP_OK) {
+                    if (espnow_mega_send(C6_RX_MAC, (const uint8_t *)&diag, sizeof(diag)) != ESP_OK) {
                         atomic_fetch_sub_explicit(&s_inflight, 1, memory_order_acq_rel);
                     }
                 }
@@ -3271,7 +3272,7 @@ static esp_err_t vid_rx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
         s_rx_rcfg_got_ack = false;
         portEXIT_CRITICAL(&s_rx_rcfg_mux);
 
-        (void)esp_now_send(dst_mac, wire, wire_len);
+        (void)espnow_mega_send(dst_mac, wire, wire_len);
         for (int w = 0; w < 20; w++) {
             vTaskDelay(pdMS_TO_TICKS(10));
             portENTER_CRITICAL(&s_rx_rcfg_mux);
@@ -3296,7 +3297,7 @@ static esp_err_t vid_rx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
                 portENTER_CRITICAL(&s_rx_rcfg_mux);
                 s_rx_rcfg_got_ack = false;
                 portEXIT_CRITICAL(&s_rx_rcfg_mux);
-                (void)esp_now_send(dst_mac, wire, wire_len);
+                (void)espnow_mega_send(dst_mac, wire, wire_len);
                 for (int w = 0; w < 20; w++) {
                     vTaskDelay(pdMS_TO_TICKS(10));
                     portENTER_CRITICAL(&s_rx_rcfg_mux);
@@ -3926,8 +3927,12 @@ static void usb_video_tx_task(void *arg) {
             if (vid_flash_rec_is_recording()) {
                 vid_flash_rec_append_frame(&hdr, sizeof(hdr), buf, flen);
             } else if (!vid_flash_rec_owns_usb()) {
+                bool attempted = false;
                 bool usb_ok = false;
-                if (usb_serial_jtag_is_connected() && esp_timer_get_time() >= usb_tx_backoff_until_us) {
+                if (!usb_serial_jtag_is_connected()) {
+                    usb_tx_backoff_until_us = 0;
+                } else if (esp_timer_get_time() >= usb_tx_backoff_until_us) {
+                    attempted = true;
                     int hw = usb_serial_jtag_write_bytes((const char *)&hdr, sizeof(hdr), pdMS_TO_TICKS(5));
                     if (hw == (int)sizeof(hdr)) {
                         size_t sent = 0;
@@ -3945,7 +3950,7 @@ static void usb_video_tx_task(void *arg) {
                         if (sent < flen) usb_ok = false;
                     }
                 }
-                if (!usb_ok) {
+                if (attempted && !usb_ok) {
                     usb_tx_backoff_until_us = esp_timer_get_time() + 250000LL;
                 }
             }
@@ -4199,7 +4204,7 @@ static void rx_ctrl_task(void *arg) {
                 .agreed_bw     = s_agreed_bw,
             };
             memcpy(ack.ch_scores, s_local_scores, sizeof(s_local_scores));
-            esp_now_send(s_peer_mac, (const uint8_t *)&ack, sizeof(ack));
+            espnow_mega_send(s_peer_mac, (const uint8_t *)&ack, sizeof(ack));
             vTaskDelay(pdMS_TO_TICKS(35));
 
             /* Keep RX in HT40 mode on HT40-capable targets with valid JP secondary channel so it decodes both HT20 and runtime-upgraded HT40 frames */
@@ -4294,7 +4299,7 @@ static void rx_ctrl_task(void *arg) {
                         : remote_cfg_encode_ack(awire, sizeof(awire), &rack);
                     if (alen > 0U) {
                         add_or_update_peer(rsrc, vid_rx_ota_get_channel(), WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
-                        (void)esp_now_send(rsrc, awire, alen);
+                        (void)espnow_mega_send(rsrc, awire, alen);
                         vTaskDelay(pdMS_TO_TICKS(25));
                     }
                     if (will_reboot && rst == REMOTE_CFG_STATUS_OK) {
@@ -4453,10 +4458,10 @@ static void rx_ctrl_task(void *arg) {
                 /* Passive broadcast RX: zero RF transmission (FPS updated above) */
                 (void)fb;
             } else {
-                esp_now_send(s_peer_mac, (const uint8_t *)&fb, sizeof(fb));
+                espnow_mega_send(s_peer_mac, (const uint8_t *)&fb, sizeof(fb));
             }
 #else
-            esp_now_send(s_peer_mac, (const uint8_t *)&fb, sizeof(fb));
+            espnow_mega_send(s_peer_mac, (const uint8_t *)&fb, sizeof(fb));
 #endif
             static uint32_t s_rx_hw_cnt = 0;
             if ((++s_rx_hw_cnt & 3U) == 0) hw_debug_stats_dump(TAG, "VID_RX");
@@ -4524,7 +4529,7 @@ static void rx_ctrl_task(void *arg) {
                     slen = bcast_rx_stats_encode(swire, sizeof(swire), &cur_st);
                 }
                 if (slen > 0U) {
-                    (void)esp_now_send(VID_RX_BCAST_MAC, swire, slen);
+                    (void)espnow_mega_send(VID_RX_BCAST_MAC, swire, slen);
                 }
                 last_bstats_tx_us = now;
             }
@@ -4547,6 +4552,8 @@ void video_app_main(void) {
              vid_bcast_mode_name(vid_bcast_multi_active()),
              vid_bcast_multi_active() ? "open-loop multi-RX broadcast" : "unicast 1:1 handshake");
     ESP_ERROR_CHECK(esp_now_init());
+    ESP_LOGI(TAG, "ESP-NOW #19405/#19783 WA: g_wifi_global_lock active=%d lock=%p",
+             (int)espnow_mega_send_global_lock_active(), espnow_mega_send_lock_ptr());
 
 #if CONFIG_VIDEO_ROLE_TX
     /* Boot health confirmation is deferred until init_xiao_s3_camera() succeeds in camera_tx_task() */

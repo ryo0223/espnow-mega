@@ -14,6 +14,7 @@ set(MEGA_CORE_SRCS
     "src/ota_proto.c"
     "src/ota_mgr.c"
     "src/ota_service.c"
+    "src/espnow_mega_send.c"
     "src/mega_auth.c"
     "src/bcast_beacon.c"
     "src/bcast_adapt.c"

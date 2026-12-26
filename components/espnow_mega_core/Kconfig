@@ -76,4 +76,18 @@ menu "ESP-NOW Mega Core"
             FreeRTOS CPU utilization, chip temperature, and FEC encode/decode
             cumulative/average execution time. Safe on both ESP32-S3 and ESP32-C6.
 
+    config ESPNOW_MEGA_WIFI_GLOBAL_LOCK_WA
+        bool "Serialize esp_now_send() with g_wifi_global_lock (ESP-IDF #19405/#19783 WA)"
+        depends on SOC_WIFI_SUPPORTED
+        default y
+        help
+            libnet80211.a's ieee80211_post_hmac_tx() inserts into s_tx_cacheq
+            without holding g_wifi_global_lock (confirmed via disassembly in
+            ESP-IDF v5.4.5 and v6.1.1; see espressif/esp-idf#19405 and #19783).
+            Wrapping every esp_now_send() call in the recursive
+            g_wifi_global_lock mutex eliminates the dual-core ESP32-S3 permanent
+            TX callback freeze. Note that ALL esp_now_send() callers in the
+            application must use espnow_mega_send() to avoid AB-BA lock-order
+            inversion between g_wifi_global_lock and g_espnow_lock.
+
 endmenu

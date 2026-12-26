@@ -40,6 +40,7 @@
 #include "fec_rs2.h"
 #include "ota_mgr.h"
 #include "ota_service.h"
+#include "espnow_mega_send.h"
 #include "vid_pacing.h"
 #include "chan_select.h"
 #include "rate_ctrl.h"
@@ -422,7 +423,7 @@ static void still_tx_service_rcfg(void) {
         : remote_cfg_encode_ack(awire, sizeof(awire), &ack);
     if (alen > 0U) {
         add_or_update_peer(rsrc, still_current_channel(), WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
-        (void)esp_now_send(rsrc, awire, alen);
+        (void)espnow_mega_send(rsrc, awire, alen);
         vTaskDelay(pdMS_TO_TICKS(25));
         still_tx_ota_restore_peer_rate();
     }
@@ -479,7 +480,7 @@ static esp_err_t still_tx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
         portENTER_CRITICAL(&s_still_tx_rcfg_mux);
         s_still_tx_rcfg_got_ack = false;
         portEXIT_CRITICAL(&s_still_tx_rcfg_mux);
-        (void)esp_now_send(s_rx_mac, wire, wire_len);
+        (void)espnow_mega_send(s_rx_mac, wire, wire_len);
         for (int w = 0; w < 25; w++) {
             vTaskDelay(pdMS_TO_TICKS(10));
             portENTER_CRITICAL(&s_still_tx_rcfg_mux);
@@ -500,7 +501,7 @@ static esp_err_t still_tx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
             portENTER_CRITICAL(&s_still_tx_rcfg_mux);
             s_still_tx_rcfg_got_ack = false;
             portEXIT_CRITICAL(&s_still_tx_rcfg_mux);
-            (void)esp_now_send(s_rx_mac, wire, wire_len);
+            (void)espnow_mega_send(s_rx_mac, wire, wire_len);
             for (int w = 0; w < 25; w++) {
                 vTaskDelay(pdMS_TO_TICKS(10));
                 portENTER_CRITICAL(&s_still_tx_rcfg_mux);
@@ -651,9 +652,9 @@ static bool send_paced_packet(const uint8_t *pkt, size_t pkt_len, int high_wm,
 
         atomic_fetch_add_explicit(&s_inflight, 1, memory_order_acq_rel);
 #ifdef CONFIG_STILL_TX_BROADCAST
-        esp_err_t err = esp_now_send(STILL_BCAST_MAC, pkt, pkt_len);
+        esp_err_t err = espnow_mega_send(STILL_BCAST_MAC, pkt, pkt_len);
 #else
-        esp_err_t err = esp_now_send(s_rx_mac, pkt, pkt_len);
+        esp_err_t err = espnow_mega_send(s_rx_mac, pkt, pkt_len);
 #endif
         if (err == ESP_OK) {
             break;
@@ -768,7 +769,7 @@ static void still_tx_task(void *arg) {
     while (!s_got_start) {
         still_tx_service_rcfg();
         if (!ota_service_is_busy() && !atomic_load_explicit(&s_still_tx_rcfg_busy, memory_order_acquire)) {
-            esp_now_send(s_rx_mac, (const uint8_t *)&ready, sizeof(ready));
+            espnow_mega_send(s_rx_mac, (const uint8_t *)&ready, sizeof(ready));
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -1099,7 +1100,7 @@ static void still_tx_task(void *arg) {
             .metric_fail = (uint16_t)tx_fail,
         };
         for (int rep = 0; rep < 3 && !s_got_photo_ack; rep++) {
-            esp_now_send(s_rx_mac, (const uint8_t *)&done, sizeof(done));
+            espnow_mega_send(s_rx_mac, (const uint8_t *)&done, sizeof(done));
             vTaskDelay(pdMS_TO_TICKS(20));
         }
         int64_t ack_wait_end = esp_timer_get_time() + 800000LL;
@@ -1107,7 +1108,7 @@ static void still_tx_task(void *arg) {
         while (!s_got_photo_ack && !s_got_stop && esp_timer_get_time() < ack_wait_end) {
             int64_t now_w = esp_timer_get_time();
             if (now_w >= next_done_retry_us) {
-                esp_now_send(s_rx_mac, (const uint8_t *)&done, sizeof(done));
+                espnow_mega_send(s_rx_mac, (const uint8_t *)&done, sizeof(done));
                 next_done_retry_us = now_w + 200000LL;
             }
             vTaskDelay(pdMS_TO_TICKS(10));
@@ -1227,7 +1228,7 @@ static void still_tx_task(void *arg) {
                 .session_id = start.session_id,
             };
             for (int rep = 0; rep < 3; rep++) {
-                esp_now_send(s_rx_mac, (const uint8_t *)&sw, sizeof(sw));
+                espnow_mega_send(s_rx_mac, (const uint8_t *)&sw, sizeof(sw));
                 vTaskDelay(pdMS_TO_TICKS(15));
             }
             vTaskDelay(pdMS_TO_TICKS(35));
@@ -1470,7 +1471,7 @@ static void still_rx_service_rcfg(void) {
         : remote_cfg_encode_ack(awire, sizeof(awire), &ack);
     if (alen > 0U) {
         add_or_update_peer(rsrc, still_rx_ota_get_channel(), WIFI_PHY_MODE_11G, WIFI_PHY_RATE_6M);
-        (void)esp_now_send(rsrc, awire, alen);
+        (void)espnow_mega_send(rsrc, awire, alen);
         vTaskDelay(pdMS_TO_TICKS(25));
     }
     if (will_reboot && st == REMOTE_CFG_STATUS_OK) {
@@ -1521,7 +1522,7 @@ static esp_err_t still_rx_remote_cfg_cmd(uint8_t op, uint16_t arg0) {
         portENTER_CRITICAL(&s_still_rx_rcfg_mux);
         s_still_rx_rcfg_got_ack = false;
         portEXIT_CRITICAL(&s_still_rx_rcfg_mux);
-        (void)esp_now_send(dst_mac, wire, wire_len);
+        (void)espnow_mega_send(dst_mac, wire, wire_len);
         for (int w = 0; w < 25; w++) {
             vTaskDelay(pdMS_TO_TICKS(10));
             portENTER_CRITICAL(&s_still_rx_rcfg_mux);
@@ -1778,7 +1779,7 @@ static void still_rx_task(void *arg) {
              CONFIG_STILL_INTERVAL_SEC, CONFIG_STILL_DURATION_SEC);
 
     for (int rep = 0; rep < 3; rep++) {
-        esp_now_send(s_tx_mac, (const uint8_t *)&start, sizeof(start));
+        espnow_mega_send(s_tx_mac, (const uint8_t *)&start, sizeof(start));
         vTaskDelay(pdMS_TO_TICKS(15));
     }
 
@@ -1837,10 +1838,10 @@ static void still_rx_task(void *arg) {
             portEXIT_CRITICAL(&s_rx_mux);
             if (have_cached) {
                 for (int rep = 0; rep < 2; rep++) {
-                    esp_err_t aerr = esp_now_send(s_tx_mac, (const uint8_t *)&cached_ack, sizeof(cached_ack));
+                    esp_err_t aerr = espnow_mega_send(s_tx_mac, (const uint8_t *)&cached_ack, sizeof(cached_ack));
                     if (aerr == ESP_ERR_ESPNOW_NO_MEM) {
                         vTaskDelay(pdMS_TO_TICKS(5));
-                        (void)esp_now_send(s_tx_mac, (const uint8_t *)&cached_ack, sizeof(cached_ack));
+                        (void)espnow_mega_send(s_tx_mac, (const uint8_t *)&cached_ack, sizeof(cached_ack));
                     }
                     if (rep == 0) vTaskDelay(pdMS_TO_TICKS(10));
                 }
@@ -1936,10 +1937,10 @@ static void still_rx_task(void *arg) {
             s_resend_ack = false;
             portEXIT_CRITICAL(&s_rx_mux);
             for (int rep = 0; rep < 2; rep++) {
-                esp_err_t aerr = esp_now_send(s_tx_mac, (const uint8_t *)&ack, sizeof(ack));
+                esp_err_t aerr = espnow_mega_send(s_tx_mac, (const uint8_t *)&ack, sizeof(ack));
                 if (aerr == ESP_ERR_ESPNOW_NO_MEM) {
                     vTaskDelay(pdMS_TO_TICKS(5));
-                    (void)esp_now_send(s_tx_mac, (const uint8_t *)&ack, sizeof(ack));
+                    (void)espnow_mega_send(s_tx_mac, (const uint8_t *)&ack, sizeof(ack));
                 }
                 if (rep == 0) vTaskDelay(pdMS_TO_TICKS(10));
             }
@@ -1989,7 +1990,7 @@ static void still_rx_task(void *arg) {
             .metric_fail = (uint16_t)total_fail,
         };
         for (int rep = 0; rep < 5; rep++) {
-            esp_now_send(s_tx_mac, (const uint8_t *)&stop, sizeof(stop));
+            espnow_mega_send(s_tx_mac, (const uint8_t *)&stop, sizeof(stop));
             vTaskDelay(pdMS_TO_TICKS(50));
         }
 

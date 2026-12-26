@@ -208,3 +208,13 @@ All rows are S3 TX → C6 RX hardware runs (fixed channel 11, HT40 MCS7S, 30 fps
 | Real-app `build_s3_tx_v6_stagec` | 6.1.1 / `5bb751d` | Same full app with `high_wm=6` + `STATIC_TX_BUFFER=16` | 1 | **Freezes at 607 ms** after `TX watermarks: high_wm=6 low_wm=3`; `0.0 FPS (stale=4)` then `TX stalled (>4s, stale=4, ok=0, fail=0, inflight=9)` |
 
 - Note on `libnet80211.a` symbols: `ieee80211_send_action_vendor_spec`, `ieee80211_post_hmac_tx`, `s_tx_cacheq`, and `g_wifi_global_lock` are all present in ESP-IDF v6.1.1's `esp32s3/libnet80211.a`. If this is confirmed to be the same unprotected `s_tx_cacheq` tail-insert race as #19405 / #19269 / #18682, feel free to link/deduplicate accordingly — we can also test the `g_wifi_global_lock` workaround from #19405 on this 4–15 s reproducer if helpful.
+
+---
+
+## Update — Root Cause & Workaround Verified
+
+- **Upstream issue:** [`espressif/esp-idf#19783`](https://github.com/espressif/esp-idf/issues/19783) (also `#19405`).
+- **Disassembly confirmation:** `objdump -dr` shows `ieee80211_post_hmac_tx()` in `libnet80211.a` performs the unprotected `s_tx_cacheq` insert in **both** ESP-IDF v5.4.5 and v6.1.1.
+- **Workaround:** serialize every `esp_now_send()` call with the recursive `g_wifi_global_lock` mutex via `espnow_mega_send()` (`CONFIG_ESPNOW_MEGA_WIFI_GLOBAL_LOCK_WA`, default `y`).
+- **Verified soak (ESP-IDF v6.1.1 S3 TX `g_wifi_global_lock` WA, full `high_wm=20`, Dynamic TX 64 → C6 RX):** **787 s** continuous TX uptime (**22,970 frames / 380,441 chunks**, 0 disconnects, 0 stalls), including a **125 s** end-to-end captured soak (**3,711 / 3,711** valid 1280×720 JPEGs, **29.74 FPS** steady, **5.90 Mbps** steady, max `tx_ts_ms` gap 67 ms).
+- **ESP-IDF v5.4.5 S3 TX → v5.4.5 C6 RX:** **62.0 s** continuous 1280×720 soak (**1,549** valid JPEGs, **24.8 FPS / 5.46 Mbps** steady, max 5.76 Mbps, 0 stalls).

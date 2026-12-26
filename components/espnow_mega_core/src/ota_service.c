@@ -37,6 +37,7 @@ bool ota_service_is_ota_frame(const uint8_t *data, int len, uint8_t *msg_type_ou
 #endif
 
 #include "ota_mgr.h"
+#include "espnow_mega_send.h"
 #include "rt_cfg.h"
 
 static const char *OTA_SVC_TAG = "ota_svc";
@@ -105,7 +106,7 @@ static void ota_svc_rx_send_ack(const uint8_t src_mac[6], const espnow_ota_ack_p
     if (wlen > 0U) {
         esp_err_t err = ESP_OK;
         for (int tries = 0; tries < 3; tries++) {
-            err = esp_now_send(src_mac, wire, wlen);
+            err = espnow_mega_send(src_mac, wire, wlen);
             if (err == ESP_OK) return;
             if (err != ESP_ERR_ESPNOW_NO_MEM) break;
             vTaskDelay(pdMS_TO_TICKS(5));

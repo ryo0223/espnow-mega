@@ -133,6 +133,19 @@ ran the full capture continuously (30.0 FPS at 480p) without a permanent wedge.
 So the reproducer's `HIGH_WM=6` / static-buffer results **do not** prove the
 full app is fixed on IDF 6.1.1.
 
+### Root Cause & Workaround Confirmed
+
+`objdump -dr` of `libnet80211.a`'s `ieee80211_post_hmac_tx()` in both ESP-IDF
+v5.4.5 and v6.1.1 shows the `s_tx_cacheq` insert performed without holding
+`g_wifi_global_lock` — the race reported in
+[`espressif/esp-idf#19405`](https://github.com/espressif/esp-idf/issues/19405)
+and [`#19783`](https://github.com/espressif/esp-idf/issues/19783). Wrapping
+`esp_now_send()` in the recursive `g_wifi_global_lock` mutex
+(`CONFIG_REPRO_TX_GLOBAL_LOCK_WA=y`, default `n` in this standalone example)
+eliminates the freeze. Production firmware uses `espnow_mega_send()`
+(`CONFIG_ESPNOW_MEGA_WIFI_GLOBAL_LOCK_WA`, default `y`) in
+`components/espnow_mega_core`.
+
 ## Reproduction
 
 Commands below are run from `examples/espnow-video-repro/`. Source the desired
