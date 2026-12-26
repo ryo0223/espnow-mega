@@ -1,6 +1,6 @@
 # espnow-mega
 
-High-throughput, connectionless **ESP-NOW v2.0** transport and **zero-AP live HD video** on unmodified stock **ESP-IDF v5.4** firmware (**ESP32-C6 / ESP32-S3**).
+High-throughput, connectionless **ESP-NOW v2.0** transport and **zero-AP live HD video** on unmodified stock **ESP-IDF v5.4.5 / v6.1.1** firmware (**ESP32-C6 / ESP32-S3**).
 
 No Wi-Fi router. No SoftAP. No lwIP overhead. No patched radio blobs.
 
@@ -16,7 +16,8 @@ Default ESP-NOW is convenient, but slow (`~0.65 Mbps` even on v2.0) and fragile 
 **espnow-mega** bridges that gap on **100% stock `esp_wifi` / `esp_now` v2.0**:
 
 - **`74.2×` faster than default ESP-NOW v2.0** — **`48.23 Mbps` avg / `49.90 Mbps` max** at 1 m (`60 s`, `Ch 13` Unicast, `C6 TX → S3 RX`, ESP-IDF v5.4.5 and v6.1.1), **`33.24 Mbps` 5-min avg** (`S3 TX → C6 RX`, `mega_auth` + TPC; up to `45.48 Mbps` peak in 60 s runs, `39.06–42.64 Mbps` broadcast) and **`30.11 Mbps` avg / `36.23 Mbps` peak** at 5 m (`60 s`).
-- **True zero-AP live HD video** — `1280×720` MJPEG at **`29.9 FPS / 5.12 Mbps`** directly to a USB-C receiver (`1080p` demonstrated at **`23 FPS / 12.47 Mbps` over the air with `0` drops** at desk range).
+- **True zero-AP live HD video** — `1280×720` MJPEG at **`29.9 FPS / 5.12 Mbps`** directly to a USB-C receiver (`1080p` demonstrated at **`23 FPS / 12.47 Mbps` over the air with `0` drops** at desk range). The Full-Speed USB viewer profile defaults to stable **720p 20 fps** (`Q63`, ~29 KB/frame, ~4.8 Mbps) to fit the ~5.7 Mbps USB-Serial/JTAG ceiling; 720p60 / 1080p30 are available over-air/null-sink.
+- **Viewer-aware power gating + standalone Android viewer** — [`android/`](android/) is an independent phone-side APK ([Android Release v0.1.0](https://github.com/ryo0223/espnow-mega/releases/tag/android-v0.1.0), no ESP firmware); it sends `viewer on/off` + 1 s heartbeat over USB bulk OUT. Inactive C6 stops ACK/FEEDBACK and USB output; S3 stops TX after 1.5 s, enters connectionless RF idle for up to 30 min (quick resume), then periodic deep sleep until ACK returns.
 - **Self-tuning wireless link** — automatic airtime + BSS Load channel selection, runtime channel retreat on interference/CCA starvation, 13-rung `HT20`/`HT40` rate adaptation, coordinated near-range transmit power control (TPC), and SIMD-accelerated Cauchy `RS(K, M)` FEC with 2-block burst interleaving.
 - **SIMD-accelerated `GF(2^8)` FEC (`mega_vec`)** — ESP32-S3 PIE 128-bit SIMD assembly backend (`ee.xorq` + parallel `xtime` bit-slice + 2-way simultaneous scan) and portable nibble-LUT `c_opt` backend for ESP32-C6/host, delivering up to **49.0×** (`RS(12,1)`) / **9.1×** (`RS(10,2)`) / **5.2×** (`RS(8,4)`) FEC speedup on ESP32-S3 and up to **5.0×** on ESP32-C6, with built-in `SIMD_AB` CPU/temperature/FEC telemetry.
 - **MoQ-Now Lite (`moq_now`)** — IP-less, Media-over-QUIC-inspired Track/Group/Object/Priority/TTL transport core over 1,470 B ESP-NOW broadcast frames with a Track 0 Catalog carousel, 0-RTT late join (`KEY_OBJ` sync), per-packet priority preemption, and `fec_rs2` + `vid_pacing` reuse.
@@ -29,8 +30,8 @@ Default ESP-NOW is convenient, but slow (`~0.65 Mbps` even on v2.0) and fragile 
 ```text
 Zero-AP Live Video
 ┌──────────────────────┐   ESP-NOW v2.0 (no AP)    ┌──────────────────────┐   USB-Serial/JTAG   ┌──────────────────────┐
-│  XIAO ESP32-S3 Sense │ ────────────────────────► │   XIAO ESP32-C6 RX   │ ──────────────────► │  Linux / viewer.py   │
-│  OV3660 720p30 MJPEG │ ◄──────────────────────── │  Bridge + Console    │                     │  Web UI / MP4 record │
+│  XIAO ESP32-S3 Sense │ ────────────────────────► │   XIAO ESP32-C6 RX   │ ──────────────────► │ Linux viewer.py /    │
+│  OV3660 720p20 MJPEG │ ◄──────────────────────── │  Bridge + Console    │                     │ Android USB Viewer   │
 └──────────────────────┘   Feedback / Remote / OTA └──────────────────────┘                     └──────────────────────┘
 ```
 
@@ -138,7 +139,17 @@ python3 espnow-live-video/viewer.py --port /dev/ttyACM0
 python3 espnow-live-video/viewer.py --port /dev/ttyACM0 --http-host 0.0.0.0 --http-port 8080
 ```
 
-**Android USB viewer (optional, separate APK):** connect the C6 receiver to an Android phone with USB OTG and install the standalone app (`android/README.md`). It displays the same C6 USB JPEG stream in portrait and sends `viewer on/off` heartbeats over USB bulk OUT so the C6 only ACKs/FEEDBACKs the selected camera while the app is foreground. The APK is independent of the ESP32 unified firmware.
+**Android USB viewer (standalone APK, separate from ESP32 firmware):** connect the C6 receiver to an Android phone with USB OTG. The app runs on the phone only and does not flash or replace the ESP32 unified firmware.
+```sh
+# Download the APK from the GitHub Release (android-v0.1.0), then:
+adb install -r espnow-live-video-android-v0.1.0.apk
+```
+1. Put the C6 into unified **video** mode (`mode video` or `remote mode video`) and pair the S3 camera TX to it.
+2. Connect C6 to the phone via USB OTG and launch **ESP-NOW Video**; allow USB access if prompted.
+3. It displays the C6 JPEG stream in portrait (16:9 center-crop). Tap video to show/hide the OSD (RSSI, CH, measured 1 s decoded FPS, FEC, reasm, latency, drops); use **再接続** to restart the USB reader.
+4. Foreground: sends `viewer on` immediately and repeats it every 1 s; background/closed: sends `viewer off`. C6 stops ACK/FEEDBACK/USB output when inactive (explicit off or 3 s heartbeat timeout); S3 follows within 1.5 s, enters RF idle (100 ms wake / 600 ms interval) for up to 30 min, then deep sleep. See [`android/README.md`](android/README.md) for protocol/build/Release details.
+5. The C6 remains USB enumerated and powered by the phone while the cable is plugged in even when the app is closed. **Linux `viewer.py` does not send viewer heartbeats**: after an Android session ends with `viewer off`, reboot/reset the C6 before using `viewer.py` (or use the Android app).
+6. Build from source without Gradle: `cd android && ./build_apk.sh` (APK at `android/build/espnow-live-video.apk`; debug-signed `versionName 0.1.0`).
 
 **Open-loop multi-receiver broadcast (1 TX → N passive RX):** build TX/RX with `CONFIG_VIDEO_BCAST_MULTI_RX=y` (TX `CONFIG_VIDEO_BCAST_GROUP_ID` / `STREAM_ID`, optional `CONFIG_VIDEO_BCAST_ADAPT_LEADER=y`; at most one RX with `CONFIG_VIDEO_BCAST_LEADER_FB=y`; `CONFIG_VIDEO_BCAST_FORCE_HT20=y` when an HT20-only ESP32-C3 RX joins). That build also compiles the unicast 1:1 path: `bcast show` reports active/next/default mode, and `bcast off` / `bcast on` / `bcast reset` persist to NVS (`mega_cfg/vid_bcast`) and auto-reboot to switch without reflashing. Wireless OTA and RX `remote ...` commands stay unicast ESP-NOW in both modes (RX resolves the TX MAC from `BCST`/`FVI2` learning or bonded `last_peer` and uses the active broadcast channel; TX remote-config worker starts unconditionally and validates/learns the RX peer); the selected `vid_bcast` mode survives OTA/remote reboots. Switch both TX and RX to the same mode before remote OTA. Passive receivers transmit zero RF and can run headless with `CONFIG_VIDEO_RX_NULL_SINK=y`; dump stats via the `bstats [show|hist|nvs|clear]` console command. For 2–8 RX macro-diversity aggregation + election, see [`tools/pi-rx/README.md`](tools/pi-rx/README.md).
 
@@ -173,7 +184,7 @@ python3 tools/ota_push.py /dev/ttyACM0 espnow-live-video/build/espnow-live-video
 ### 4. Unified Bench + Video + Still Firmware (`espnow-mega-unified`)
 One image carries all three apps (`bench`, `video`, `still`) with NVS-persisted mode switching — no reflash per mode:
 ```sh
-source ~/esp/esp-idf-v5.4/export.sh
+source ~/esp/esp-idf-v6.1.1/export.sh   # or ~/esp/esp-idf-v5.4.5/export.sh
 cd espnow-mega-unified
 
 # ESP32-S3 Sense (TX: Bench TX + Video TX + Still TX, Octal PSRAM, 240 MHz)
@@ -193,7 +204,12 @@ mode video             # save to NVS and auto-reboot when switching from the act
 remote mode still      # switch the linked peer over ESP-NOW and reboot it (unified peer required)
 mode reset             # clear NVS override; reboot if the compile default differs
 ```
-The unified image is ~`1.00 MB` (measured `2026-12-26`, ESP-IDF v6.1.1 + `espnow_mega_send()` WA: `1,044,336 B` ESP32-C6 / `1,015,152 B` ESP32-S3, ~`52–53%` of the `1.92 MB` / `0x1E0000` OTA slot) and keeps full wireless OTA support (`tools/ota_push.py`).
+Current unified modules/features (details in [`espnow-mega-unified/README.md`](espnow-mega-unified/README.md)):
+- **bench** (`esp32-p2p-bench`): high-rate ESP-NOW P2P throughput/latency, build-time `ESP-NOW` / `UDP (SoftAP+lwIP)` / `Raw L2` transport, 13-rung HT20/HT40 rate control, TPC, airtime/BSS-Load channel selection + channel retreat, adaptive Cauchy `RS(K,M)` FEC + `D=2` interleave, broadcast no-ACK A/B, RTT/PHY probes, C6 HW stats, `role`/`peer`/`chan`/`sleep`/OTA/remote commands.
+- **video** (`espnow-live-video`): OV3660 MJPEG S3→C6 USB-Serial/JTAG, Linux `viewer.py` and Android viewer, `viewer on|off|ping|show` C6 gate + selected-camera ACK/FEEDBACK gating, S3 stop-on-no-feedback + connectionless RF idle (up to 30 min) → periodic deep sleep, dynamic quality / resolution, FVI2 or MoQ-Now Lite (`moq`), optional broadcast (`bcast`/`bstats`), 720p20 Q63 Full-Speed USB profile.
+- **still** (`examples/still-photo-test`): periodic QXGA `2048×1536` JPEG transfer with ACK/retry and Linux capture.
+
+The unified image is ~`1.00 MB` (measured `2026-12-26`, ESP-IDF v6.1.1 + `espnow_mega_send()` WA: `1,044,336 B` ESP32-C6 / `1,015,152 B` ESP32-S3, ~`52–53%` of the `1.92 MB` / `0x1E0000` OTA slot) and keeps full wireless OTA support (`tools/ota_push.py`). Verified current video mode: stable 720p `20.0 FPS`, ~29 KB/frame, 4.7–4.9 Mbps, PER 0%, C6 RX 19–20 fps, Android OSD ~20 fps; mode switches, remote commands, and signed OTA verified on S3/C6.
 
 ### 5. Periodic Still-Photo Transfer (`examples/still-photo-test`)
 1. Flash **RX Bridge** (`esp32c6`, `Device Role: RX` in `idf.py menuconfig`) and note its MAC address.
@@ -222,9 +238,10 @@ make test && make test-san && make clean
 | `role` / `peer` | Local (bench) | `tx\|rx\|reset` / `<MAC>\|reset` | NVS (`reboot` to apply) |
 | `vid` | Local (video TX) | `[show\|reset]` | NVS (`reboot` for `res`/`fb`) |
 | `res` / `fb` (`fb_count`) | Local (video TX) | `<1080p\|720p\|vga\|reset>` / `<1..6\|reset>` | NVS (`reboot` to apply) |
-| `q` (`quality`) / `fps` | Local (video TX) | `<4..63\|reset>` / `<5..60\|auto\|0\|reset>` | NVS, **live** (next frame) |
-| `sleep` | Local (bench, video TX) | `[show\|<10..3600>\|off\|0\|usb on\|off\|reset]` | NVS, **live** |
+| `q` (`quality`) / `fps` | Local (video TX) | `<4..63\|reset>` / `<5..60\|auto\|0\|reset>` | NVS, **live** (next frame; default Q63, auto 720p=20 fps) |
+| `sleep` | Local (bench, video TX) | `[show\|<10..3600>\|off\|0\|usb on\|off\|reset]` | NVS, **live** (Video TX: RF-idle duration before deep fallback, default 1800 s) |
 | `sleep now` | Local (bench, video, still) | `[<10..3600>]` | **Immediate deep sleep** (does not overwrite NVS `sleep`) |
+| `viewer` | Local (video RX / C6 only) | `[on\|off\|ping\|show]` | Immediate (1 s `viewer on` heartbeat; 3 s timeout) |
 | `ota` / `reboot` / `help` | Local (all) | `ota [status\|send\|rollback\|abort\|ping]` | Immediate |
 | `remote show` | Remote (bench, video RX→TX) | — | Read-only ACK |
 | `remote mode` | Remote (unified; bench/video/still) | `<bench\|video\|still\|reset>` | NVS on peer + **auto-reboot** (`ERR_UNSUP` on standalone peer) |
@@ -239,7 +256,9 @@ make test && make test-san && make clean
 | `bcast` | Local (video TX/RX) | `[show\|on\|off\|reset]` | NVS (`mega_cfg/vid_bcast`) + **auto-reboot** when switching (requires `CONFIG_VIDEO_BCAST_MULTI_RX=y`) |
 
 - **Console robustness (`v0.0.5`):** `ota ping` replies `OTA_HOST_PONG`; malformed host OTA commands (`bpush`/`push`/`chunk`/`commit`) fail fast with `OTA_HOST_ERR BAD_CMD`; stale partial console lines expire. Remote-config/OTA RX peer resolution follows explicit NVS/Kconfig → linked peer → bonded `last_peer`, treating the placeholder `02:00:00:00:00:01` as unset. Host `ota bpush` runs `OTA_BEGIN` (including flash pre-erase) in a dedicated task so long erases no longer block the console, emitting `OTA_HOST_BREADY` / `OTA_HOST_ERR` when done and rejecting concurrent pushes with `OTA_HOST_ERR BUSY`.
-- **Idle deep sleep (`idle_sleep`, default OFF) & immediate `sleep now`:** Idle auto-sleep is supported on `esp32-p2p-bench` (TX & RX) and `espnow-live-video` (**TX only**; Video RX never auto-sleeps). When unlinked for `timeout_s`, the board enters deep sleep for `15 s` (Video TX calls `esp_camera_deinit()` first), then wakes on timer, finishes channel scan, resets the listen window, and listens on Ch 11 for **`12 s` RF** or **`20 s` when USB is enumerated** (with `60 s` console grace and `usb_inhibit` off by default so USB boards also cool down). In addition, **`sleep now [<10..3600>]`** (local) and **`remote sleep now [<10..3600>]`** (`REMOTE_CFG_OP_SLEEP_NOW = 12`, v1 and `mega_auth` v2) trigger immediate deep sleep across all modes (`bench`, `video`, `still`, TX & RX) without modifying the NVS `sleep` setting; duration resolves as explicit arg (`10..3600 s`) → NVS `sleep` timeout → default `15 s`.
+- **Viewer gate (`viewer on|off|ping|show`, Video RX / C6):** C6 starts viewer-active (`viewer on`/`ping` also enables it; `viewer off` disables; missing heartbeat for 3 s disables). Inactive C6 suppresses `HELLO_ACK`, `FEEDBACK`, and USB JPEG output, releases the ESP-NOW link, clears the selected TX MAC, and returns to rendezvous channel. While active, only the selected TX MAC is ACKed/accepted; non-selected camera HELLO/data are ignored. See [`espnow-mega-unified/README.md`](espnow-mega-unified/README.md) and [`android/README.md`](android/README.md).
+- **Video TX idle sleep (two-stage, `CONFIG_VIDEO_IDLE_SLEEP_TIMEOUT_S`, default `1800` s):** when no RX feedback arrives for 1.5 s, S3 stops video TX immediately, waits in-flight idle, parks the camera (`OV3660 standby + esp_camera_deinit`), and enables supported connectionless RF idle (100 ms wake window / 600 ms interval, HELLO only in wake windows) so a foreground viewer resumes in ~1–2 s with camera re-init on ACK. If no ACK returns for the timeout (default 30 min; `sleep <10..3600>` / `sleep off` / `sleep usb on|off` control NVS), it disables RF idle and enters periodic deep sleep (15 s deep, 2 s probe); an ACK during probe re-initializes the camera and resumes streaming. Console input grants 60 s awake grace; `bench` keeps its own idle-sleep implementation. On an Android viewer, closing/backgrounding the app sends `viewer off`; C6 remains USB-powered (phone battery drain) until cable removal or C6-side idle sleep.
+- **`sleep now [<10..3600>]`** (local) and **`remote sleep now [<10..3600>]`** (`REMOTE_CFG_OP_SLEEP_NOW = 12`, v1 and `mega_auth` v2) trigger immediate deep sleep across all modes (`bench`, `video`, `still`, TX & RX) without modifying the NVS `sleep` setting; duration resolves as explicit arg (`10..3600 s`) → NVS `sleep` timeout → default `15 s`.
 - **Linux USB-Serial/JTAG DTR/RTS warning (`tools/serial_safe.py`):** Plain `pyserial` (`ser.dtr=False; ser.rts=False`) emits two separate `ioctl`s that can toggle ESP32-C6/S3 into chip reset or ROM download mode (`/dev/ttyACM*` stays present with 0 bytes output). Open serial ports via `tools/serial_safe.py` (`open_serial_safe`, which clears `termios.HUPCL` and atomically clears `DTR|RTS` in one `TIOCMSET` call; `ota_push.py` and `viewer.py` already use it).
 - **Control-plane authentication (`mega_auth`):** Under `Component config -> ESP-NOW Mega Core`, set `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` to a 64-hex-char (256-bit) key generated with `python3 -c "import secrets; print(secrets.token_hex(32))"` and keep `CONFIG_ESPNOW_MEGA_AUTH_REQUIRED=y` (default) to reject unauthenticated `remote_cfg` v1 and unsigned OTA control frames. Leave `CONFIG_ESPNOW_MEGA_AUTH_PSK_HEX` empty for open bench compatibility.
 
@@ -247,11 +266,12 @@ make test && make test-san && make clean
 
 ## OV3660 Live Video Notes
 
-`espnow-live-video` runs the OV3660 at `XCLK = 20 MHz` / `60 MHz SYSCLK`:
-- `720p`: centered `1600×900` crop + ISP `1.25×` downscale → `1280×720` (up to ~`33.2 FPS`)
-- `1080p`: full `1920×1080` (up to ~`20.9 FPS`)
-- `VGA`: `2×2` binned `640×480` (up to ~`33.3 FPS`)
-- Colour/noise tuning: Office WB (`wb_mode=3`), `saturation=4`, `contrast=1`, `sharpness=0`, `denoise=5`, SDE chroma boost (`SATU=0x58`, `SATV=0x48`), and direct `0x3A18/0x3A19=0x0080` (`8.0×`) to work around `esp32-camera`'s `ov3660.c` `set_gainceiling()` enum-value bug while keeping `set_aec2(0)` for steady 30 FPS.
+`espnow-live-video` uses OV3660 PLL + raw-window tuning (OV3660 PLL VCO `300 MHz` / SYSCLK `75 MHz` / PCLK `12.5 MHz` for high-res at `XCLK=20 MHz`; VGA `60 MHz` SYSCLK at `XCLK=10 MHz`):
+- `720p`: centered `1280×720` 1:1 raw crop (`HTS=1480`, `VTS=845`, sensor up to `60 FPS`). Full-Speed USB TX defaults to `Q63` at **20 fps** (`~29 KB/frame`, `~4.8 Mbps`) to fit the USB-Serial/JTAG ceiling; `fps <5..60>` can override.
+- `1080p`: full `1920×1080` (`HTS=2172`, `VTS=1151`, up to `~30 FPS`); `720p60` / `1080p30` are for over-air null-sink/recording budgets, not Full-Speed USB 30 fps streaming.
+- `VGA`: `2×2` binned `640×480` at `XCLK=10 MHz` (up to `~33.3 FPS`).
+- Dynamic quality: `Q63` max compression for HD to stay inside the USB frame-size budget; resolution downgrade requires 6 bad epochs (`3 s`) and 480p recovers directly to 720p after 6 clean epochs.
+- Colour/noise tuning: Office WB (`wb_mode=3`), `saturation=4`, `contrast=1`, `sharpness=0`, `denoise=5`, SDE chroma boost (`SATU=0x58`, `SATV=0x48`), and direct `0x3A18/0x3A19=0x0080` (`8.0×`) to work around `esp32-camera`'s `ov3660.c` `set_gainceiling()` enum-value bug while keeping `set_aec2(0)` and clamping max exposure to VTS-4.
 
 ---
 
@@ -275,7 +295,10 @@ Standards implemented directly and concepts that inspired parts of `espnow-mega`
 
 Full release history is maintained in [`CHANGELOG.md`](CHANGELOG.md).
 
-### Unreleased (`main`, 2026-12-24)
+### Unreleased (`main`, 2026-12-26)
+- **Standalone Android USB viewer + viewer-aware gating**: Added [`android/`](android/) standalone APK (Android 8.0+, portrait MJPEG viewer, measured 1 s decoded FPS OSD, USB bulk OUT `viewer on/off` + 1 s heartbeat, endpoint halt clear/reconnect) and Release [`android-v0.1.0`](https://github.com/ryo0223/espnow-mega/releases/tag/android-v0.1.0). C6 supports `viewer on|off|ping|show`, ACKs/accepts only the selected TX MAC, and suppresses ACK/FEEDBACK/USB output when inactive (off or 3 s heartbeat timeout).
+- **Two-stage camera idle sleep**: S3 Video TX stops camera TX after 1.5 s without feedback, parks the camera, runs supported connectionless RF idle (100 ms/600 ms) for up to 30 min (quick resume), then periodic deep sleep (15 s deep + 2 s probe) with camera re-init on ACK; default `VIDEO_IDLE_SLEEP_TIMEOUT_S=1800`.
+- **Full-Speed USB 720p profile**: HD default `Q63` + auto `20 fps` + 36 KB USB frame budget; C6 `rx_fps_x10` uses fixed 1 Hz window and Android OSD uses app-measured decoded FPS; verified stable 720p20 (~29 KB/frame, 4.8 Mbps, PER 0%).
 - **SIMD FEC speedup (`mega_vec` + `simd_ab_metrics`)**: ESP32-S3 PIE 128-bit SIMD assembly backend (`ee.xorq`, parallel `xtime` bit-slice, 2-way simultaneous scan) and portable nibble-LUT `c_opt` backend for ESP32-C6/host (`CONFIG_ESPNOW_MEGA_SIMD_FORCE_C`), delivering up to `49.0×` (`RS(12,1)`) / `9.1×` (`RS(10,2)`) / `5.2×` (`RS(8,4)`) encode speedup on S3 and up to `5.0×` on C6; added `examples/simd-step0-bench/` and `SIMD_AB` CPU/temperature/FEC timing telemetry (`CONFIG_ESPNOW_MEGA_AB_METRICS`).
 - **MoQ-Now Lite (`moq_now`)**: Added pure-C, zero-heap Track/Group/Object/Priority/TTL/Catalog broadcast transport core (`moq_now.h` / `moq_now.c`, `tests/test_moq_now.c`) with 28 B `"MQ"` wire header, `"MCAT"` catalog carousel, 0-RTT late join (`KEY_OBJ` sync), per-packet priority preemption, and `fec_rs2` + `vid_pacing` reuse.
 - **Open-loop multi-receiver broadcast (`VIDEO_BCAST_MULTI_RX` + `bcast_beacon`/`bcast_adapt`)**: 1 TX → N passive RX over broadcast `FVI2` chunks + 1 Hz `BCST` beacon (28 B / 52 B signed, group/stream filtering via `FVI2.reserved`, optional leader RX feedback, `BSTS` stats / `bstats` console, ESP32-C3 HT20 RX via `VIDEO_BCAST_FORCE_HT20` + `sdkconfig.defaults.esp32c3`), with adaptive broadcast FEC/pace controller (FEC `M` `2→4`, bursty-bound pace `220/400/700 µs`, leaderless decay). The same broadcast-capable build now also compiles the unicast 1:1 handshake path and switches at runtime via `bcast [show|on|off|reset]` (NVS `mega_cfg/vid_bcast` + auto-reboot).
