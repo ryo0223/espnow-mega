@@ -1,8 +1,8 @@
 # `espnow-mega` Verified Test & Benchmark Results
 
-> **Release Scope:** Includes verified **`2026-12-24` (SIMD `mega_vec` FEC microbenchmarks)**, **`2026-12-23` (`v0.1.0` unified / `v0.0.5`)**, **`2026-12-21`**, **`v0.0.4` (2026-12-20)**, **`v0.0.3` (2026-12-19)**, and **`v0.0.2` (2026-12-18)** benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Most older video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`. *(Naming note: historical sections below reference the app-level `CONFIG_BENCH_HW_STATS_DEBUG` / `CONFIG_VIDEO_HW_STATS_DEBUG` options, which now `select CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG` in `espnow_mega_core`.)* Open-loop multi-receiver broadcast (`VIDEO_BCAST_MULTI_RX`) and `tools/pi-rx` macro-diversity RX were merged on `2026-12-24`; they are covered by host unit tests, with no dedicated on-air throughput/latency benchmark table recorded yet.
+> **Release Scope:** Includes verified **`2026-12-25` (Ch 13 Unicast ESP-IDF v5.4.5 vs v6.1.1 A/B, `C6 TX → S3 RX`)**, **`2026-12-24` (SIMD `mega_vec` FEC microbenchmarks)**, **`2026-12-23` (`v0.1.0` unified / `v0.0.5`)**, **`2026-12-21`**, **`v0.0.4` (2026-12-20)**, **`v0.0.3` (2026-12-19)**, and **`v0.0.2` (2026-12-18)** benchmark results alongside the historical `v0.0.1` (`c867d1c`, FEC-off) baseline. Most older video recordings in Section 3 are from `v0.0.1` (FEC-off); enabling intra-frame `RS(K, 2)` FEC in `espnow-live-video` adds ~20% (`K=10`) to ~25% (`K=8`) parity airtime overhead to recover 1–2 lost chunks per block. **Measurement Note:** Keep `CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG=n` (default) during throughput benchmarks; enabling ESP32-C6 HW debug statistics adds per-frame Wi-Fi MAC ISR overhead that degrades 5 m throughput to `1.4 – 1.8 Mbps`. *(Naming note: historical sections below reference the app-level `CONFIG_BENCH_HW_STATS_DEBUG` / `CONFIG_VIDEO_HW_STATS_DEBUG` options, which now `select CONFIG_ESPNOW_MEGA_HW_STATS_DEBUG` in `espnow_mega_core`.)* Open-loop multi-receiver broadcast (`VIDEO_BCAST_MULTI_RX`) and `tools/pi-rx` macro-diversity RX were merged on `2026-12-24`; they are covered by host unit tests, with no dedicated on-air throughput/latency benchmark table recorded yet.
 
-All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified Wi-Fi binary blobs or kernel patches) using:
+All tests below were run on **100% stock ESP-IDF v5.4.5** firmware (no modified Wi-Fi binary blobs or kernel patches) unless noted otherwise — the `2026-12-25` Ch 13 Unicast A/B additionally runs **ESP-IDF v6.1.1** on the same `C6 TX → S3 RX` setup — using:
 - **Seeed XIAO ESP32-C6** (`BASE MAC 10:bd:a3:xx:xx:xx`, `GPIO3=0` RF switch enable, `GPIO14=1` external u.FL antenna unless noted)
 - **Seeed XIAO ESP32-S3 Sense** (`MAC 90:70:69:xx:xx:xx`, OV3660 camera, 8 MB Octal PSRAM, external u.FL antenna)
 - **Host:** ThinkPad X390 (Debian Linux, `ffmpeg 7.1.5`)
@@ -56,6 +56,20 @@ Hardware-verified on the unified firmware (`espnow-mega-unified`, `v0.1.0`), one
 | **OTA BEGIN/COMMIT handshake** | `v0.0.5` | `600 ms` BEGIN retry / `15 s` budget, `6 Mbps` fallback after 5 attempts, pre-erase progress ACK + `4 s` retry defer, `1 s` COMMIT retry / `12.5 s` budget | Survives saturated TX queue | Code-derived (`ota_proto.h`, `ota_mgr.c`) |
 
 `v0.0.5` also fixed the still-photo ACK timing race (cached/resent ACKs by `photo_id`), added post-OTA/dead-link re-handshake with rendezvous fallback, peer resolution/bonding (`explicit → linked → last_peer`), and robust console commands (`ota ping`/`PONG`, fast `BAD_CMD`).
+
+---
+
+### `2026-12-25` ESP-IDF v5.4.5 vs v6.1.1 Unicast A/B (Ch 13, C6 TX → S3 RX)
+
+`esp32-p2p-bench` **Unicast** (`1:1`, ACK/retry enabled, `CONFIG_BENCH_TX_BROADCAST=n`), **XIAO ESP32-C6 TX → XIAO ESP32-S3 RX** (both external u.FL), `Ch 13` fixed (`HT40 MCS7S`, rung 12, SGI), `1,470 B` MTU (`1,458 B` net payload), `HT40` watermarks `high_wm=20 / low_wm=12`, `15.00 dBm` TPC settled, `RSSI -52..-51 dBm`, `NF -98..-99 dBm`, `SNR 50–52 dB`, `air=0.75–0.76x (CLEAN)`, `FEC RS(12,0)` M=0 bypass (`rec=0`), `120 × 0.5 s` windows (`60 s`), `120/120` windows `HOLD` at `HT40 MCS7S`.
+
+| ESP-IDF | Direction / Channel | Average | Min | Max | Packets/s | PER | Loss |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **ESP-IDF v5.4.5** | C6 TX → S3 RX, `Ch 13` Unicast, `60 s` | **`48.23 Mbps`** (`48.233`) | `44.01 Mbps` | **`49.90 Mbps`** | `4,140` | `0.0004%` | `1` fail / `248,409` pkts |
+| **ESP-IDF v6.1.1** | C6 TX → S3 RX, `Ch 13` Unicast, `60 s` | **`48.23 Mbps`** (`48.228`) | `46.24 Mbps` | **`49.47 Mbps`** | `4,140` | `0.0008%` | `2` fail / `248,424` pkts |
+
+- **Result:** ESP-IDF v6.1.1 matches v5.4.5 within **`0.01%`** (`48.228` vs `48.233 Mbps` avg) on the same `C6 TX → S3 RX` unicast link.
+- **Direction / ceiling note:** This `48.23 Mbps` result is **C6 TX → S3 RX** (dual-core S3 receiver path, `high_wm=20/12`, CCA-aware rate control, clean Ch 13, ~`90%` of the theoretical ~`50–55 Mbps` non-aggregated 802.11n HT40 MCS7S Action-frame ceiling), whereas the `33.24 Mbps` 5-min headline (`2026-12-21`) was **S3 TX → C6 RX** (single-core C6 RX ceiling ~`37 Mbps`).
 
 ---
 

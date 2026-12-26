@@ -15,7 +15,7 @@ Default ESP-NOW is convenient, but slow (`~0.65 Mbps` even on v2.0) and fragile 
 
 **espnow-mega** bridges that gap on **100% stock `esp_wifi` / `esp_now` v2.0**:
 
-- **~51× faster than default ESP-NOW v2.0** — **`33.24 Mbps` 5-min avg** at 1 m (up to `45.48 Mbps` peak in 60 s runs, `39.06–42.64 Mbps` broadcast) and **`30.11 Mbps` avg / `36.23 Mbps` peak** at 5 m (`60 s`).
+- **`74.2×` faster than default ESP-NOW v2.0** — **`48.23 Mbps` avg / `49.90 Mbps` max** at 1 m (`60 s`, `Ch 13` Unicast, `C6 TX → S3 RX`, ESP-IDF v5.4.5 and v6.1.1), **`33.24 Mbps` 5-min avg** (`S3 TX → C6 RX`, `mega_auth` + TPC; up to `45.48 Mbps` peak in 60 s runs, `39.06–42.64 Mbps` broadcast) and **`30.11 Mbps` avg / `36.23 Mbps` peak** at 5 m (`60 s`).
 - **True zero-AP live HD video** — `1280×720` MJPEG at **`29.9 FPS / 5.12 Mbps`** directly to a USB-C receiver (`1080p` demonstrated at **`23 FPS / 12.47 Mbps` over the air with `0` drops** at desk range).
 - **Self-tuning wireless link** — automatic airtime + BSS Load channel selection, runtime channel retreat on interference/CCA starvation, 13-rung `HT20`/`HT40` rate adaptation, coordinated near-range transmit power control (TPC), and SIMD-accelerated Cauchy `RS(K, M)` FEC with 2-block burst interleaving.
 - **SIMD-accelerated `GF(2^8)` FEC (`mega_vec`)** — ESP32-S3 PIE 128-bit SIMD assembly backend (`ee.xorq` + parallel `xtime` bit-slice + 2-way simultaneous scan) and portable nibble-LUT `c_opt` backend for ESP32-C6/host, delivering up to **49.0×** (`RS(12,1)`) / **9.1×** (`RS(10,2)`) / **5.2×** (`RS(8,4)`) FEC speedup on ESP32-S3 and up to **5.0×** on ESP32-C6, with built-in `SIMD_AB` CPU/temperature/FEC telemetry.
@@ -51,10 +51,11 @@ Full methodology, historical baselines, SIMD FEC microbenchmarks, and 5-minute r
 | Default ESP-NOW v1.0 (`1M`, `250 B`, `q=1`) | `0.47 Mbps` | `0.7×` |
 | Default ESP-NOW v2.0 (`1M`, `1,470 B`, `q=1`) | `0.65 Mbps` | `1.0×` *(baseline)* |
 | SoftAP + UDP (lwIP, `HT40`) | `14.43 – 16.77 Mbps` | `22× – 26×` |
-| **espnow-mega Unicast (1 m, 5 min, `mega_auth` + TPC, `2026-12-21`)** | **`33.24 Mbps` avg / `37.24 Mbps` max** *(`0` `fec_recov`)* | **`51.1×` avg** |
-| **espnow-mega Unicast (1 m, 60 s, `v0.0.4`)** | **`33.16 Mbps` avg / `45.48 Mbps` max** | **`51.0×` avg / `70.0×` peak** |
-| **espnow-mega Unicast (5 m, 60 s, `v0.0.4`)** | **`30.11 Mbps` avg / `36.23 Mbps` max** | **`46.3×` avg** |
-| **espnow-mega Unicast (5 m, 5 min, `mega_auth`, `2026-12-21`)** | **`25.48 Mbps` avg / `29.56 Mbps` max** | **`39.2×` avg** |
+| **espnow-mega Unicast (1 m, 60 s, `Ch 13`, `C6 TX → S3 RX`, ESP-IDF v5.4.5 & v6.1.1, `2026-12-25`)** | **`48.23 Mbps` avg / `49.90 Mbps` max** *(`PER 0.0004%`)* | **`74.2×` avg** |
+| **espnow-mega Unicast (1 m, 5 min, `S3 TX → C6 RX`, `mega_auth` + TPC, `2026-12-21`)** | **`33.24 Mbps` avg / `37.24 Mbps` max** *(`0` `fec_recov`)* | **`51.1×` avg** |
+| **espnow-mega Unicast (1 m, 60 s, `C6 TX → S3 RX`, `v0.0.4`)** | **`33.16 Mbps` avg / `45.48 Mbps` max** | **`51.0×` avg / `70.0×` peak** |
+| **espnow-mega Unicast (5 m, 60 s, `C6 TX → S3 RX`, `v0.0.4`)** | **`30.11 Mbps` avg / `36.23 Mbps` max** | **`46.3×` avg** |
+| **espnow-mega Unicast (5 m, 5 min, `S3 TX → C6 RX`, `mega_auth`, `2026-12-21`)** | **`25.48 Mbps` avg / `29.56 Mbps` max** | **`39.2×` avg** |
 | **espnow-mega Broadcast (Desk, `HT40 MCS7 SGI`)** | **`39.06 – 42.64 Mbps`** *(~5.7% unpaced loss)* | **`60.1× – 65.6×` peak** |
 | **Wireless OTA (C6 → S3, warm slot, `win=12`, `2026-12-21`)** | **`306.2 KB/s` e2e** (`2.65 s`, `364.9 KB/s` data, `rtx=0`) | — |
 | **Wireless OTA (signed `mega_auth`, `required=yes`, `2026-12-21`)** | **`285.4 – 298.8 KB/s`** (`2.72–2.85 s`, `rtx=0`) | — |
@@ -62,7 +63,7 @@ Full methodology, historical baselines, SIMD FEC microbenchmarks, and 5-minute r
 | **SIMD FEC Encode `RS(12,1)` / `RS(10,2)` / `RS(8,4)` (ESP32-S3 PIE, `1,446 B`)** | **`2,791.9` / `364.7` / `131.0 Mbps`** | **`49.0×` / `9.1×` / `5.2×`** *(vs pre-SIMD)* |
 | **SIMD FEC Encode `RS(12,1)` / `RS(10,2)` / `RS(8,4)` (ESP32-C6 `c_opt`, `1,446 B`)** | **`769.9` / `108.5` / `53.1 Mbps`** | **`5.0×` / `1.7×` / `1.8×`** *(vs pre-SIMD)* |
 
-*Throughput rows above are historical `v0.0.4` / `2026-12-21` measurements; `v0.0.5` changed rate-control/TPC/OTA behavior and `v0.1.0` added the unified firmware. Unified `v0.1.0` hardware verification (`2026-12-23`) covered wireless OTA, all local/remote mode switches, 720p video at ~`30 FPS`, and the still-photo row above (`19.00 Mbps`, PER `0%`, RSSI `-61 dBm`, `HT40 MCS7L`). SIMD FEC rows are `2026-12-24` microbenchmarks (`examples/simd-step0-bench`, `1,446 B` chunks, SRAM).*
+*Throughput rows above are historical `v0.0.4` / `2026-12-21` measurements plus the `2026-12-25` Ch 13 Unicast ESP-IDF v5.4.5 vs v6.1.1 A/B (`C6 TX → S3 RX`); `v0.0.5` changed rate-control/TPC/OTA behavior and `v0.1.0` added the unified firmware. Unified `v0.1.0` hardware verification (`2026-12-23`) covered wireless OTA, all local/remote mode switches, 720p video at ~`30 FPS`, and the still-photo row above (`19.00 Mbps`, PER `0%`, RSSI `-61 dBm`, `HT40 MCS7L`). SIMD FEC rows are `2026-12-24` microbenchmarks (`examples/simd-step0-bench`, `1,446 B` chunks, SRAM).*
 
 ### Live Video & Still Photo
 - **720p30 Live Stream (`1280×720` MJPEG, Ch 13):** **`29.9 FPS / 5.12 Mbps`**, `FEC +0`, `reasm p95 = 16 ms` (photo above).
