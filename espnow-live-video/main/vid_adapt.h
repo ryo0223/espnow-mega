@@ -36,9 +36,24 @@ typedef enum {
 #define VID_ADAPT_REC_SEVERE_SPIKE_B    96000U
 #define VID_ADAPT_REC_IMPROVE_MAX_B     72000U
 
+/* High-rate (RX null-sink / no-USB) frame-size targets: raise video payload bitrate while
+ * staying safely below the 60 KB ESP32-C6 RX frame cap (RX_MAX_FRAME_BYTES = 61,440 B). */
+#define VID_ADAPT_HR_FRAME_LO_B         40000U
+#define VID_ADAPT_HR_FRAME_HI_B         56000U
+#define VID_ADAPT_HR_SEVERE_AVG_B       58000U
+#define VID_ADAPT_HR_SPIKE_FRAME_B      59500U
+#define VID_ADAPT_HR_SEVERE_SPIKE_B     60500U
+#define VID_ADAPT_HR_IMPROVE_MAX_B      58500U
+
+typedef enum {
+    VID_ADAPT_BUDGET_USB = 0,       /* 18..28 KB frame budget (USB-Serial/JTAG ~5.7 Mbps) */
+    VID_ADAPT_BUDGET_RECORDING = 1, /* 36..64 KB flash-recording budget (tier locked) */
+    VID_ADAPT_BUDGET_HIGH_RATE = 2, /* 36..48 KB null-sink / high-bitrate budget */
+} vid_adapt_budget_t;
+
 typedef struct {
     vid_res_tier_t tier;
-    int            jpeg_quality;      /* OV2640/OV3660: lower = better quality (12..36) */
+    int            jpeg_quality;      /* OV3660: OV3660 compression register value (12..60) */
     int            q_min;
     int            q_max;
     int            bad_epochs;
@@ -80,6 +95,15 @@ vid_adapt_action_t vid_adapt_update_mode(vid_adapt_state_t *st,
                                          uint32_t avg_frame_bytes,
                                          uint32_t max_frame_bytes,
                                          bool high_budget);
+
+vid_adapt_action_t vid_adapt_update_budget(vid_adapt_state_t *st,
+                                           float per_pct,
+                                           uint16_t rx_fps_x10,
+                                           uint32_t stale_drops,
+                                           int tx_rung,
+                                           uint32_t avg_frame_bytes,
+                                           uint32_t max_frame_bytes,
+                                           vid_adapt_budget_t budget);
 
 vid_adapt_action_t vid_adapt_update_ex(vid_adapt_state_t *st,
                                        float per_pct,

@@ -28,6 +28,6 @@ idf.py -B build-unified-c6 build
 idf.py -B build-unified-c6 -p /dev/ttyACM0 flash monitor
 ```
 
-The tracked `sdkconfig.defaults` + target-specific defaults configure the role defaults (`TX` on S3, `RX` on C6), 4 MB flash, shared `../partitions_ota.csv` dual-OTA table, and automatic rollback.
+The tracked `sdkconfig.defaults` + target-specific defaults configure the role defaults (`TX` on S3, `RX` on C6), 4 MB flash, shared `../partitions_ota.csv` dual-OTA table, automatic rollback, and the ESP32-C6 RX Wi-Fi TX-buffer trim (`DYNAMIC_TX_BUFFER_NUM=16`, `TX_BA_WIN=16`) matching `espnow-live-video` so video mode fits 2×62 KB RX frame buffers alongside viewer USB output.
 
-Measured image size (`2026-12-23`): `940,848 B` (ESP32-C6) / `941,776 B` (ESP32-S3), ~`941 KB` (~`48%` of the `1.92 MB` / `0x1E0000` dual-OTA slot) with full wireless OTA support (`tools/ota_push.py`).
+Measured image size (`2026-12-26`, ESP-IDF v6.1.1 + `espnow_mega_send()` WA): `1,044,336 B` (ESP32-C6) / `1,015,152 B` (ESP32-S3), ~`1.00 MB` (~`52–53%` of the `1.92 MB` / `0x1E0000` dual-OTA slot) with full wireless OTA support (`tools/ota_push.py`). Unified C6 video mode verified at `30.0 FPS` (`293` frames in `10 s`, `~29.3 FPS`, `rx_reasm_ms` p50 `6 ms` / max `14 ms`, Ch 13, RSSI `-60 dBm`) after allocating the two `62,178 B` RX buffers (`free=102,660 B / largest_8bit=86,016 B`).

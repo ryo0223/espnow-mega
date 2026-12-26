@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ESP-NOW Video</string>
+    <string name="reconnect">再接続</string>
+    <string name="wait_connect">ESP32-C6 レシーバーを USB OTG ケーブルで接続してください。</string>
+    <string name="osd_placeholder">RSSI -- dBm  CH --  FPS --\nFEC --  REASM -- ms  LAT --</string>
+</resources>

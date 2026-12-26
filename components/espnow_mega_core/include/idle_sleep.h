@@ -38,6 +38,11 @@ extern "C" {
 #define IDLE_SLEEP_WAKE_PERIOD_S      15U   /* Deep-sleep duration between timer wakes */
 #define IDLE_SLEEP_CONSOLE_GRACE_S    60U   /* Inhibit sleep for 60 s after console input */
 #define IDLE_SLEEP_USB_INHIBIT_DEFAULT false /* USB enumeration alone does not inhibit sleep */
+/* Camera-TX unlinked idle policy (used when VIDEO_IDLE_SLEEP_TIMEOUT_S > 0). */
+#define IDLE_RF_WAKE_WINDOW_MS         100U /* ESP-NOW RF wake window per interval (HELLO+listen) */
+#define IDLE_RF_WAKE_INTERVAL_MS       600U /* Connectionless wake interval (500 ms RF sleep + 100 ms window) */
+#define IDLE_RF_TO_DEEP_AFTER_S        1800U /* Default connectionless idle duration (30 min) before deep-sleep fallback */
+#define IDLE_DEEP_WAKE_WINDOW_MS       2000U /* Awake HELLO window after deep-sleep timer wake */
 
 typedef enum {
     IDLE_SLEEP_STAY_AWAKE       = 0,

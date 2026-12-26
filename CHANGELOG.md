@@ -2,6 +2,24 @@
 
 All notable changes to `espnow-mega` are documented in this file.
 
+## Unreleased
+
+### Added
+- **Standalone Android USB viewer (`android/`)**: portrait MJPEG viewer app for the ESP32-C6 USB-Serial/JTAG video bridge (Android 8.0+, no Gradle; `build_apk.sh` produces `espnow-live-video.apk`). Parses the 24-byte USB video header + JPEG, decodes on a worker with newest-frame drop, shows RSSI/CH/FPS/FEC/REASM/LAT/DROP OSD, and sends `viewer on` / `viewer off` / 1 Hz `viewer on` heartbeat over USB bulk OUT (`0x01`). Release APK is independent of ESP32 unified firmware.
+- **Viewer-aware C6 gating + camera-two-stage idle sleep**: C6 console supports `viewer on|off|ping|show`; when inactive (explicit off or 3 s heartbeat timeout) C6 suppresses HELLO_ACK/FEEDBACK and USB video output, releases the link, and only ACKs the selected TX MAC. S3 stops camera TX after 1.5 s without feedback, parks the camera, enters connectionless RF idle (100 ms wake / 600 ms interval) for up to `VIDEO_IDLE_SLEEP_TIMEOUT_S` (default 1800 s / 30 min), then periodic deep sleep (15 s deep, 2 s probe) and re-initializes the camera on ACK.
+- **OV3660 high-rate camera timing (S3 Sense TX)**: `tune_ov3660_framerate()` now reprograms the OV3660 PLL to VCO `300 MHz` / SYSCLK `75 MHz` / PCLK `12.5 MHz` and uses the sensor raw-window API (`set_res_raw`) for:
+  - **1080p30**: full `1920×1080` window (`HTS=2172`, `VTS=1151`) → `30.0 FPS`.
+  - **720p60**: centered `1280×720` 1:1 crop, no ISP scaler (`HTS=1480`, `VTS=845`) → `60.0 FPS`.
+  - **VGA fallback**: `60 MHz` SYSCLK / `12 MHz` PCLK at `10 MHz` XCLK.
+  - High-resolution init profiles now use `10 MHz` XCLK, and dynamic-quality resolution tier downgrade requires 6 bad epochs (`3 s`) to avoid transient startup/link-outage degradation.
+  - Hardware-verified on null-sink high-rate (Ch 12/13, RSSI `-60..-62 dBm`): `1080p30` `res=1920×1080` / `30.0 FPS` / `avg 46–54 KB` / `drop=0`; `720p60` `res=1280×720` / `59.8–60.0 FPS` / `avg 41–44 KB` / `drop=0` on both FVI2 and MoQ-Now Lite.
+
+### Fixed
+- **C6 FPS telemetry / Android OSD**: C6 `rx_fps_x10` is now updated only from the fixed 1 Hz stats window (no variable feedback-interval overwrite, removing 3.8→48 FPS spikes); Android OSD displays a 1-second decoded-frame FPS measured in the app instead of the raw header.
+- **720p over Full-Speed USB**: 720p USB profile uses Q63 (max compression), HD USB budget 36 KB at auto 20 fps, `VID_TX_DEFAULT_Q=63`; hardware-verified stable 720p 20.0 fps, ~29 KB/frame, 4.7–4.9 Mbps, PER 0%, C6 RX 19–20 fps, app display ~19.5–20 fps.
+- **C6 USB output wedging recovery**: Android app clears endpoint halt (`CLEAR_FEATURE(ENDPOINT_HALT)`) on both USB endpoints, the reconnect button restarts the reader even if a stale reader is marked running, and C6 USB viewer commands are handled without interfering with the binary JPEG stream.
+- **Unified C6 video RX OOM**: Added the ESP32-C6 Wi-Fi TX buffer trim (`CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16`, `CONFIG_ESP_WIFI_TX_BA_WIN=16`) to `espnow-mega-unified/sdkconfig.defaults.esp32c6`, matching `espnow-live-video`. Hardware-verified on ESP32-C6: video-mode boot heap `free=238,712 B / largest_8bit=221,184 B` before allocating the two `62,178 B` RX frame buffers, `free=102,660 B / largest_8bit=86,016 B` after (no OOM). Pushed the unified S3 image (`1,015,152 B`) wirelessly via signed `tools/ota_push.py` (`3.16 s`, `313.6 KB/s`), switched to unified video mode, and verified live `1280×720` MJPEG: `293` frames in `10 s` (`~29.3 FPS`, reported `30.0 FPS`), `21.1 KB` avg frame, `rx_reasm_ms` p50 `6 ms` / max `14 ms`, Ch 13, RSSI `-60 dBm`.
+
 ## v0.2.0 (2026-12-26)
 
 ### Added
@@ -58,7 +76,7 @@ All notable changes to `espnow-mega` are documented in this file.
 - **Video dynamic quality**: 480p (`VGA`) fallback now recovers directly to 720p after 6 clean epochs (3 s) when TX rung `>= 7` and RX FPS `>= 18 FPS`.
 - **`tools/pi-rx` build**: `Makefile` now links `mega_vec_c.c` alongside `fec_rs2.c`, fixing host test/binary link errors introduced by the SIMD `mega_vec` merge.
 - **Video fixed-channel handshake & remote recovery (hardware-validated)**: TX unicast `HELLO` now retries on the configured `fixed_ch` when Ch11 gets no ACK, using a valid HT40 secondary channel (`chan_select_ht40_secondary`) so Ch1 fallback actually tunes; RX `HELLO_ACK` is sent on the channel the `HELLO` arrived on rather than hard-coded Ch11; RX remote-config requests retry on `fixed_ch` when unlinked; and the RX link watchdog stays extended while remote TX is stopped (`remote stop`) so a delayed `remote start` succeeds. Verified authenticated (`mega_auth` PSK) and unauthenticated remote commands (`show/q/fps/stop/start/sleep/fb/reboot`) and signed/unsigned wireless OTA (`~298–306 KB/s`) in unicast mode.
-- **C6 Video RX heap / `viewer.py` (hardware-validated)**: Default C6 Wi-Fi buffer counts in `espnow-live-video/sdkconfig.defaults.esp32c6` reduced (`STATIC_RX=8`, `DYNAMIC_RX=32`, `DYNAMIC_TX=16`, `BA_WIN=16`) to leave room for `2×107 KB` frame buffers + deferred-FEC ring + USB-Serial/JTAG driver/TX ring. Verified `viewer.py` snapshot + 3s MP4 recording on C6 USB: `30 FPS`, `~2.2 Mbps`, `92 frames/3.03s` at `Ch 1`, `RSSI -45 dBm`, `FEC +0`. (Unified C6 video mode still hits a 2×107 KB OOM with its high Wi-Fi buffer config — follow-up.)
+- **C6 Video RX heap / `viewer.py` (hardware-validated)**: Default C6 Wi-Fi TX buffer counts in `espnow-live-video/sdkconfig.defaults.esp32c6` reduced (`DYNAMIC_TX=16`, `TX_BA_WIN=16`) to leave room for the 2×62 KB RX frame buffers (`60 KB` cap) + deferred-FEC ring + USB-Serial/JTAG driver/TX ring. Verified `viewer.py` snapshot + 3s MP4 recording on C6 USB: `30 FPS`, `~2.2 Mbps`, `92 frames/3.03s` at `Ch 1`, `RSSI -45 dBm`, `FEC +0`.
 
 ---
 

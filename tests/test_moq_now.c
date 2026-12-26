@@ -386,9 +386,100 @@ static void test_moq_now_late_join_key_sync_and_pacing(void) {
     free(rx);
 }
 
+static void test_moq_now_cancel_and_frag_stats(void) {
+    moq_now_tx_t *tx = calloc(1, sizeof(*tx));
+    moq_now_rx_t *rx = calloc(1, sizeof(*rx));
+    test_tx_rel_t trel;
+    test_rx_rec_t rrec;
+    memset(&trel, 0, sizeof(trel));
+    memset(&rrec, 0, sizeof(rrec));
+    moq_now_tx_init(tx, on_tx_release, &trel);
+    moq_now_rx_init(rx, on_rx_obj, &rrec);
+
+    static uint8_t tx_buf[3000];
+    static uint8_t rx_buf[4096];
+    static uint8_t par_buf[2 * 2 * MOQ_NOW_MAX_PAYLOAD];
+    fill_pattern(tx_buf, sizeof(tx_buf), 5);
+    assert(moq_now_rx_bind_track(rx, MOQ_TRACK_VIDEO, rx_buf, sizeof(rx_buf),
+                                 par_buf, sizeof(par_buf), false));
+
+    moq_now_obj_desc_t desc = {
+        .track_id = MOQ_TRACK_VIDEO,
+        .group_id = 1,
+        .object_id = 0,
+        .priority = MOQ_PRIO_VIDEO_KEY,
+        .ttl_10ms = 20,
+        .flags = MOQ_FLAG_KEY_OBJ | MOQ_FLAG_END_OF_GROUP,
+        .fec_k = 8,
+        .fec_m = 2,
+        .fec_d = 1,
+        .data = tx_buf,
+        .len = sizeof(tx_buf),
+    };
+    assert(moq_now_tx_enqueue(tx, &desc, 1000U));
+    uint8_t pkt[MOQ_NOW_MAX_PKT_LEN];
+    uint8_t prio = 255;
+    size_t plen = moq_now_tx_next_pkt(tx, 1000U, pkt, sizeof(pkt), &prio);
+    assert(plen > MOQ_NOW_HDR_LEN && prio == MOQ_PRIO_VIDEO_KEY);
+    assert(moq_now_tx_pending_count(tx) == 1U);
+    moq_now_tx_cancel(tx);
+    assert(moq_now_tx_pending_count(tx) == 0U);
+    assert(trel.dropped_cnt == 1U && trel.completed_cnt == 0U);
+
+    /* Complete object with 1 lost data fragment recovered by FEC: 3 data + 2 parity packets */
+    desc.group_id = 2;
+    desc.fec_k = 2;
+    desc.fec_m = 1;
+    assert(moq_now_tx_enqueue(tx, &desc, 2000U));
+    uint8_t pkts[8][MOQ_NOW_MAX_PKT_LEN];
+    size_t lens[8];
+    int n = 0;
+    while (n < 8) {
+        size_t l = moq_now_tx_next_pkt(tx, 2000U, pkts[n], MOQ_NOW_MAX_PKT_LEN, &prio);
+        if (l == 0U) break;
+        lens[n++] = l;
+    }
+    assert(n == 5);
+    for (int i = 0; i < n; i++) {
+        moq_now_hdr_t h;
+        memcpy(&h, pkts[i], sizeof(h));
+        bool parity = (h.ver_flags & MOQ_FLAG_PARITY) != 0U;
+        if (!parity && h.frag_idx == 1U) continue;
+        assert(moq_now_rx_on_pkt(rx, pkts[i], lens[i]));
+    }
+    assert(rrec.count == 1U && rrec.last_len == sizeof(tx_buf));
+    assert(memcmp(rrec.last_copy, tx_buf, sizeof(tx_buf)) == 0);
+    assert(rx->stats.data_frags_ok == 2U);
+    assert(rx->stats.data_frags_lost == 1U);
+    assert(rx->stats.fec_recovered == 1U);
+
+    /* Incomplete object superseded by next object accounts missing frags */
+    desc.group_id = 3;
+    desc.fec_k = 0;
+    desc.fec_m = 0;
+    assert(moq_now_tx_enqueue(tx, &desc, 3000U));
+    plen = moq_now_tx_next_pkt(tx, 3000U, pkt, sizeof(pkt), &prio);
+    assert(plen > MOQ_NOW_HDR_LEN);
+    assert(moq_now_rx_on_pkt(rx, pkt, plen));
+    desc.group_id = 4;
+    desc.len = 100;
+    assert(moq_now_tx_enqueue(tx, &desc, 3100U));
+    plen = moq_now_tx_next_pkt(tx, 3100U, pkt, sizeof(pkt), &prio);
+    assert(plen > MOQ_NOW_HDR_LEN);
+    assert(moq_now_rx_on_pkt(rx, pkt, plen));
+    assert(rrec.count == 2U);
+    assert(rx->stats.objs_incomplete == 1U);
+    assert(rx->stats.data_frags_ok == 4U);
+    assert(rx->stats.data_frags_lost == 3U);
+
+    free(tx);
+    free(rx);
+}
+
 void test_moq_now_all(void) {
     test_moq_now_header_and_catalog();
     test_moq_now_priority_preemption_and_ttl();
     test_moq_now_rs4_interleave_burst_and_tail();
     test_moq_now_late_join_key_sync_and_pacing();
+    test_moq_now_cancel_and_frag_stats();
 }

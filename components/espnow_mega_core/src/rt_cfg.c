@@ -618,6 +618,25 @@ rt_cfg_cmd_t rt_cfg_parse_line(const char *line) {
             out.type = RT_CFG_CMD_INVALID;
             return out;
         }
+        if (ntok == 3 && ascii_strieq(tok[1], "moq")) {
+            if (ascii_strieq(tok[2], "on")) {
+                out.type = RT_CFG_CMD_REMOTE_VID_MOQ;
+                out.vid_moq = 1U;
+                return out;
+            }
+            if (ascii_strieq(tok[2], "off")) {
+                out.type = RT_CFG_CMD_REMOTE_VID_MOQ;
+                out.vid_moq = 0U;
+                return out;
+            }
+            if (ascii_strieq(tok[2], "reset") || ascii_strieq(tok[2], "default")) {
+                out.type = RT_CFG_CMD_REMOTE_VID_MOQ;
+                out.vid_moq = 0xFFU;
+                return out;
+            }
+            out.type = RT_CFG_CMD_INVALID;
+            return out;
+        }
         if (ntok == 4 && ascii_strieq(tok[1], "sleep") && ascii_strieq(tok[2], "now")) {
             const char *ns = tok[3];
             if (*ns == '\0') {
@@ -2337,18 +2356,27 @@ static void rt_cfg_handle_line(const char *line) {
             }
             return;
 
+        case RT_CFG_CMD_REMOTE_VID_MOQ:
+            if (s_remote_cb) {
+                uint16_t arg = (cmd.vid_moq == 0xFFU) ? REMOTE_CFG_VID_RESET_ARG : (uint16_t)cmd.vid_moq;
+                (void)s_remote_cb((uint8_t)REMOTE_CFG_OP_SET_VID_MOQ, arg);
+            } else {
+                rt_cfg_console_reply('W', "Command 'remote' is not registered on this build");
+            }
+            return;
+
         case RT_CFG_CMD_HELP:
             if (s_bench_cfg_enabled) {
-                rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'sleep <now [sec]|10..3600|off|usb on|off|reset>' | 'remote <show|chan|role|mode|sleep [now]|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'role <tx|rx|reset>' | 'peer <AA:BB:CC:DD:EE:FF|reset>' | 'sleep <now [sec]|10..3600|off|usb on|off|reset>' | 'remote <show|chan|role|mode|moq|sleep [now]|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
                                      s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             } else if (s_vid_cfg_enabled && s_vid_cfg_is_tx) {
-                rt_cfg_console_reply('I', "Commands: 'vid [show|reset]' | 'res <1080p|720p|vga|reset>' | 'q <4..63|reset>' | 'fb <1..6|reset>' | 'fps <5..60|auto|reset>' | 'sleep <now [sec]|10..3600|off|usb on|off|reset>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                rt_cfg_console_reply('I', "Commands: 'vid [show|reset]' | 'res <1080p|720p|vga|reset>' | 'q <4..63|reset>' | 'fb <1..6|reset>' | 'fps <5..60|auto|reset>' | 'moq [show|on|off|reset]' | 'sleep <now [sec]|10..3600|off|usb on|off|reset>' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
                                      s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             } else if (s_vid_cfg_enabled) {
-                rt_cfg_console_reply('I', "Commands: 'remote <show|mode|stop|start|res <1080p|720p|vga|reset>|q <4..63|reset>|fb <1..6|reset>|fps <5..60|auto|reset>|sleep <now [sec]|10..3600|off>|chan <1..13|auto>|reboot>' | 'sleep now [sec]' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                rt_cfg_console_reply('I', "Commands: 'remote <show|mode|stop|start|res <1080p|720p|vga|reset>|q <4..63|reset>|fb <1..6|reset>|fps <5..60|auto|reset>|moq <on|off|reset>|sleep <now [sec]|10..3600|off>|chan <1..13|auto>|reboot>' | 'moq [show|on|off|reset]' | 'sleep now [sec]' | 'chan <1..13|auto|reset>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
                                      s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             } else {
-                rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'sleep <now [sec]|10..3600|off|reset>' | 'remote <show|chan|mode|sleep now|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
+                rt_cfg_console_reply('I', "Commands: 'chan <1..13|auto|reset>' | 'sleep <now [sec]|10..3600|off|reset>' | 'remote <show|chan|mode|moq|sleep now|reboot>' | 'ota [status|send|rollback|abort]' | 'reboot'%s",
                                      s_app_mode_enabled ? " | 'mode <bench|video|still|reset>'" : "");
             }
             return;

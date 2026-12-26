@@ -34,6 +34,8 @@ bool remote_cfg_op_valid(uint8_t op, uint16_t arg0) {
             return (arg0 <= 2U) || (arg0 == REMOTE_CFG_VID_RESET_ARG); /* 0=bench, 1=video, 2=still, 0xFFFF=reset */
         case REMOTE_CFG_OP_SLEEP_NOW:
             return (arg0 == 0U) || idle_sleep_timeout_valid(arg0); /* 0=saved/default, 10..3600=sec */
+        case REMOTE_CFG_OP_SET_VID_MOQ:
+            return (arg0 <= 1U) || (arg0 == REMOTE_CFG_VID_RESET_ARG); /* 0=off, 1=on, 0xFFFF=reset */
         default:
             return false;
     }
@@ -364,6 +366,7 @@ const char *remote_cfg_op_name(remote_cfg_op_t op) {
         case REMOTE_CFG_OP_SET_TX_RUN:  return "tx";
         case REMOTE_CFG_OP_SET_APP_MODE: return "mode";
         case REMOTE_CFG_OP_SLEEP_NOW:    return "sleep_now";
+        case REMOTE_CFG_OP_SET_VID_MOQ:  return "moq";
         default:                        return "unknown";
     }
 }

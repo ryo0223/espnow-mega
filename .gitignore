@@ -5,6 +5,8 @@ espnow-cli
 rpinow-cli
 test_core
 test_core_san
+test_codec_vec
+test_codec_vec_san
 
 # ESP-IDF build & generated config artifacts
 **/build/

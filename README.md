@@ -70,7 +70,7 @@ Full methodology, historical baselines, SIMD FEC microbenchmarks, and 5-minute r
 ### Live Video & Still Photo
 - **Both-ends ESP-IDF v6.1.1 720p30 (`1280×720` MJPEG, `2026-12-26`, `S3 TX → C6 RX`, `espnow_mega_send()` ON, 65 s):** **`29.84 FPS`** steady (min `28` / max `30`), **`5.40 Mbps`** steady, **`1,936 / 1,936`** valid JPEGs, `Ch 12`, `RSSI -40.9 dBm`, `rx_reasm_ms` **p50 `4.0 ms` / p95 `7.0 ms`**, `10/10` lost chunks recovered by FEC, 0 disconnects / 0 stalls >1 s, automatic USB recovery in `0.124 s` after 72 s closed-port streaming.
 - **720p30 Live Stream (`1280×720` MJPEG, Ch 13):** **`29.9 FPS / 5.12 Mbps`**, `FEC +0`, `reasm p95 = 16 ms` (photo above).
-- **1080p Desk (`1920×1080` MJPEG):** **`23 FPS / 12.47 Mbps`** over the air (`0` drops); host recording via C6 USB-Serial/JTAG is bounded by the ~`5.7 Mbps` CDC ceiling.
+- **1080p Desk (`1920×1080` MJPEG):** **`30.0 FPS / ~12–13.5 Mbps`** over the air (`0` drops, null-sink high-rate; `RSSI -60 dBm`), **`720p60`** **`59.8–60.0 FPS / 20–22 Mbps`** (`0` drops); host recording via C6 USB-Serial/JTAG remains bounded by the ~`5.7 Mbps` CDC ceiling.
 - **Unified `v0.1.0` mode switching (`2026-12-23`):** one ~`941 KB` image; all `mode bench|video|still|reset` and `remote mode ...` switches verified, 720p video at ~`30 FPS`, wireless OTA verified.
 - **Still Photo (`2048×1536` QXGA JPEG):** `v0.0.4` baseline (`~1 m`) `~79.6 KB` per photo in `51–60 ms` (`10.9–12.8 Mbps`); **unified `v0.1.0` hardware-verified (`2026-12-23`):** **`187.9 KB` in `81 ms` (`19.00 Mbps`, PER `0%`, RSSI `-61 dBm`, `HT40 MCS7L`)**.
 
@@ -100,6 +100,7 @@ See [`components/espnow_mega_core/README.md`](components/espnow_mega_core/README
 | [`examples/simd-step0-bench/`](examples/simd-step0-bench/) | Standalone FEC `RS(K, M)` & crypto microbenchmark firmware for ESP32-S3 PIE vs `c_opt` A/B profiling |
 | [`examples/espnow-video-repro/`](examples/espnow-video-repro/) | Minimal zero-camera ESP-NOW TX completion stall reproducer + ESP-IDF v5.4.5 vs v6.1.1 Stage A/B/C A/B evidence |
 | [`espnow-mega-unified/`](espnow-mega-unified/) | Bench + live-video + still-photo in one firmware, NVS-persisted mode switching (`mode bench\|video\|still`, `remote mode ...`) |
+| [`android/`](android/) | Standalone Android USB-OTG viewer app for the ESP32-C6 video bridge (no ESP firmware; see [android/README.md](android/README.md)) |
 | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | Wire formats (`FNOW`, `FDAT`, `FVI2`, `RCFG`, `OTA1`, `MQ`/`MCAT`), FEC, rate control, remote config, and telemetry specification |
 | [`docs/espressif-idf611-s3-espnow-tx-freeze-issue.md`](docs/espressif-idf611-s3-espnow-tx-freeze-issue.md) | Upstream bug-report draft for the ESP-IDF v6.1.1 ESP32-S3 ESP-NOW TX completion deadlock |
 | [`BENCHMARKS.md`](BENCHMARKS.md) | Full verified benchmark tables, SIMD FEC microbenchmarks, and historical progression |
@@ -136,6 +137,8 @@ python3 espnow-live-video/viewer.py --port /dev/ttyACM0
 # Accessible from LAN / Tailscale:
 python3 espnow-live-video/viewer.py --port /dev/ttyACM0 --http-host 0.0.0.0 --http-port 8080
 ```
+
+**Android USB viewer (optional, separate APK):** connect the C6 receiver to an Android phone with USB OTG and install the standalone app (`android/README.md`). It displays the same C6 USB JPEG stream in portrait and sends `viewer on/off` heartbeats over USB bulk OUT so the C6 only ACKs/FEEDBACKs the selected camera while the app is foreground. The APK is independent of the ESP32 unified firmware.
 
 **Open-loop multi-receiver broadcast (1 TX → N passive RX):** build TX/RX with `CONFIG_VIDEO_BCAST_MULTI_RX=y` (TX `CONFIG_VIDEO_BCAST_GROUP_ID` / `STREAM_ID`, optional `CONFIG_VIDEO_BCAST_ADAPT_LEADER=y`; at most one RX with `CONFIG_VIDEO_BCAST_LEADER_FB=y`; `CONFIG_VIDEO_BCAST_FORCE_HT20=y` when an HT20-only ESP32-C3 RX joins). That build also compiles the unicast 1:1 path: `bcast show` reports active/next/default mode, and `bcast off` / `bcast on` / `bcast reset` persist to NVS (`mega_cfg/vid_bcast`) and auto-reboot to switch without reflashing. Wireless OTA and RX `remote ...` commands stay unicast ESP-NOW in both modes (RX resolves the TX MAC from `BCST`/`FVI2` learning or bonded `last_peer` and uses the active broadcast channel; TX remote-config worker starts unconditionally and validates/learns the RX peer); the selected `vid_bcast` mode survives OTA/remote reboots. Switch both TX and RX to the same mode before remote OTA. Passive receivers transmit zero RF and can run headless with `CONFIG_VIDEO_RX_NULL_SINK=y`; dump stats via the `bstats [show|hist|nvs|clear]` console command. For 2–8 RX macro-diversity aggregation + election, see [`tools/pi-rx/README.md`](tools/pi-rx/README.md).
 
@@ -190,7 +193,7 @@ mode video             # save to NVS and auto-reboot when switching from the act
 remote mode still      # switch the linked peer over ESP-NOW and reboot it (unified peer required)
 mode reset             # clear NVS override; reboot if the compile default differs
 ```
-The unified image is ~`941 KB` (measured `940,848 B` ESP32-C6 / `941,776 B` ESP32-S3, ~`48%` of the `1.92 MB` / `0x1E0000` OTA slot) and keeps full wireless OTA support (`tools/ota_push.py`).
+The unified image is ~`1.00 MB` (measured `2026-12-26`, ESP-IDF v6.1.1 + `espnow_mega_send()` WA: `1,044,336 B` ESP32-C6 / `1,015,152 B` ESP32-S3, ~`52–53%` of the `1.92 MB` / `0x1E0000` OTA slot) and keeps full wireless OTA support (`tools/ota_push.py`).
 
 ### 5. Periodic Still-Photo Transfer (`examples/still-photo-test`)
 1. Flash **RX Bridge** (`esp32c6`, `Device Role: RX` in `idf.py menuconfig`) and note its MAC address.

@@ -125,6 +125,16 @@ void moq_now_tx_init(moq_now_tx_t *tx, moq_now_tx_release_cb_t release_cb, void 
     tx->cache_slot_idx = -1;
 }
 
+void moq_now_tx_cancel(moq_now_tx_t *tx) {
+    if (!tx) return;
+    for (int i = 0; i < (int)MOQ_NOW_TX_QUEUE_CAP; i++) {
+        if (tx->slots[i].active) {
+            tx_release_slot(tx, i, false);
+        }
+    }
+    tx->cache_slot_idx = -1;
+}
+
 static bool slot_is_expired(const moq_now_tx_slot_t *s, uint32_t now_ms) {
     if (s->ttl_10ms == 0U) return false;
     uint32_t age_ms = now_ms - s->tx_ts_ms;
@@ -637,6 +647,7 @@ static bool rx_try_complete_track(moq_now_rx_t *rx, uint8_t track_id) {
     t->delivered = true;
     rx->stats.objs_delivered++;
     rx->stats.fec_recovered += recovered;
+    rx->stats.data_frags_lost += recovered;
 
     /* Auto-decode Track 0 Catalog */
     if (track_id == MOQ_TRACK_CATALOG) {
@@ -721,6 +732,7 @@ bool moq_now_rx_on_pkt(moq_now_rx_t *rx, const uint8_t *pkt, size_t len) {
         }
         if (t->has_cur && !t->delivered) {
             rx->stats.objs_incomplete++;
+            rx->stats.data_frags_lost += (uint32_t)(t->cur_total_frags - t->data_rcvd);
         }
         rx_reset_track_meta(t, &h);
     }
@@ -750,6 +762,7 @@ bool moq_now_rx_on_pkt(moq_now_rx_t *rx, const uint8_t *pkt, size_t len) {
             }
             t->present[h.frag_idx] = true;
             t->data_rcvd++;
+            rx->stats.data_frags_ok++;
             if (t->cur_fec_k > 0U && t->cur_fec_m > 0U) {
                 uint8_t blk = (uint8_t)(h.frag_idx / t->cur_fec_k);
                 t->block_data_rcvd[blk]++;

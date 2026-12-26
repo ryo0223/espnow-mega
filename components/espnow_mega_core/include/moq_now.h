@@ -226,6 +226,10 @@ typedef struct {
 
 void moq_now_tx_init(moq_now_tx_t *tx, moq_now_tx_release_cb_t release_cb, void *release_ctx);
 
+/* Cancel all active queued objects (e.g., on frame deadline/OTA preemption); releases slots
+ * with completed=false and resets the internal parity cache cursor. */
+void moq_now_tx_cancel(moq_now_tx_t *tx);
+
 /* Enqueue an object for prioritized delivery. Returns true if accepted. */
 bool moq_now_tx_enqueue(moq_now_tx_t *tx, const moq_now_obj_desc_t *desc, uint32_t now_ms);
 
@@ -310,6 +314,8 @@ typedef struct {
     uint32_t objs_incomplete;
     uint32_t fec_recovered;
     uint32_t catalog_updates;
+    uint32_t data_frags_ok;     /* Unique data fragments accepted on air */
+    uint32_t data_frags_lost;   /* Declared data fragments missing on air (incl. FEC-recovered) */
 } moq_now_rx_stats_t;
 
 typedef struct {

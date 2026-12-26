@@ -124,6 +124,7 @@ typedef enum {
     RT_CFG_CMD_OTA_PING        = 50, /* "ota ping" -> "OTA_HOST_PONG" */
     RT_CFG_CMD_SLEEP_NOW       = 51, /* "sleep now [10..3600]" */
     RT_CFG_CMD_REMOTE_SLEEP_NOW = 52, /* "remote sleep now [10..3600]" */
+    RT_CFG_CMD_REMOTE_VID_MOQ  = 53, /* "remote moq <on|off|reset|default>" */
 } rt_cfg_cmd_type_t;
 
 typedef struct {
@@ -145,6 +146,7 @@ typedef struct {
     uint8_t           vid_fb;            /* Valid for VID_FB_SET / REMOTE_VID_FB (1..6, 0=reset) */
     uint8_t           vid_fps;           /* Valid for VID_FPS_SET / REMOTE_VID_FPS (0=auto, 5..60, 0xFF=reset) */
     uint8_t           app_mode;          /* Valid for APP_MODE_SET / REMOTE_APP_MODE (0..2, 0xFF=reset) */
+    uint8_t           vid_moq;           /* Valid for REMOTE_VID_MOQ (0=off, 1=on, 0xFF=reset) */
 } rt_cfg_cmd_t;
 
 /* Pure-C resolver: prefers valid NVS value (0 or JP 1..13), else valid Kconfig default, else 0 (auto). */

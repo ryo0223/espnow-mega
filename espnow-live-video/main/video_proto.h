@@ -16,6 +16,7 @@
 #define VID_FLAG_PARITY_P1    (1U << 1)
 #define VID_FLAG_RS4          (1U << 2) /* Cauchy RS(K,M) parity (pidx = chunk_idx & 0x3, M <= 4) */
 #define VID_FB_FLAG_RECORDING (1U << 0) /* RX is recording to flash (lift USB 5.7 Mbps dynamic-Q cap) */
+#define VID_FB_FLAG_HIGH_RATE (1U << 1) /* RX is null-sink/no-USB (lift dynamic-Q cap to high-rate band) */
 
 #define VID_CHUNK_PAYLOAD_MAX (ESP_NOW_MAX_DATA_LEN_V2 - 24) /* 1446 bytes */
 #define VID_MAX_FRAME_BYTES   (104 * 1024)

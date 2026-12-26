@@ -96,6 +96,26 @@ menu "ESP-NOW Live Video Config"
             When disabled, only unicast is compiled and 'bcast on/off' reports
             unsupported. Disabled by default (preserves unicast-only builds).
 
+    config VIDEO_MOQ_ENABLE
+        bool "Compile MoQ-Now Lite video data plane (runtime 'moq on|off|reset')"
+        default y
+        help
+            Compiles the MoQ-Now Lite (MQ/MCAT) frame transport alongside the
+            legacy FVI2 chunk transport. The active data plane is selected at
+            runtime via 'moq <on|off|show|reset>' (persisted in NVS
+            'mega_cfg/vid_moq') and takes effect after reboot; it is orthogonal
+            to 'bcast'. Both TX and RX must select the same data plane.
+
+    config VIDEO_MOQ_DEFAULT
+        bool "Default to MoQ-Now Lite data plane ('moq reset' target)"
+        depends on VIDEO_MOQ_ENABLE
+        default n
+        help
+            When enabled, 'moq reset' (and first boot without NVS) selects the
+            MoQ-Now Lite data plane. Initial default is legacy FVI2 chunks;
+            flip to y after the hardware A/B benchmark confirms MoQ is equal
+            or better.
+
     config VIDEO_BCAST_GROUP_ID
         int "Broadcast group ID (1..255; 0=RX accept any group)"
         depends on VIDEO_BCAST_MULTI_RX
@@ -199,6 +219,19 @@ menu "ESP-NOW Live Video Config"
         help
             Abort transmitting an in-progress frame if it exceeds this deadline so the next latest frame is sent.
 
+    config VIDEO_IDLE_SLEEP_TIMEOUT_S
+        int "Video TX unlinked sleep grace timeout (seconds, 0=disabled)"
+        depends on VIDEO_ROLE_TX
+        range 0 3600
+        default 1800
+        help
+            After link loss/no ACK: stop camera TX immediately, park the camera, and
+            enter connectionless RF idle (100 ms wake window every 600 ms) so video
+            can resume quickly. If no ACK returns for this many seconds (default
+            1800 = 30 min), fall back to periodic deep sleep (15 s deep, 2 s wake
+            probe). 0 disables idle sleep; 1..9 invalid/treated disabled;
+            valid nonzero values are 10..3600.
+
     config VIDEO_FLASH_REC
         bool "Enable RX flash burst recording (record/dump/erase console commands, experimental)"
         depends on VIDEO_ROLE_RX
@@ -239,7 +272,7 @@ menu "ESP-NOW Live Video Config"
             PSRAM frame buffers. Falls back to serial capture if task creation fails.
 
     config VIDEO_RX_NULL_SINK
-        bool "Enable RX Null-Sink mode (decode/FEC/account then discard frames, no USB JPEG)"
+        bool "Enable RX Null-Sink mode (skip USB JPEG output)"
         depends on VIDEO_ROLE_RX
         default n
         help

@@ -176,6 +176,20 @@ menu "ESP-NOW Mega Unified Firmware"
             bool "Use ESP-NOW broadcast (no-ACK) for video data+FEC chunks"
             default n
 
+        config VIDEO_MOQ_ENABLE
+            bool "Compile MoQ-Now Lite video data plane (runtime 'moq on|off|reset')"
+            default y
+            help
+                Compiles the MoQ-Now Lite (MQ/MCAT) frame transport alongside the
+                legacy FVI2 chunk transport. Selected at runtime via
+                'moq <on|off|show|reset>' (NVS 'mega_cfg/vid_moq', reboot apply).
+                Orthogonal to bcast; both TX and RX must select the same plane.
+
+        config VIDEO_MOQ_DEFAULT
+            bool "Default to MoQ-Now Lite data plane ('moq reset' target)"
+            depends on VIDEO_MOQ_ENABLE
+            default n
+
         config VIDEO_TX_PACING_ADAPTIVE
             bool "Enable adaptive TX packet pacing"
             default y
@@ -188,6 +202,19 @@ menu "ESP-NOW Mega Unified Firmware"
             int "TX stale-frame abort deadline (ms)"
             range 40 500
             default 120
+
+        config VIDEO_IDLE_SLEEP_TIMEOUT_S
+            int "Video TX unlinked sleep grace timeout (seconds, 0=disabled)"
+            depends on VIDEO_ROLE_TX
+            range 0 3600
+            default 1800
+            help
+                After link loss/no ACK: stop camera TX immediately, park the camera, and
+                enter connectionless RF idle (100 ms wake window every 600 ms) so video
+                can resume quickly. If no ACK returns for this many seconds (default
+                1800 = 30 min), fall back to periodic deep sleep (15 s deep, 2 s wake
+                probe). 0 disables idle sleep; 1..9 invalid/treated disabled;
+                valid nonzero values are 10..3600.
 
         config VIDEO_FLASH_REC
             bool "Enable RX flash burst recording (experimental)"

@@ -1293,9 +1293,9 @@ static void test_vid_adapt(void) {
     a = vid_adapt_update_ex(&st, 0.0f, 250, 0, 12, 14000U, 20000U);
     assert(a.changed_quality && a.new_quality == 24);
 
-    /* Persistent oversized frames saturating q_max=36 on 1080p downgrade to 720p to preserve FPS */
+    /* Persistent oversized frames saturating q_max=36 on 1080p downgrade to 720p after 6 bad epochs */
     vid_adapt_init(&st, VID_TIER_FHD, 36);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 5; i++) {
         a = vid_adapt_update_ex(&st, 0.0f, 130, 0, 12, 36000U, 50000U);
         assert(!a.changed_tier);
     }
@@ -1321,6 +1321,20 @@ static void test_vid_adapt(void) {
         a = vid_adapt_update_mode(&st, 0.0f, 120, 0, 12, 90000U, 98000U, true);
         assert(!a.changed_tier && st.tier == VID_TIER_FHD);
     }
+
+    /* 3b. High-rate budget (RX null-sink/no-USB): lifts dynamic-Q ceiling to 40..54 KB */
+    vid_adapt_init(&st, VID_TIER_FHD, 20);
+    a = vid_adapt_update_budget(&st, 0.0f, 150, 0, 12, 45000U, 50000U, VID_ADAPT_BUDGET_HIGH_RATE);
+    assert(!a.changed_quality && !a.changed_tier && st.jpeg_quality == 20 && st.tier == VID_TIER_FHD);
+    a = vid_adapt_update_budget(&st, 0.0f, 150, 0, 12, 57000U, 60000U, VID_ADAPT_BUDGET_HIGH_RATE);
+    assert(a.changed_quality && a.new_quality == 22);
+    vid_adapt_init(&st, VID_TIER_HD, 30);
+    for (int i = 0; i < 2; i++) {
+        a = vid_adapt_update_budget(&st, 0.0f, 300, 0, 12, 30000U, 40000U, VID_ADAPT_BUDGET_HIGH_RATE);
+        assert(!a.changed_quality);
+    }
+    a = vid_adapt_update_budget(&st, 0.0f, 300, 0, 12, 30000U, 40000U, VID_ADAPT_BUDGET_HIGH_RATE);
+    assert(a.changed_quality && a.new_quality == 28);
 
     /* 4. Flash recorder header CRC & bounds validation */
     vid_rec_hdr_t rh;
@@ -3662,6 +3676,26 @@ static void test_remote_cfg(void) {
     assert(rc.type == RT_CFG_CMD_REMOTE_APP_MODE && rc.app_mode == RT_CFG_APP_MODE_RESET);
     rc = rt_cfg_parse_line("remote mode bogus");
     assert(rc.type == RT_CFG_CMD_INVALID);
+
+    rc = rt_cfg_parse_line("remote moq on");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_MOQ && rc.vid_moq == 1U);
+    rc = rt_cfg_parse_line("remote moq off");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_MOQ && rc.vid_moq == 0U);
+    rc = rt_cfg_parse_line("remote moq reset");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_MOQ && rc.vid_moq == 0xFFU);
+    rc = rt_cfg_parse_line("remote moq default");
+    assert(rc.type == RT_CFG_CMD_REMOTE_VID_MOQ && rc.vid_moq == 0xFFU);
+    rc = rt_cfg_parse_line("remote moq bogus");
+    assert(rc.type == RT_CFG_CMD_INVALID);
+
+    assert(strcmp(remote_cfg_op_name(REMOTE_CFG_OP_SET_VID_MOQ), "moq") == 0);
+    assert(remote_cfg_op_valid(REMOTE_CFG_OP_SET_VID_MOQ, 0U));
+    assert(remote_cfg_op_valid(REMOTE_CFG_OP_SET_VID_MOQ, 1U));
+    assert(remote_cfg_op_valid(REMOTE_CFG_OP_SET_VID_MOQ, REMOTE_CFG_VID_RESET_ARG));
+    assert(!remote_cfg_op_valid(REMOTE_CFG_OP_SET_VID_MOQ, 2U));
+    assert(remote_cfg_encode_req(buf, sizeof(buf), REMOTE_CFG_OP_SET_VID_MOQ, 1U, 29) == sizeof(remote_cfg_req_t));
+    assert(remote_cfg_decode_req(buf, sizeof(remote_cfg_req_t), &req) &&
+           req.op == REMOTE_CFG_OP_SET_VID_MOQ && req.arg0 == 1U && req.seq == 29);
 
     assert(strcmp(remote_cfg_op_name(REMOTE_CFG_OP_SET_APP_MODE), "mode") == 0);
     assert(remote_cfg_op_valid(REMOTE_CFG_OP_SET_APP_MODE, RT_CFG_APP_MODE_BENCH));
