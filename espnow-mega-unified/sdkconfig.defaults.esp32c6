@@ -2,6 +2,10 @@
 # ESP32-C6 RX (160 MHz max CPU, internal SRAM; Bench RX + Video RX + Still RX)
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
 
+# Seeed XIAO ESP32-C6 external u.FL antenna RF switch (GPIO3=0, GPIO14=1).
+# Initialized by each unified module's startup (bench/video wifi_init_common, still_app_main).
+CONFIG_XIAO_C6_RF_SWITCH=y
+
 # Video TX/RX heap headroom on C6 (matches espnow-live-video/sdkconfig.defaults.esp32c6):
 # Unified C6 mostly receives (small feedback/control TX only), so trim dynamic TX buffers/BA
 # window while keeping the full Wi-Fi RX buffers. Combined with the 60 KB RX frame-buffer
