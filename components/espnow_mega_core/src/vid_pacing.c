@@ -117,3 +117,92 @@ vid_bcast_metrics_t vid_bcast_compute_metrics(uint32_t tx_total_pkts,
     out.rx_goodput_mbps  = (tx_net_mbps > 0.0) ? (tx_net_mbps * (1.0 - unrecov_frac)) : 0.0;
     return out;
 }
+
+vid_bcast_metrics_t vid_bcast_compute_rx_metrics(uint32_t rx_pkts_delivered,
+                                                 uint32_t rx_unrecov_drops,
+                                                 uint32_t rx_fec_recov,
+                                                 double rx_goodput_mbps) {
+    vid_bcast_metrics_t out = { 0.0f, 0.0f, (rx_goodput_mbps > 0.0) ? rx_goodput_mbps : 0.0 };
+    uint64_t total = (uint64_t)rx_pkts_delivered + (uint64_t)rx_unrecov_drops;
+    if (total == 0ULL) {
+        return out;
+    }
+
+    double unrecov = (double)rx_unrecov_drops;
+    double raw_lost = (double)rx_unrecov_drops + (double)rx_fec_recov;
+    double total_d = (double)total;
+    if (raw_lost > total_d) {
+        raw_lost = total_d;
+    }
+
+    out.unrecov_drop_pct = (float)(100.0 * (unrecov / total_d));
+    out.raw_drop_pct     = (float)(100.0 * (raw_lost / total_d));
+    return out;
+}
+
+void vid_bcast_pace_init(vid_bcast_pace_ctrl_t *st, uint32_t base_pace_us, uint32_t max_pace_us) {
+    if (!st) {
+        return;
+    }
+    st->min_pace_us = base_pace_us;
+    if (base_pace_us == 0U) {
+        st->max_pace_us = 0U;
+        st->pace_us = 0U;
+        st->clean_epochs = 0U;
+        return;
+    }
+    st->max_pace_us = (max_pace_us >= base_pace_us) ? max_pace_us : base_pace_us;
+    st->pace_us = base_pace_us;
+    st->clean_epochs = 0U;
+}
+
+void vid_bcast_pace_reset(vid_bcast_pace_ctrl_t *st) {
+    if (!st) {
+        return;
+    }
+    st->pace_us = st->min_pace_us;
+    st->clean_epochs = 0U;
+}
+
+uint32_t vid_bcast_pace_update(vid_bcast_pace_ctrl_t *st, int rung,
+                               float unrecov_drop_pct, uint32_t max_burst_drop,
+                               uint32_t base_pkt_us) {
+    if (!st || st->min_pace_us == 0U) {
+        return 0U;
+    }
+
+    if (unrecov_drop_pct >= 5.0f || max_burst_drop >= 10U) {
+        /* Multiplicative backoff (+20%) on sustained loss or severe bursts */
+        uint32_t inc = st->pace_us / 5U;
+        if (inc < 15U) inc = 15U;
+        uint32_t next = st->pace_us + inc;
+        st->pace_us = (next > st->max_pace_us) ? st->max_pace_us : next;
+        st->clean_epochs = 0U;
+    } else if (unrecov_drop_pct >= 2.0f) {
+        /* Gentle step up on moderate sustained loss */
+        uint32_t next = st->pace_us + 10U;
+        st->pace_us = (next > st->max_pace_us) ? st->max_pace_us : next;
+        st->clean_epochs = 0U;
+    } else if (unrecov_drop_pct < 1.0f) {
+        /* Symmetric additive decrease back to base airtime floor after 1 clean epoch */
+        if (st->clean_epochs < 255U) {
+            st->clean_epochs++;
+        }
+        if (st->clean_epochs >= 1U && st->pace_us > st->min_pace_us) {
+            uint32_t dec = 20U;
+            st->pace_us = (st->pace_us > st->min_pace_us + dec)
+                              ? (st->pace_us - dec) : st->min_pace_us;
+        }
+    } else {
+        st->clean_epochs = 0U;
+    }
+
+    uint32_t eff = st->pace_us;
+    if (rung < VID_PACING_MID_RUNG) {
+        uint32_t low_p = vid_pacing_compute_us(rung, unrecov_drop_pct, true, base_pkt_us);
+        if (low_p > eff) {
+            eff = low_p;
+        }
+    }
+    return eff;
+}

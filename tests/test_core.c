@@ -246,6 +246,71 @@ static void test_vid_pacing_table(void) {
         assert(fabsf(m2.raw_drop_pct - 100.0f) < 1e-3f);
         assert(fabs(m2.rx_goodput_mbps - 0.0) < 1e-9);
     }
+
+    /* Interval-matched broadcast RX metrics (immune to TX/RX timer phase beat & urgent 100ms FB bursts) */
+    {
+        /* 0-packet degenerate case */
+        vid_bcast_metrics_t r0 = vid_bcast_compute_rx_metrics(0U, 0U, 0U, 0.0);
+        assert(fabsf(r0.unrecov_drop_pct - 0.0f) < 1e-3f);
+        assert(fabsf(r0.raw_drop_pct - 0.0f) < 1e-3f);
+        assert(fabs(r0.rx_goodput_mbps - 0.0) < 1e-9);
+
+        /* 1 normal 500ms FB: 1500 delivered, 50 unrecov, 50 recov -> 50/1550 = 3.226% unrecov, 100/1550 = 6.452% raw */
+        vid_bcast_metrics_t r1 = vid_bcast_compute_rx_metrics(1500U, 50U, 50U, 34.5);
+        assert(fabsf(r1.unrecov_drop_pct - (100.0f * 50.0f / 1550.0f)) < 1e-3f);
+        assert(fabsf(r1.raw_drop_pct - (100.0f * 100.0f / 1550.0f)) < 1e-3f);
+        assert(fabs(r1.rx_goodput_mbps - 34.5) < 1e-6);
+
+        /* 2 FB packets summed in one TX epoch (phase beat / urgent 100ms FB): EXACT same % instead of 2x spike! */
+        vid_bcast_metrics_t r2 = vid_bcast_compute_rx_metrics(3000U, 100U, 100U, 34.5);
+        assert(fabsf(r2.unrecov_drop_pct - r1.unrecov_drop_pct) < 1e-3f);
+        assert(fabsf(r2.raw_drop_pct - r1.raw_drop_pct) < 1e-3f);
+
+        /* Clamping raw_lost to total */
+        vid_bcast_metrics_t r3 = vid_bcast_compute_rx_metrics(50U, 50U, 200U, 10.0);
+        assert(fabsf(r3.unrecov_drop_pct - 50.0f) < 1e-3f);
+        assert(fabsf(r3.raw_drop_pct - 100.0f) < 1e-3f);
+    }
+
+    /* Broadcast AIMD pacing controller */
+    {
+        vid_bcast_pace_ctrl_t pc;
+        /* Disabled when base_pace_us == 0 */
+        vid_bcast_pace_init(&pc, 0U, 360U);
+        assert(vid_bcast_pace_update(&pc, 10, 12.0f, 10U, 380U) == 0U);
+
+        /* Clean floor at 160 us (HT40 MCS6L) */
+        vid_bcast_pace_init(&pc, 160U, 320U);
+        assert(vid_bcast_pace_update(&pc, 10, 0.0f, 0U, 380U) == 160U);
+
+        /* Isolated burst drop with low unrecovered PER (< 2%) must NOT ratchet pace up */
+        assert(vid_bcast_pace_update(&pc, 10, 0.5f, 8U, 380U) == 160U);
+
+        /* Moderate sustained loss (2..5%): +10 us step */
+        assert(vid_bcast_pace_update(&pc, 10, 3.0f, 2U, 380U) == 170U);
+
+        /* Severe sustained loss (>=5%) or large burst (>=10): +20% multiplicative backoff */
+        assert(vid_bcast_pace_update(&pc, 10, 6.0f, 0U, 380U) == 204U);
+        assert(vid_bcast_pace_update(&pc, 10, 0.5f, 10U, 380U) == 244U);
+
+        /* Clamped to max_pace_us */
+        for (int i = 0; i < 10; i++) {
+            (void)vid_bcast_pace_update(&pc, 10, 10.0f, 12U, 380U);
+        }
+        assert(pc.pace_us == 320U);
+
+        /* Symmetric additive recovery (-20 us per clean epoch, starting on 1st clean epoch) */
+        assert(vid_bcast_pace_update(&pc, 10, 0.2f, 0U, 380U) == 300U);
+        assert(vid_bcast_pace_update(&pc, 10, 0.2f, 0U, 380U) == 280U);
+
+        /* Reset on rate/BW change immediately restores min_pace_us floor */
+        vid_bcast_pace_reset(&pc);
+        assert(pc.pace_us == 160U && pc.clean_epochs == 0U);
+
+        /* Low HT20 rung (rung 0) respects airtime floor */
+        vid_bcast_pace_init(&pc, 160U, 320U);
+        assert(vid_bcast_pace_update(&pc, 0, 0.0f, 0U, 2300U) == 1150U);
+    }
 }
 
 static void test_rate_ctrl(void) {
@@ -2123,7 +2188,7 @@ static void test_fec_adapt(void) {
     assert(fec_adapt_update_ex(&st, 0.0f, 0, 0, 1200, true));
     assert(!st.bypass && st.level == 0 && st.fec_m == 1);
 
-    /* (D) allow_zero_m=false (video/still/broadcast) is completely unaffected by fec_adapt_on_rate_down */
+    /* (D) allow_zero_m=false, packet_stream=false (video/still) is completely unaffected by fec_adapt_on_rate_down */
     fec_adapt_init(&st, 8, 2, 2, true);
     assert(fec_adapt_update_ex(&st, 11.0f, 1, 0, 500, true));
     assert(st.level == 1 && st.holdoff_epochs == 2);
@@ -2131,6 +2196,46 @@ static void test_fec_adapt(void) {
     assert(!fec_adapt_on_rate_down(&st, true, true));
     assert(!fec_adapt_on_rate_down(&st, false, true));
     assert(st.level == 1 && st.holdoff_epochs == 2 && !st.fast_return && !st.bypass);
+
+    /* (E) Broadcast packet stream (allow_zero_m=false, packet_stream=true):
+     *     - Starts lean at RS(12,1) floor (never drops to M=0 bypass)
+     *     - Ignores 1..7 isolated pkt drops (doesn't lock into RS(10,2) 394us encode)
+     *     - Escalates cleanly on >=8 burst drops to RS(10,2) and >=16 to RS(8,4)
+     *     - Recovers back to RS(12,1) when clean, supports probe-revert & fast_return */
+    fec_adapt_init(&st, 8, 4, 2, true);
+    fec_adapt_set_packet_stream(&st, true);
+    assert(!st.bypass && st.level == 0 && st.fec_k == 12 && st.fec_m == 1);
+    assert(!fec_adapt_update_ex(&st, 0.2f, 3, 2, 1500, true));
+    assert(!st.bypass && st.level == 0 && st.fec_m == 1);
+    /* Burst >=8 drops -> step up to Level 1 RS(10,2) D=2 */
+    assert(fec_adapt_update_ex(&st, 1.0f, 10, 5, 1500, true));
+    assert(!st.bypass && st.level == 1 && st.fec_k == 10 && st.fec_m == 2 && st.interleave == 2);
+    /* Clean epochs allow stepping back to RS(12,1) even with 5 isolated recoveries, NEVER M=0 */
+    for (int i = 0; i < 6; i++) {
+        (void)fec_adapt_update_ex(&st, 0.0f, 0, 5, 1500, true);
+    }
+    assert(!st.bypass && st.level == 0 && st.fec_k == 12 && st.fec_m == 1);
+    /* Scale-invariant RS(10,2) -> RS(12,1) step-down at high packet rates (rec=10 / ok=1300 = 0.77% < 2%) */
+    assert(fec_adapt_update_ex(&st, 1.0f, 10, 0, 1300, true));
+    assert(!st.bypass && st.level == 1 && st.fec_k == 10 && st.fec_m == 2);
+    for (int i = 0; i < 4; i++) {
+        assert(!fec_adapt_update_ex(&st, 0.0f, 0, 10, 1300, true));
+    }
+    assert(fec_adapt_update_ex(&st, 0.0f, 0, 10, 1300, true));
+    assert(!st.bypass && st.level == 0 && st.fec_k == 12 && st.fec_m == 1);
+    /* Probe revert restores RS(12,1) immediately */
+    fec_adapt_save_pre_probe(&st);
+    assert(fec_adapt_update_ex(&st, 3.0f, 20, 0, 1000, true));
+    assert(!st.bypass && st.level == 2 && st.fec_m == 3);
+    assert(fec_adapt_on_rate_down(&st, true, true));
+    assert(!st.bypass && st.level == 0 && st.fec_m == 1);
+    /* Non-probe FAST_DOWN clears holdoff & arms fast_return back to RS(12,1) */
+    assert(fec_adapt_update_ex(&st, 1.0f, 10, 0, 1000, true));
+    assert(st.level == 1 && st.holdoff_epochs == 2);
+    assert(!fec_adapt_on_rate_down(&st, false, true));
+    assert(st.holdoff_epochs == 0 && st.fast_return);
+    assert(fec_adapt_update_ex(&st, 0.0f, 0, 0, 1500, true));
+    assert(!st.bypass && st.level == 0 && st.fec_m == 1);
 
     /* Fixed (non-adaptive) mode never changes */
     fec_adapt_init(&st, 8, 4, 2, false);

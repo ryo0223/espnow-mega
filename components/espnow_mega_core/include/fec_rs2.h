@@ -89,8 +89,9 @@ typedef struct {
     uint8_t fec_m;           /* Active parity chunks per FEC block (0 when bypass active) */
     uint8_t interleave;      /* Active interleave depth (1 or 2) */
     bool    allow_zero_m;    /* Allow M=0 bypass on clean links (unicast streaming; false for video/still/bcast) */
+    bool    packet_stream;   /* True for packet-granular streams (unicast or broadcast bench) */
     bool    bypass;          /* True when M=0 bypass is currently active */
-    bool    fast_return;     /* One-shot post-FAST_DOWN fast step-down (1 clean ep/level, unicast only) */
+    bool    fast_return;     /* One-shot post-FAST_DOWN fast step-down (1 clean ep/level, packet streams) */
     bool    has_pre_probe;   /* Snapshot valid for speculative rate probe revert */
     uint8_t pre_probe_level; /* Base-rung FEC level saved before SLOW_UP/BW_UP */
     bool    pre_probe_bypass;/* Base-rung M=0 bypass state saved before SLOW_UP/BW_UP */
@@ -100,10 +101,13 @@ void fec_adapt_init(fec_adapt_state_t *st, uint8_t init_k, uint8_t max_m,
                     uint8_t max_interleave, bool adaptive);
 /* Enable/disable M=0 bypass mode (for unicast streaming; video/still/broadcast keep min_m=1). */
 void fec_adapt_set_allow_zero_m(fec_adapt_state_t *st, bool allow_zero_m);
+/* Mark stream as packet-granular (e.g. broadcast bench) so 1-2 isolated pkt drops don't trigger RS(10,2)/RS(8,4). */
+void fec_adapt_set_packet_stream(fec_adapt_state_t *st, bool packet_stream);
 void fec_adapt_set_level(fec_adapt_state_t *st, uint8_t level);
 
 /*
- * Cross-layer rate/FEC coordination (unicast allow_zero_m == true only; no-op for video/still/bcast):
+ * Cross-layer rate/FEC coordination (active for packet streams: allow_zero_m || packet_stream;
+ * no-op for frame/photo-granular video/still):
  * - fec_adapt_save_pre_probe(): snapshot base-rung FEC state before a speculative SLOW_UP/BW_UP.
  * - fec_adapt_on_rate_down():
  *     * is_probe_revert == true: loss belonged to the failed probe rung -> restore base-rung FEC

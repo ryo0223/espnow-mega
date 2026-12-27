@@ -69,7 +69,11 @@ typedef struct __attribute__((packed)) {
     uint8_t            max_burst_drop;   /* Max consecutive drop burst in window (FEEDBACK) */
     uint8_t            rec_fec_k;        /* Recommended FEC block data count K (4..12) */
     uint16_t           rx_fec_recov;     /* Data packets recovered by FEC in last 500ms (FEEDBACK) */
+    uint16_t           rx_pkts;          /* Data packets delivered in this feedback interval (FEEDBACK) */
 } fast_ctrl_pkt_t;
+
+#define FAST_CTRL_PKT_MIN_LEN offsetof(fast_ctrl_pkt_t, max_burst_drop)
+_Static_assert(sizeof(fast_ctrl_pkt_t) == 42, "fast_ctrl_pkt_t wire size must stay 42 bytes");
 
 /* Out-of-band nonce-correlated RTT probe (16 bytes; ignored by legacy v1 RX) */
 typedef struct __attribute__((packed)) {

@@ -37,6 +37,7 @@ Used for rendezvous handshake (`HELLO` / `HELLO_ACK` on Ch 11 at 6 Mbps 11g), pe
 | 36 | 1 | `uint8` | `max_burst_drop` | Max consecutive drop burst in window |
 | 37 | 1 | `uint8` | `rec_fec_k` | Recommended FEC block data count `K` (`4..12`) |
 | 38 | 2 | `uint16` | `rx_fec_recov` | Data packets recovered by FEC in last 500 ms window (`FEEDBACK`) |
+| 40 | 2 | `uint16` | `rx_pkts` | Data packets delivered in this feedback interval (`FEEDBACK`; optional trailing field, `0` from legacy 40 B peers) |
 
 ### 2.2 Video Control Packet (`vid_ctrl_pkt_t`)
 

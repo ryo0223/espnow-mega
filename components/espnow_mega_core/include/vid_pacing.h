@@ -72,6 +72,36 @@ vid_bcast_metrics_t vid_bcast_compute_metrics(uint32_t tx_total_pkts,
                                               uint8_t fec_m,
                                               double tx_net_mbps);
 
+/*
+ * Exact interval-matched broadcast RX metrics computed solely from RX-reported
+ * counters accumulated over one or more feedback packets in a TX epoch:
+ *   unrecov_drop_pct = 100 * rx_unrecov_drops / (rx_pkts_delivered + rx_unrecov_drops)
+ *   raw_drop_pct     = 100 * min(rx_unrecov_drops + rx_fec_recov, total) / total
+ * Completely immune to TX/RX timer phase beat and urgent 100 ms feedback bursts.
+ */
+vid_bcast_metrics_t vid_bcast_compute_rx_metrics(uint32_t rx_pkts_delivered,
+                                                 uint32_t rx_unrecov_drops,
+                                                 uint32_t rx_fec_recov,
+                                                 double rx_goodput_mbps);
+
+/*
+ * AIMD inter-packet pacing controller for broadcast (no-ACK) TX streaming.
+ * Starts at `min_pace_us` (airtime-aware floor, e.g. 160 us for HT40), backs off
+ * on RX-reported burst or unrecovered drops, and recovers smoothly when clean.
+ */
+typedef struct {
+    uint32_t pace_us;
+    uint32_t min_pace_us;
+    uint32_t max_pace_us;
+    uint8_t  clean_epochs;
+} vid_bcast_pace_ctrl_t;
+
+void     vid_bcast_pace_init(vid_bcast_pace_ctrl_t *st, uint32_t base_pace_us, uint32_t max_pace_us);
+void     vid_bcast_pace_reset(vid_bcast_pace_ctrl_t *st);
+uint32_t vid_bcast_pace_update(vid_bcast_pace_ctrl_t *st, int rung,
+                               float unrecov_drop_pct, uint32_t max_burst_drop,
+                               uint32_t base_pkt_us);
+
 #ifdef __cplusplus
 }
 #endif

@@ -128,23 +128,24 @@ menu "P2P Benchmark Configuration"
             timeout (ACK wait remains, CW does not expand). Global setting.
 
     config BENCH_BCAST_HIGH_WM
-        int "Broadcast TX inflight high watermark (2..64, recommended 4..6)"
+        int "Broadcast TX inflight high watermark (2..64, recommended 8..16)"
         depends on BENCH_TX_BROADCAST
         range 2 64
-        default 4
+        default 12
         help
             Caps TX inflight burst depth in broadcast (no-ACK) mode to prevent RX
             Wi-Fi buffer and FEC slot overflows (unicast mode is unaffected).
 
     config BENCH_BCAST_PACE_US
-        int "Broadcast TX base inter-packet pacing in us (0=off, 150..300 recommended)"
+        int "Broadcast TX base inter-packet pacing in us (0=off, 140..220 recommended)"
         depends on BENCH_TX_BROADCAST
         range 0 1000
-        default 220
+        default 0
         help
-            Uniform inter-packet pacing interval in microseconds for broadcast mode
-            (scales x1.25 at >=2% loss, x1.5 at >=8% loss via shared vid_pacing).
-            Set 0 to disable broadcast pacing for A/B comparison.
+            Base inter-packet pacing floor in microseconds for broadcast mode;
+            AIMD pacing backs off gently on RX-reported sustained loss and recovers
+            smoothly back to this floor when clean.
+            Default 0 disables explicit pacing (watermark-only backpressure).
 
     config XIAO_C6_RF_SWITCH
         bool "Enable Seeed XIAO ESP32-C6 external u.FL RF switch (GPIO3=0, GPIO14=1)"

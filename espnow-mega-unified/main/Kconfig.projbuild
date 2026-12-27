@@ -75,13 +75,13 @@ menu "ESP-NOW Mega Unified Firmware"
             int "Broadcast TX inflight high watermark (2..64)"
             depends on BENCH_TX_BROADCAST
             range 2 64
-            default 4
+            default 12
 
         config BENCH_BCAST_PACE_US
             int "Broadcast TX base inter-packet pacing in us (0=off)"
             depends on BENCH_TX_BROADCAST
             range 0 1000
-            default 220
+            default 0
 
         config BENCH_HW_STATS_DEBUG
             bool "Enable ESP32-C6 Wi-Fi HW TX/RX debug statistics"

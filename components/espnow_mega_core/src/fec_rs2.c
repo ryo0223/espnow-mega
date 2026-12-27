@@ -498,6 +498,13 @@ void fec_adapt_set_allow_zero_m(fec_adapt_state_t *st, bool allow_zero_m) {
     fec_adapt_apply_level(st);
 }
 
+void fec_adapt_set_packet_stream(fec_adapt_state_t *st, bool packet_stream) {
+    if (!st) {
+        return;
+    }
+    st->packet_stream = packet_stream;
+}
+
 void fec_adapt_set_level(fec_adapt_state_t *st, uint8_t level) {
     if (!st) {
         return;
@@ -511,7 +518,7 @@ void fec_adapt_set_level(fec_adapt_state_t *st, uint8_t level) {
 }
 
 void fec_adapt_save_pre_probe(fec_adapt_state_t *st) {
-    if (!st || !st->allow_zero_m) {
+    if (!st || (!st->allow_zero_m && !st->packet_stream)) {
         return;
     }
     st->pre_probe_level = st->level;
@@ -520,7 +527,7 @@ void fec_adapt_save_pre_probe(fec_adapt_state_t *st) {
 }
 
 bool fec_adapt_on_rate_down(fec_adapt_state_t *st, bool is_probe_revert, bool adaptive) {
-    if (!st || !adaptive || !st->allow_zero_m || st->max_m == 0U) {
+    if (!st || !adaptive || (!st->allow_zero_m && !st->packet_stream) || st->max_m == 0U) {
         return false;
     }
     uint8_t prev_k = st->fec_k;
@@ -529,7 +536,7 @@ bool fec_adapt_on_rate_down(fec_adapt_state_t *st, bool is_probe_revert, bool ad
 
     if (is_probe_revert && st->has_pre_probe) {
         st->has_pre_probe = false;
-        if (st->pre_probe_bypass) {
+        if (st->allow_zero_m && st->pre_probe_bypass) {
             st->bypass = true;
             st->level = 0U;
             st->holdoff_epochs = 0U;
@@ -569,15 +576,16 @@ bool fec_adapt_update_ex(fec_adapt_state_t *st, float per_pct,
 
     /*
      * Drop thresholds differ by loss granularity:
-     * - allow_zero_m == false (video/still/broadcast): rx_drops counts frame/photo drops
-     *   (or un-ACKed broadcast packets), so even 1 drop warrants immediate FEC step-up.
-     * - allow_zero_m == true (unicast packet streaming with 802.11 MAC ARQ): rx_drops counts
-     *   individual packets out of ~1000/epoch; paying 8.3-20% parity for 1-3 isolated drops
-     *   (~0.1-0.3% PER) is net-negative on goodput, so engage/escalate FEC only on burst or
-     *   elevated-PER loss (>= 8 drops or >= 5%/10% PER; severe >= 16 drops or >= 25% PER).
+     * - frame/photo streams (allow_zero_m == false && packet_stream == false, i.e. video/still):
+     *   rx_drops counts whole frame/photo drops, so even 1 drop warrants immediate FEC step-up.
+     * - packet-granular streams (allow_zero_m == true || packet_stream == true, i.e. unicast or
+     *   broadcast bench): rx_drops counts individual packets out of ~1000+/epoch; escalating on
+     *   1-3 isolated drops (~0.1-0.3% PER) is net-negative on goodput, so engage/escalate FEC on
+     *   burst or elevated-PER loss (>= 8 drops or >= 5%/10% PER; severe >= 16 drops or >= 25% PER).
      */
-    uint32_t mod_drops = st->allow_zero_m ? 8U : 1U;
-    uint32_t sev_drops = st->allow_zero_m ? 16U : 4U;
+    const bool pkt_stream = st->allow_zero_m || st->packet_stream;
+    uint32_t mod_drops = pkt_stream ? 8U : 1U;
+    uint32_t sev_drops = pkt_stream ? 16U : 4U;
 
     if (st->allow_zero_m && st->bypass) {
         if (rx_drops >= sev_drops || per_pct >= 25.0f) {
@@ -622,10 +630,16 @@ bool fec_adapt_update_ex(fec_adapt_state_t *st, float per_pct,
         if (st->level >= 2U) {
             can_step_down = (rx_drops == 0U && per_pct < 5.0f && fec_recovered <= 4U);
         } else if (st->level == 1U) {
-            /* Unicast packet streams (~1000 pkts/ep) see 3-6 isolated single-pkt recoveries at 0.3-0.6% PER,
-             * which RS(12,1) already covers; frame-atomic modes (allow_zero_m=false) keep tight rec <= 2. */
-            uint32_t max_rec = st->allow_zero_m ? 6U : 2U;
-            can_step_down = (rx_drops == 0U && per_pct < 2.0f && fec_recovered <= max_rec);
+            /* Packet streams (~1000-1600 pkts/ep) tolerate < 2% single-pkt recoveries,
+             * which RS(12,1) handles at half the parity tax; frame-atomic modes keep rec <= 2. */
+            if (pkt_stream) {
+                bool rec_low = (ok_pkts > 0U)
+                                   ? ((uint64_t)fec_recovered * 100ULL < (uint64_t)ok_pkts * 2ULL)
+                                   : (fec_recovered <= 6U);
+                can_step_down = (rx_drops == 0U && per_pct < 2.0f && rec_low);
+            } else {
+                can_step_down = (rx_drops == 0U && per_pct < 2.0f && fec_recovered <= 2U);
+            }
         } else if (st->allow_zero_m) {
             bool rec_low = (ok_pkts > 0U)
                                ? ((uint64_t)fec_recovered * 100ULL < (uint64_t)ok_pkts)
@@ -638,7 +652,7 @@ bool fec_adapt_update_ex(fec_adapt_state_t *st, float per_pct,
                 st->holdoff_epochs--;
             } else {
                 st->clean_epochs++;
-                uint8_t req_clean = (st->allow_zero_m && st->fast_return) ? 1U : 3U;
+                uint8_t req_clean = (pkt_stream && st->fast_return) ? 1U : 3U;
                 if (st->clean_epochs >= req_clean) {
                     if (st->level > 0U) {
                         st->level--;
